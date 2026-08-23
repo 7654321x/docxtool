@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.8.3 - 2026-08-23
+
+- Completed the main-title lifecycle for title-continuation starts, so any completed title block remains closed to later main-title or continuation candidates.
+- Reported disk free-space probe I/O failures as storage measurement failures instead of incorrectly presenting them as exhausted capacity.
+- Recognized native numbered parent headings that introduce an immediate lower-level heading, then rebuilt recognized WPS headings as editable manual numbering without retaining native list numbering.
+
 ## 5.8.2 - 2026-08-23
 
 - Closed the main-title lifecycle so a completed title block cannot reopen from later title-continuation candidates, and removed the synthetic body fallback that could hide invalid title paths.

@@ -61,6 +61,25 @@ def test_storage_measurement_fails_closed_when_managed_file_cannot_be_stated(
     assert error.value.code == "STORAGE_CAPACITY_MEASUREMENT_FAILED"
 
 
+def test_storage_measurement_fails_closed_when_disk_free_space_cannot_be_read(
+    tmp_path, monkeypatch
+) -> None:
+    root = tmp_path / "managed"
+    root.mkdir()
+    monkeypatch.setattr(
+        storage_capacity.shutil,
+        "disk_usage",
+        lambda _path: (_ for _ in ()).throw(OSError("disk usage denied")),
+    )
+
+    with pytest.raises(storage_capacity.StorageCapacityMeasurementError) as error:
+        storage_capacity.storage_capacity_status(
+            storage_capacity.StorageCapacityPolicy(100, 1), [root]
+        )
+
+    assert error.value.code == "STORAGE_CAPACITY_MEASUREMENT_FAILED"
+
+
 def test_storage_reservations_prevent_concurrent_overcommit(tmp_path, monkeypatch) -> None:
     root = tmp_path / "managed"
     root.mkdir()

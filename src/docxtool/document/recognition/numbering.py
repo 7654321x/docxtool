@@ -178,15 +178,26 @@ def _native_body_list_positions(features: list[Any]) -> set[int]:
             active_family = ""
             continue
         previous = features[index - 1] if index else None
+        following = features[index + 1] if index + 1 < len(features) else None
         if previous is not None and (
             previous.colon_at_end or previous.colon_explanatory_body
-        ):
+        ) and not _native_numbering_has_immediate_child_heading(item, following):
             active_family = item.native_numbering_family
         if active_family and item.native_numbering_family == active_family:
             positions.add(index)
         elif active_family:
             active_family = ""
     return positions
+
+
+def _native_numbering_has_immediate_child_heading(item: Any, following: Any) -> bool:
+    """Return whether a native heading is immediately followed by its child level."""
+    level = item.native_numbering_template_level
+    return bool(
+        level is not None
+        and following is not None
+        and following.heading_shape_level == level + 1
+    )
 
 
 def _native_heading_eligible(features: Any) -> bool:

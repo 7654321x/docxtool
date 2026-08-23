@@ -371,6 +371,53 @@ def test_colon_introduced_native_list_stays_body(tmp_path: Path) -> None:
     assert [item.type_id for item in numbered] == ["body", "body"]
 
 
+def test_colon_preceded_native_heading_with_child_rebuilds_manual_numbering(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "colon-heading.docx"
+    output = tmp_path / "colon-heading-output.docx"
+    document = Document()
+    document.add_paragraph("测试材料", style="Title")
+    document.add_paragraph("前言说明。")
+    document.add_paragraph("具体内容如下：")
+    _append_numbering_definition(
+        document,
+        num_id=68,
+        abstract_num_id=68,
+        levels=((0, "chineseCounting", "%1、", 1),),
+    )
+    parent = document.add_paragraph("一级标题")
+    _apply_numbering(parent, 68)
+    document.add_paragraph("（一）二级标题")
+    document.add_paragraph("二级标题后的正文内容。")
+    document.save(source)
+
+    rules, settings, features, data = _load(source, True)
+    native_heading = next(
+        item for item in data.paragraphs if item.features.native_numbering is not None
+    )
+
+    assert native_heading.type_id == "heading1"
+    assert "native-numbering-template" in native_heading.meta["recognition_evidence"]
+
+    stats = export_doc(
+        data, rules, settings, str(output), numbering_options=features["numbering"]
+    )
+
+    rendered = Document(output)
+    heading = next(
+        paragraph
+        for paragraph in rendered.paragraphs
+        if paragraph.style.style_id == "DCT-Heading1"
+    )
+    assert heading.text == "一、一级标题"
+    with zipfile.ZipFile(output) as archive:
+        document_xml = etree.fromstring(archive.read("word/document.xml"))
+    assert document_xml.findall(".//w:numPr", W_NS) == []
+    assert stats["native_numbering_preserved"] == 0
+    assert validate_docx_integrity(output).ok is True
+
+
 def test_native_heading2_colon_inline_body_is_recognized_and_rebuilt_once(
     tmp_path: Path,
 ) -> None:

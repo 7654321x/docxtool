@@ -101,8 +101,10 @@ def storage_capacity_status(
     for root in roots:
         try:
             free_values.append(int(shutil.disk_usage(_disk_probe_path(root)).free))
-        except OSError:
-            free_values.append(0)
+        except OSError as error:
+            raise StorageCapacityMeasurementError(
+                StorageCapacityMeasurementError.code
+            ) from error
     free_bytes = min(free_values) if free_values else 0
     projected_managed = managed_bytes + reserved_bytes + max(0, int(incoming_bytes))
     projected_free = free_bytes - reserved_bytes - max(0, int(incoming_bytes))

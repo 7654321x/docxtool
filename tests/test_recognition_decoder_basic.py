@@ -368,6 +368,61 @@ def test_closed_main_title_rejects_core_continuation_after_date_line():
     assert "title_continuation" in [item["type"] for item in trace["vetoed_candidates"]]
 
 
+def test_title_continuation_starts_and_closes_title_block_after_date_line():
+    data = _document(
+        _paragraph("副标题", "title_cont", 0, alignment="CENTER"),
+        _paragraph("2026年8月24日", "date_line", 1),
+        _paragraph("非法续行", "title_cont", 2, alignment="CENTER"),
+    )
+    provider = _SequenceProvider(
+        (
+            (Candidate(ParagraphType.TITLE_CONTINUATION, 0.99, "core"),),
+            (Candidate(ParagraphType.DATE_LINE, 0.99, "core"),),
+            (
+                Candidate(ParagraphType.TITLE_CONTINUATION, 0.99, "core"),
+                Candidate(ParagraphType.BODY, 0.40, "fallback"),
+            ),
+        )
+    )
+
+    apply_recognition_with_providers(
+        data, RecognitionConfig(mode="authoritative"), providers=(provider,)
+    )
+
+    assert [item.type_id for item in data.paragraphs] == [
+        "title_cont",
+        "date_line",
+        "body",
+    ]
+    trace = data.recognition_diagnostics["candidate_trace"][2]
+    assert "title_continuation" in [item["type"] for item in trace["vetoed_candidates"]]
+
+
+def test_authoritative_fails_after_title_continuation_block_closes():
+    data = _document(
+        _paragraph("副标题", "title_cont", 0, alignment="CENTER"),
+        _paragraph("短正文", "body", 1),
+        _paragraph("非法标题", "title_cont", 2, alignment="CENTER"),
+    )
+    provider = _SequenceProvider(
+        (
+            (Candidate(ParagraphType.TITLE_CONTINUATION, 0.99, "core"),),
+            (Candidate(ParagraphType.BODY, 0.99, "core"),),
+            (
+                Candidate(ParagraphType.MAIN_TITLE, 0.99, "core"),
+                Candidate(ParagraphType.TITLE_CONTINUATION, 0.98, "core"),
+            ),
+        )
+    )
+
+    with pytest.raises(
+        RuntimeError, match="RECOGNITION_ALL_CANDIDATES_VETOED: paragraph_index=2"
+    ):
+        apply_recognition_with_providers(
+            data, RecognitionConfig(mode="authoritative"), providers=(provider,)
+        )
+
+
 def test_closed_main_title_rejects_continuation_after_role_name():
     data = _document(
         _paragraph("关于重点工作的通知", "body", 0, alignment="CENTER"),

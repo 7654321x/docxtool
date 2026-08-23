@@ -113,6 +113,14 @@ def apply_recognition(
             )
             for candidate in competitive_candidates:
                 section = candidate.section_hint or SectionKind.BODY
+                title_block_started = (
+                    beam.main_title_started
+                    or candidate.paragraph_type in MAIN_TITLE_BLOCK_TYPES
+                )
+                title_block_closed = beam.main_title_closed or (
+                    title_block_started
+                    and candidate.paragraph_type not in MAIN_TITLE_BLOCK_TYPES
+                )
                 next_beams.append(
                     _Beam(
                         beam.score
@@ -133,12 +141,8 @@ def apply_recognition(
                         beam.vetoed_candidate_options + (tuple(vetoed_candidates),),
                         beam.eligible_candidate_options + (eligible_candidates,),
                         beam.competitive_candidate_options + (competitive_candidates,),
-                        beam.main_title_started or candidate.paragraph_type == ParagraphType.MAIN_TITLE,
-                        beam.main_title_closed
-                        or (
-                            beam.main_title_started
-                            and candidate.paragraph_type not in MAIN_TITLE_BLOCK_TYPES
-                        ),
+                        title_block_started,
+                        title_block_closed,
                     )
                 )
         if not next_beams:
