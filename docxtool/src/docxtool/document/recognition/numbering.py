@@ -171,33 +171,59 @@ def resolve_native_numbering_levels(features: list[Any]) -> list[Any]:
 
 
 def _native_body_list_positions(features: list[Any]) -> set[int]:
+    """Return colon-introduced source-list items that must remain body text."""
     positions: set[int] = set()
     active_family = ""
+    active_literal_level: int | None = None
     for index, item in enumerate(features):
-        if not item.native_numbering_present:
+        if item.native_numbering_present:
+            previous = features[index - 1] if index else None
+            following = features[index + 1] if index + 1 < len(features) else None
+            if previous is not None and (
+                previous.colon_at_end or previous.colon_explanatory_body
+            ) and not _native_numbering_has_immediate_child_heading(item, following):
+                active_family = item.native_numbering_family
+                active_literal_level = item.native_numbering_template_level
+            if active_family and item.native_numbering_family == active_family:
+                positions.add(index)
+                if item.native_numbering_template_level is not None:
+                    active_literal_level = item.native_numbering_template_level
+                continue
             active_family = ""
+            active_literal_level = None
             continue
-        previous = features[index - 1] if index else None
-        following = features[index + 1] if index + 1 < len(features) else None
-        if previous is not None and (
-            previous.colon_at_end or previous.colon_explanatory_body
-        ) and not _native_numbering_has_immediate_child_heading(item, following):
-            active_family = item.native_numbering_family
-        if active_family and item.native_numbering_family == active_family:
+        if (
+            active_literal_level is not None
+            and _is_plain_list_continuation(item, active_literal_level)
+        ):
             positions.add(index)
-        elif active_family:
-            active_family = ""
+            active_literal_level = item.heading_shape_level
+            continue
+        active_family = ""
+        active_literal_level = None
     return positions
 
 
 def _native_numbering_has_immediate_child_heading(item: Any, following: Any) -> bool:
-    """Return whether a native heading is immediately followed by its child level."""
+    """Return whether the following item explicitly declares the expected heading."""
     level = item.native_numbering_template_level
-    return bool(
-        level is not None
-        and following is not None
-        and following.heading_shape_level == level + 1
+    if level is None or following is None:
+        return False
+    child_level = (
+        following.heading_shape_level or following.native_numbering_template_level
     )
+    return bool(
+        child_level == level + 1
+        and _word_heading_style_level(following) == child_level
+    )
+
+
+def _is_plain_list_continuation(item: Any, active_level: int) -> bool:
+    """Keep adjacent literal numbering in an active colon-introduced list."""
+    if item.native_numbering_present or _word_heading_style_level(item) is not None:
+        return False
+    level = item.heading_shape_level
+    return level is not None and level in {active_level, active_level + 1}
 
 
 def _native_heading_eligible(features: Any) -> bool:
@@ -235,11 +261,16 @@ def _native_heading_eligible(features: Any) -> bool:
 
 
 def _native_heading_anchor(features: Any) -> tuple[int | None, str]:
+    level = _word_heading_style_level(features)
+    return (level, "word-style") if level is not None else (None, "")
+
+
+def _word_heading_style_level(features: Any) -> int | None:
     style = re.sub(r"\s+", " ", str(features.style_name or "").strip().casefold())
     style_match = re.fullmatch(r"(?:heading|标题)\s*([1-4])", style)
     if style_match is not None:
-        return int(style_match.group(1)), "word-style"
-    return None, ""
+        return int(style_match.group(1))
+    return None
 
 
 def _relative_family_level(

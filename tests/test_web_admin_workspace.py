@@ -1,3 +1,4 @@
+from datetime import datetime
 from types import SimpleNamespace
 
 from docxtool.web.admin_workspace_page import (
@@ -151,7 +152,8 @@ def test_wps_user_list_uses_a_direct_detail_link_and_progressive_drawer():
     assert "data-action-menu" not in users
     assert 'action="/admin/wps/users/wusr_1/status"' not in users
     assert "重置密码" not in users
-    assert users.count("1970-01-01") >= 2
+    for timestamp in (1000, 2000):
+        assert datetime.fromtimestamp(timestamp).strftime("%Y-%m-%d %H:%M") in users
 
 
 def test_wps_overview_devices_tasks_and_user_tabs_render_only_real_data():

@@ -388,7 +388,7 @@ def test_colon_preceded_native_heading_with_child_rebuilds_manual_numbering(
     )
     parent = document.add_paragraph("一级标题")
     _apply_numbering(parent, 68)
-    document.add_paragraph("（一）二级标题")
+    document.add_paragraph("（一）二级标题", style="Heading 2")
     document.add_paragraph("二级标题后的正文内容。")
     document.save(source)
 
@@ -399,6 +399,7 @@ def test_colon_preceded_native_heading_with_child_rebuilds_manual_numbering(
 
     assert native_heading.type_id == "heading1"
     assert "native-numbering-template" in native_heading.meta["recognition_evidence"]
+    assert data.paragraphs[4].type_id == "heading2"
 
     stats = export_doc(
         data, rules, settings, str(output), numbering_options=features["numbering"]
@@ -415,6 +416,55 @@ def test_colon_preceded_native_heading_with_child_rebuilds_manual_numbering(
         document_xml = etree.fromstring(archive.read("word/document.xml"))
     assert document_xml.findall(".//w:numPr", W_NS) == []
     assert stats["native_numbering_preserved"] == 0
+    assert validate_docx_integrity(output).ok is True
+
+
+def test_colon_introduced_native_parent_and_nested_literals_stay_body(
+    tmp_path: Path,
+) -> None:
+    source = tmp_path / "colon-nested-body-list.docx"
+    output = tmp_path / "colon-nested-body-list-output.docx"
+    document = Document()
+    document.add_paragraph("测试材料", style="Title")
+    document.add_paragraph("正文内容已经开始，并完整说明有关工作情况。")
+    document.add_paragraph("具体事项如下：")
+    _append_numbering_definition(
+        document,
+        num_id=69,
+        abstract_num_id=69,
+        levels=((0, "chineseCounting", "%1、", 1),),
+    )
+    parent = document.add_paragraph("第一项")
+    _apply_numbering(parent, 69)
+    document.add_paragraph(
+        "（一）这是第一项下面的普通嵌套枚举内容，用于完整说明具体事项、执行要求和责任分工。"
+    )
+    document.add_paragraph(
+        "（二）这是与前项并列的普通嵌套枚举内容，仍然是正文说明而不是下一级标题。"
+    )
+    document.save(source)
+
+    rules, settings, features, data = _load(source, True)
+    list_items = data.paragraphs[3:6]
+
+    assert [item.type_id for item in list_items] == ["body", "body", "body"]
+
+    stats = export_doc(
+        data, rules, settings, str(output), numbering_options=features["numbering"]
+    )
+
+    rendered_styles = {
+        item.text: item.style.style_id for item in Document(output).paragraphs
+    }
+    assert [rendered_styles[item.text] for item in list_items] == [
+        "DCT-Body",
+        "DCT-Body",
+        "DCT-Body",
+    ]
+    with zipfile.ZipFile(output) as archive:
+        document_xml = etree.fromstring(archive.read("word/document.xml"))
+    assert len(document_xml.findall(".//w:numPr", W_NS)) == 1
+    assert stats["native_numbering_preserved"] == 1
     assert validate_docx_integrity(output).ok is True
 
 
