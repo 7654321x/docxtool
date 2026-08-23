@@ -325,6 +325,133 @@ def test_authoritative_recognition_fails_when_all_candidates_are_vetoed():
         )
 
 
+class _SequenceProvider:
+    name = "sequence-provider"
+
+    def __init__(self, rows) -> None:
+        self.rows = rows
+
+    def propose(self, block, features, context):
+        return list(self.rows[features.paragraph_index])
+
+
+def test_closed_main_title_rejects_core_continuation_after_date_line():
+    data = _document(
+        _paragraph("主标题", "body", 0),
+        _paragraph("2026年8月24日", "body", 1),
+        _paragraph("非法续行", "body", 2),
+        _paragraph("各有关单位：", "body", 3),
+    )
+    provider = _SequenceProvider(
+        (
+            (Candidate(ParagraphType.MAIN_TITLE, 0.99, "core"),),
+            (Candidate(ParagraphType.DATE_LINE, 0.99, "core"),),
+            (
+                Candidate(ParagraphType.TITLE_CONTINUATION, 0.99, "core"),
+                Candidate(ParagraphType.BODY, 0.40, "fallback"),
+            ),
+            (Candidate(ParagraphType.RECIPIENT, 0.99, "core"),),
+        )
+    )
+
+    apply_recognition_with_providers(
+        data, RecognitionConfig(mode="authoritative"), providers=(provider,)
+    )
+
+    assert [item.type_id for item in data.paragraphs] == [
+        "title",
+        "date_line",
+        "body",
+        "addressing",
+    ]
+    trace = data.recognition_diagnostics["candidate_trace"][2]
+    assert "title_continuation" in [item["type"] for item in trace["vetoed_candidates"]]
+
+
+def test_closed_main_title_rejects_continuation_after_role_name():
+    data = _document(
+        _paragraph("关于重点工作的通知", "body", 0, alignment="CENTER"),
+        _paragraph("报告人", "body", 1, alignment="CENTER"),
+        _paragraph("非法续行", "body", 2, alignment="CENTER"),
+        _paragraph("正文内容已经开始，并完整说明了相关工作安排。", "body", 3),
+    )
+    provider = _SequenceProvider(
+        (
+            (Candidate(ParagraphType.MAIN_TITLE, 0.99, "core"),),
+            (Candidate(ParagraphType.ROLE_NAME, 0.99, "core"),),
+            (
+                Candidate(ParagraphType.TITLE_CONTINUATION, 0.99, "core"),
+                Candidate(ParagraphType.BODY, 0.40, "fallback"),
+            ),
+            (Candidate(ParagraphType.BODY, 0.99, "core"),),
+        )
+    )
+
+    apply_recognition_with_providers(
+        data, RecognitionConfig(mode="authoritative"), providers=(provider,)
+    )
+
+    assert [item.type_id for item in data.paragraphs] == [
+        "title",
+        "role_name",
+        "body",
+        "body",
+    ]
+    trace = data.recognition_diagnostics["candidate_trace"][2]
+    assert "title_continuation" in [item["type"] for item in trace["vetoed_candidates"]]
+
+
+def test_closed_main_title_rejects_high_score_core_continuation_after_body():
+    data = _document(
+        _paragraph("关于重点工作的通知", "body", 0, alignment="CENTER"),
+        _paragraph("正文内容已经开始。", "body", 1),
+        _paragraph("非法续行", "body", 2),
+    )
+    provider = _SequenceProvider(
+        (
+            (Candidate(ParagraphType.MAIN_TITLE, 0.99, "core"),),
+            (Candidate(ParagraphType.BODY, 0.99, "core"),),
+            (
+                Candidate(ParagraphType.TITLE_CONTINUATION, 0.99, "core"),
+                Candidate(ParagraphType.BODY, 0.40, "fallback"),
+            ),
+        )
+    )
+
+    apply_recognition_with_providers(
+        data, RecognitionConfig(mode="authoritative"), providers=(provider,)
+    )
+
+    assert [item.type_id for item in data.paragraphs] == ["title", "body", "body"]
+    trace = data.recognition_diagnostics["candidate_trace"][2]
+    assert "title_continuation" in [item["type"] for item in trace["vetoed_candidates"]]
+
+
+def test_authoritative_fails_when_closed_title_block_has_only_illegal_candidates():
+    data = _document(
+        _paragraph("关于重点工作的通知", "body", 0, alignment="CENTER"),
+        _paragraph("正文内容已经开始。", "body", 1),
+        _paragraph("非法续行", "body", 2),
+    )
+    provider = _SequenceProvider(
+        (
+            (Candidate(ParagraphType.MAIN_TITLE, 0.99, "core"),),
+            (Candidate(ParagraphType.BODY, 0.99, "core"),),
+            (
+                Candidate(ParagraphType.MAIN_TITLE, 0.99, "core"),
+                Candidate(ParagraphType.TITLE_CONTINUATION, 0.98, "core"),
+            ),
+        )
+    )
+
+    with pytest.raises(
+        RuntimeError, match="RECOGNITION_ALL_CANDIDATES_VETOED: paragraph_index=2"
+    ):
+        apply_recognition_with_providers(
+            data, RecognitionConfig(mode="authoritative"), providers=(provider,)
+        )
+
+
 def test_shadow_recognition_reports_all_veto_without_changing_legacy_type():
     class InvalidProvider:
         name = "invalid-provider"

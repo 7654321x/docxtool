@@ -20,6 +20,10 @@ class StorageCapacityError(RuntimeError):
     code = "STORAGE_CAPACITY_EXCEEDED"
 
 
+class StorageCapacityMeasurementError(StorageCapacityError):
+    code = "STORAGE_CAPACITY_MEASUREMENT_FAILED"
+
+
 _RESERVATIONS: dict[str, int] = {}
 _RESERVATIONS_LOCK = threading.RLock()
 
@@ -45,13 +49,17 @@ def _path_size(path: Path) -> int:
             return int(path.stat().st_size)
         if not path.is_dir():
             return 0
-    except OSError:
-        return 0
+    except OSError as error:
+        raise StorageCapacityMeasurementError(
+            StorageCapacityMeasurementError.code
+        ) from error
     total = 0
     try:
         entries = list(os.scandir(path))
-    except OSError:
-        return 0
+    except OSError as error:
+        raise StorageCapacityMeasurementError(
+            StorageCapacityMeasurementError.code
+        ) from error
     for entry in entries:
         try:
             if entry.is_symlink():
@@ -60,8 +68,10 @@ def _path_size(path: Path) -> int:
                 total += int(entry.stat(follow_symlinks=False).st_size)
             elif entry.is_dir(follow_symlinks=False):
                 total += _path_size(Path(entry.path))
-        except OSError:
-            continue
+        except OSError as error:
+            raise StorageCapacityMeasurementError(
+                StorageCapacityMeasurementError.code
+            ) from error
     return total
 
 

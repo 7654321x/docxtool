@@ -1,7 +1,9 @@
 from copy import deepcopy
 
 from docx import Document
+from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+import pytest
 
 from docxtool.document.engine.document_structure import (
     BOUNDARY_RULES,
@@ -27,6 +29,15 @@ def paragraph(text, type_id, *, tokens=(), meta=None):
         meta or {},
         list(tokens),
     )
+
+
+def section_break(section_type=None):
+    value = OxmlElement("w:sectPr")
+    if section_type is not None:
+        kind = OxmlElement("w:type")
+        kind.set(qn("w:val"), section_type)
+        value.append(kind)
+    return value
 
 
 def letterhead(style_id):
@@ -305,7 +316,7 @@ def test_page_break_before_and_section_break_are_detected():
         paragraph("标题", "title"),
         paragraph("正文", "body"),
         paragraph("附件1", "attachment_page_mark", meta={"page_break_before": True}),
-        paragraph("附件正文", "attachment_body", meta={"sectPr": object()}),
+        paragraph("附件正文", "attachment_body", meta={"sectPr": section_break()}),
     ])
     structure = analyze_document_structure(data)
 
@@ -313,6 +324,37 @@ def test_page_break_before_and_section_break_are_detected():
     assert [item.evidence[0] for item in structure.elements if item.kind == ElementKind.PAGE_BREAK] == [
         "ooxml:pageBreakBefore", "ooxml:sectPr",
     ]
+
+
+def test_continuous_section_break_is_not_a_page_break_or_attachment_boundary():
+    data = DocumentData(paragraphs=[
+        paragraph("标题", "title"),
+        paragraph("正文", "body", meta={"sectPr": section_break("continuous")}),
+        paragraph("附件1", "attachment_page_mark"),
+        paragraph("附件正文", "attachment_body"),
+    ])
+
+    structure = analyze_document_structure(data)
+
+    assert not [item for item in structure.elements if item.kind == ElementKind.PAGE_BREAK]
+    assert structure.attachments == ()
+
+
+@pytest.mark.parametrize("section_type", ("nextPage", "evenPage", "oddPage"))
+def test_page_section_break_types_create_real_attachment_boundary(section_type: str):
+    data = DocumentData(paragraphs=[
+        paragraph("标题", "title"),
+        paragraph("正文", "body", meta={"sectPr": section_break(section_type)}),
+        paragraph("附件1", "attachment_page_mark"),
+        paragraph("附件正文", "attachment_body"),
+    ])
+
+    structure = analyze_document_structure(data)
+
+    assert [item.evidence for item in structure.elements if item.kind == ElementKind.PAGE_BREAK] == [
+        ("ooxml:sectPr",)
+    ]
+    assert len(structure.attachments) == 1
 
 
 def test_empty_spacing_does_not_change_structure():

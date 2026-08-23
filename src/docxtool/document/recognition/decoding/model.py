@@ -10,6 +10,11 @@ from ..global_context import DocumentContext
 from ..model import DocumentMode, ParagraphType, SectionKind
 
 
+MAIN_TITLE_BLOCK_TYPES = frozenset(
+    {ParagraphType.MAIN_TITLE, ParagraphType.TITLE_CONTINUATION}
+)
+
+
 @dataclass(frozen=True)
 class _Context(CandidateContext):
     mode: DocumentMode
@@ -20,6 +25,7 @@ class _Context(CandidateContext):
     boundary_before: bool = False
     document_context: DocumentContext | None = None
     main_title_started: bool = False
+    main_title_closed: bool = False
 
 
 @dataclass(frozen=True)
@@ -37,3 +43,4 @@ class _Beam:
     eligible_candidate_options: tuple[tuple[Candidate, ...], ...] = ()
     competitive_candidate_options: tuple[tuple[Candidate, ...], ...] = ()
     main_title_started: bool = False
+    main_title_closed: bool = False

@@ -360,7 +360,7 @@ from docxtool.web.responses import (
     upload_ip_banned_error as _responses_upload_ip_banned_error,
     upload_limit_exceeded_error as _responses_upload_limit_exceeded_error,
     upload_rate_limited_error as _responses_upload_rate_limited_error,
-    storage_capacity_exceeded_error as _responses_storage_capacity_exceeded_error,
+    storage_capacity_error as _responses_storage_capacity_error,
     upload_timeout_error as _responses_upload_timeout_error,
 )
 from docxtool.web.server_runtime import run_http_service as _runtime_run_http_service

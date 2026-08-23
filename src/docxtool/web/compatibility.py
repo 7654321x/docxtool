@@ -6,6 +6,8 @@ from __future__ import annotations
 import functools
 import time
 from docxtool.web.hooks import sync_app_namespace
+from docxtool.web.responses import storage_capacity_error as _responses_storage_capacity_error
+from docxtool.web.storage_capacity import StorageCapacityError as _StorageCapacityError
 
 
 def _sync_from_app() -> None:
@@ -475,6 +477,20 @@ def _ensure_workers_started():
         start_threads=_task_worker_start_threads,
     )
 
+def _storage_capacity_failure_result(result: dict, error_code: str) -> dict:
+    """Return a stable terminal result for a failed storage admission check."""
+    code, message, _ = _responses_storage_capacity_error(error_code)
+    return {
+        **result,
+        "status": "error",
+        "output_path": "",
+        "output_filename": "",
+        "error": message,
+        "error_message": message,
+        "error_code": code,
+    }
+
+
 def _process_task(task_id: str, input_path: str, orig_name: str = "upload.docx", ip: str = "", ua: str = "",
                   format_config: dict = None, request_meta: dict = None):
     """Choose the execution boundary and persist the terminal task state.
@@ -503,13 +519,10 @@ def _process_task(task_id: str, input_path: str, orig_name: str = "upload.docx",
             policy=_STORAGE_CAPACITY_POLICY,
             paths=_managed_storage_paths(),
         )
-    except _StorageCapacityError:
-        result = {
-            "status": "error",
-            "error": "服务器存储空间不足",
-            "error_message": "服务器存储空间不足",
-            "error_code": "STORAGE_CAPACITY_EXCEEDED",
-        }
+    except _StorageCapacityError as error:
+        result = _storage_capacity_failure_result(
+            {}, str(getattr(error, "code", ""))
+        )
         _record_task_result(task_id, input_path, orig_name, ip, ua, result)
         return result
     try:
@@ -541,24 +554,23 @@ def _validate_task_output_capacity(result: dict, *, reservation_id: str) -> dict
     _storage_release(reservation_id)
     if result.get("status") != "done":
         return result
-    status = _storage_capacity_status(
-        _STORAGE_CAPACITY_POLICY,
-        _managed_storage_paths(),
-    )
-    if status["ok"]:
+    try:
+        status = _storage_capacity_status(
+            _STORAGE_CAPACITY_POLICY,
+            _managed_storage_paths(),
+        )
+    except _StorageCapacityError as error:
+        status = None
+        error_code = str(getattr(error, "code", ""))
+    if status is not None and status["ok"]:
         return result
     output_path = str(result.get("output_path", "") or "")
     if output_path:
         _cleanup_output_path(output_path)
-    return {
-        **result,
-        "status": "error",
-        "output_path": "",
-        "output_filename": "",
-        "error": "服务器存储空间不足",
-        "error_message": "服务器存储空间不足",
-        "error_code": "STORAGE_CAPACITY_EXCEEDED",
-    }
+    return _storage_capacity_failure_result(
+        result,
+        error_code if status is None else "STORAGE_CAPACITY_EXCEEDED",
+    )
 
 def _cleanup_expired_outputs(now: float = None) -> dict:
     """兼容旧入口：生成文件永久保留，不按时间清理。"""
@@ -936,10 +948,18 @@ def _ready_payload() -> dict:
             _task_worker_readiness(WORKER_THREADS, MAX_WORKERS, WORKERS_LOCK)["ok"]
         ),
     )
-    storage = _storage_capacity_status(
-        _STORAGE_CAPACITY_POLICY,
-        _managed_storage_paths(),
-    )
+    try:
+        storage = _storage_capacity_status(
+            _STORAGE_CAPACITY_POLICY,
+            _managed_storage_paths(),
+        )
+    except _StorageCapacityError as error:
+        storage = {
+            "ok": False,
+            "capacity_ok": False,
+            "free_space_ok": False,
+            "error_code": str(getattr(error, "code", "")),
+        }
     checks = dict(payload["checks"])
     checks["storage_capacity"] = bool(storage["capacity_ok"])
     checks["storage_free_space"] = bool(storage["free_space_ok"])

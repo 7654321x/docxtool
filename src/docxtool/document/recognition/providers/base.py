@@ -39,6 +39,7 @@ class CandidateContext(Protocol):
     boundary_before: bool
     document_context: DocumentContext
     main_title_started: bool
+    main_title_closed: bool
 
 
 class CandidateProvider(Protocol):

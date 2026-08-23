@@ -21,7 +21,7 @@ from ..version import (
     RECOGNITION_VERSION_TAG,
 )
 from .candidate_selection import _candidates, _limit_candidates, _mode_as_legacy
-from .model import _Beam, _Context
+from .model import MAIN_TITLE_BLOCK_TYPES, _Beam, _Context
 from .review import _review_assessment
 from .transitions import _hard_veto, _transition
 
@@ -76,6 +76,7 @@ def apply_recognition(
                 boundary_before=boundary_before,
                 document_context=document_context,
                 main_title_started=beam.main_title_started,
+                main_title_closed=beam.main_title_closed,
             )
             raw_candidates = tuple(
                 _candidates(
@@ -133,6 +134,11 @@ def apply_recognition(
                         beam.eligible_candidate_options + (eligible_candidates,),
                         beam.competitive_candidate_options + (competitive_candidates,),
                         beam.main_title_started or candidate.paragraph_type == ParagraphType.MAIN_TITLE,
+                        beam.main_title_closed
+                        or (
+                            beam.main_title_started
+                            and candidate.paragraph_type not in MAIN_TITLE_BLOCK_TYPES
+                        ),
                     )
                 )
         if not next_beams:
@@ -162,6 +168,7 @@ def apply_recognition(
                     beam.eligible_candidate_options + (eligible_candidates,),
                     beam.competitive_candidate_options + ((fallback,),),
                     beam.main_title_started,
+                    beam.main_title_closed or beam.main_title_started,
                 )
                 for beam, (
                     raw_candidates,

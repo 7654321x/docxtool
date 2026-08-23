@@ -141,6 +141,13 @@ def storage_capacity_exceeded_error() -> tuple[str, str, int]:
     return "STORAGE_CAPACITY_EXCEEDED", "服务器存储空间不足，暂时无法接收新文件", 507
 
 
+def storage_capacity_error(error_code: str) -> tuple[str, str, int]:
+    """Return the stable public response for a storage admission failure."""
+    if error_code == "STORAGE_CAPACITY_MEASUREMENT_FAILED":
+        return error_code, "服务器存储状态暂时无法确认，请稍后重试", 503
+    return storage_capacity_exceeded_error()
+
+
 def incomplete_upload_error() -> tuple[str, str, int]:
     """无需传入数据，返回上传内容读取不完整的错误码、提示和状态码。"""
     return "INCOMPLETE_UPLOAD", "读取不完整", 400

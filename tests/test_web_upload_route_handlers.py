@@ -87,6 +87,10 @@ class FakeStorageCapacityError(Exception):
     pass
 
 
+class FakeStorageMeasurementError(FakeStorageCapacityError):
+    code = "STORAGE_CAPACITY_MEASUREMENT_FAILED"
+
+
 def _default_kwargs(tmp_path: Path, logger: FakeLogger) -> dict:
     """传入临时目录和 logger，返回上传处理器测试所需的默认依赖。"""
     return {
@@ -128,7 +132,7 @@ def _default_kwargs(tmp_path: Path, logger: FakeLogger) -> dict:
         "reserve_storage": lambda _reservation_id, _size: None,
         "release_storage": lambda _reservation_id: None,
         "storage_capacity_error_type": RuntimeError,
-        "storage_capacity_exceeded_error": lambda: (
+        "storage_capacity_error": lambda _error: (
             "STORAGE_CAPACITY_EXCEEDED",
             "服务器存储空间不足",
             507,
@@ -188,6 +192,36 @@ def test_handle_upload_raw_rejects_capacity_before_creating_directory(tmp_path: 
             ("STORAGE_CAPACITY_EXCEEDED", "服务器存储空间不足", 507),
         )
     ]
+    assert not (tmp_path / "task-1").exists()
+
+
+def test_handle_upload_raw_rejects_measurement_failure_before_reading_body(tmp_path: Path) -> None:
+    logger = FakeLogger()
+    kwargs = _default_kwargs(tmp_path, logger)
+    kwargs["storage_capacity_error_type"] = FakeStorageMeasurementError
+    kwargs["reserve_storage"] = lambda _task_id, _size: (_ for _ in ()).throw(
+        FakeStorageMeasurementError()
+    )
+    kwargs["storage_capacity_error"] = lambda error: (
+        error.code,
+        "服务器存储状态暂时无法确认，请稍后重试",
+        503,
+    )
+    handler = FakeHandler(b"docx")
+
+    handle_upload_raw(handler, **kwargs)
+
+    assert handler.responses == [
+        (
+            "json_error_fields",
+            (
+                "STORAGE_CAPACITY_MEASUREMENT_FAILED",
+                "服务器存储状态暂时无法确认，请稍后重试",
+                503,
+            ),
+        )
+    ]
+    assert handler.rfile.tell() == 0
     assert not (tmp_path / "task-1").exists()
 
 

@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.8.2 - 2026-08-23
+
+- Closed the main-title lifecycle so a completed title block cannot reopen from later title-continuation candidates, and removed the synthetic body fallback that could hide invalid title paths.
+- Distinguished continuous section breaks from real page breaks in the internal document-structure model, preserving attachment boundaries only when page-break evidence exists.
+- Made managed-storage capacity measurement fail closed on filesystem I/O errors, preventing uploads or processing from bypassing configured capacity protection.
+
 ## 5.8.1 - 2026-08-23
 
 - Added an internal full-document structure tree with source-order conservation, heading hierarchy, safe diagnostics, and no change to existing rendering behavior.

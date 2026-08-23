@@ -5,6 +5,10 @@ from __future__ import annotations
 from typing import Callable, List
 
 from docxtool.document.models import InlineToken
+from docxtool.document.text.inline_tokens import inline_tokens_text
+
+
+__all__ = ["extract_inline_tokens", "inline_tokens_text", "normalize_inline_tokens"]
 
 
 def extract_inline_tokens(paragraph) -> List[InlineToken]:

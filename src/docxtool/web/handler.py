@@ -667,7 +667,9 @@ class Handler(BaseHTTPRequestHandler):
             reserve_storage=_reserve_upload_storage,
             release_storage=_storage_release,
             storage_capacity_error_type=_StorageCapacityError,
-            storage_capacity_exceeded_error=_responses_storage_capacity_exceeded_error,
+            storage_capacity_error=lambda error: _responses_storage_capacity_error(
+                str(getattr(error, "code", ""))
+            ),
         )
 
     def _handle_status(self, task_id: str):

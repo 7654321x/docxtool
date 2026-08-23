@@ -8,7 +8,7 @@ from ..candidates import Candidate
 from ..features import DocumentBlock, ends_with_unicode_punctuation
 from ..model import DocumentMode, ParagraphType, SectionKind
 from .candidate_selection import _MEETING_LABELS
-from .model import _Context
+from .model import MAIN_TITLE_BLOCK_TYPES, _Context
 
 
 def _transition(previous: ParagraphType | None, current: Candidate, previous_section: SectionKind | None, mode: DocumentMode, boundary_before: bool) -> float:
@@ -41,6 +41,11 @@ def _transition(previous: ParagraphType | None, current: Candidate, previous_sec
 def _hard_veto(candidate: Candidate, features, mode: DocumentMode, context: _Context, block: DocumentBlock) -> bool:
     # Structural facts veto visually plausible headings before scoring.
     if (
+        candidate.paragraph_type in MAIN_TITLE_BLOCK_TYPES
+        and context.main_title_closed
+    ):
+        return True
+    if (
         candidate.paragraph_type == ParagraphType.MAIN_TITLE
         and context.main_title_started
     ):
@@ -70,10 +75,14 @@ def _hard_veto(candidate: Candidate, features, mode: DocumentMode, context: _Con
     if features.recipient_match and candidate.paragraph_type == ParagraphType.TITLE_CONTINUATION:
         return True
     if (
-        candidate.paragraph_type in {ParagraphType.MAIN_TITLE, ParagraphType.TITLE_CONTINUATION}
+        candidate.paragraph_type in MAIN_TITLE_BLOCK_TYPES
         and context.document_context is not None
         and not context.document_context.before_body(context.index)
-        and not (candidate.source == "core" and candidate.score >= 0.85)
+        and not (
+            candidate.paragraph_type == ParagraphType.MAIN_TITLE
+            and not context.main_title_started
+            and not context.previous_types
+        )
     ):
         return True
     if (

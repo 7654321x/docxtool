@@ -120,7 +120,7 @@ def test_multiline_main_title_closes_before_date_role_and_recipient() -> None:
     ]
 
 
-def test_main_title_cannot_restart_after_front_metadata() -> None:
+def test_main_title_restart_after_front_metadata_fails_authoritatively() -> None:
     reopened = _paragraph(
         "补充说明",
         "title",
@@ -137,11 +137,10 @@ def test_main_title_cannot_restart_after_front_metadata() -> None:
         _paragraph("现将有关情况说明如下，请结合实际抓好落实。", "body", 4),
     )
 
-    apply_recognition(data)
-
-    assert reopened.type_id != "title"
-    trace = data.recognition_diagnostics["candidate_trace"][2]
-    assert "main_title" in [item["type"] for item in trace["vetoed_candidates"]]
+    with pytest.raises(
+        RuntimeError, match="RECOGNITION_ALL_CANDIDATES_VETOED: paragraph_index=2"
+    ):
+        apply_recognition(data)
 
 
 def test_title2_remains_available_after_body_and_does_not_close_title2_sequence() -> None:

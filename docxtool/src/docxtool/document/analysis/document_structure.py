@@ -701,7 +701,7 @@ def _collect_elements(paragraphs: Iterable) -> tuple[ElementRef, ...]:
                 _semantic_type_id(paragraph),
             )
         )
-        if _has_section_break(paragraph):
+        if _section_break_starts_new_page(paragraph):
             pending.append(
                 (
                     ElementKind.PAGE_BREAK,
@@ -783,8 +783,20 @@ def _xml_element(holder):
     return element if element is not None else getattr(holder, "_element", None)
 
 
-def _has_section_break(paragraph) -> bool:
-    return (getattr(paragraph, "meta", {}) or {}).get("sectPr") is not None
+def _section_break_starts_new_page(paragraph) -> bool:
+    """Return whether a paragraph section break is an actual page boundary."""
+
+    sect_pr = (getattr(paragraph, "meta", {}) or {}).get("sectPr")
+    if sect_pr is None:
+        return False
+    find = getattr(sect_pr, "find", None)
+    if not callable(find):
+        return False
+    section_type = find(qn("w:type"))
+    if section_type is None:
+        # OOXML defaults a section break without w:type to nextPage.
+        return True
+    return section_type.get(qn("w:val"), "") in {"nextPage", "evenPage", "oddPage"}
 
 
 def _front_matter_range(elements):

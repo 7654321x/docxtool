@@ -58,3 +58,32 @@ def test_render_monitor_dashboard_html_uses_injected_stats_and_fragments() -> No
     assert 'href="/admin/web"' in html
     assert 'action="/admin/web"' in html
     assert "最后生成：2026-08-02 05:30:00" in html
+
+
+def test_monitor_shows_unknown_storage_when_capacity_measurement_fails() -> None:
+    html = render_monitor_dashboard_html(
+        {"query": {"recent_size": 20, "ip_size": 10}},
+        "csrf-token",
+        limit_settings=lambda: {"enabled": True, "window_seconds": 60, "count": 5},
+        csrf_hidden_input=lambda token: token,
+        normalize_monitor_query=lambda: {"recent_size": 50, "ip_size": 50},
+        pager_html=lambda *_args: "",
+        ready_payload=lambda: {
+            "ok": False,
+            "checks": {"storage_capacity": False},
+            "storage": {"error_code": "STORAGE_CAPACITY_MEASUREMENT_FAILED"},
+        },
+        version_payload=lambda: {"version": "5.8.1"},
+        render_recent_task_rows=lambda *_args: [],
+        render_top_ip_rows=lambda *_args: "",
+        render_banned_ip_rows=lambda *_args: "",
+        render_trend_bars=lambda _trend: "",
+        render_health_check_items=lambda _ready: "",
+        admin_url=lambda path, **_kwargs: path,
+        html_escape=lambda value: value,
+        now_local=lambda: "2026-08-02 05:30:00",
+        max_monitor_page_size=100,
+    )
+
+    assert "<b>未知</b><span>托管容量</span>" in html
+    assert "<b>未知</b><span>磁盘剩余</span>" in html
