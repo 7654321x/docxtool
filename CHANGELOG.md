@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.8.1 - 2026-08-23
+
+- Added an internal full-document structure tree with source-order conservation, heading hierarchy, safe diagnostics, and no change to existing rendering behavior.
+- Included the current WPS, Web, Reader, document-processing, capacity, authorization, and diagnostics reliability improvements in the release bundle.
+
 ## 5.8.0 - 2026-08-21
 
 - Unified the production logging protocol across document processing, rendering, Web task results, Reader, and WPS Control boundaries, with structured lifecycle events, safe context, and actionable failures.

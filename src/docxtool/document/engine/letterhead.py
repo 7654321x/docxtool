@@ -67,9 +67,10 @@ def _set_run_font(
     run.font.size = Pt(size_pt)
     rpr = run._element.get_or_add_rPr()
     rpr.rFonts.set(qn("w:eastAsia"), font_name)
-    rpr.rFonts.set(qn("w:ascii"), "Times New Roman")
-    rpr.rFonts.set(qn("w:hAnsi"), "Times New Roman")
-    rpr.rFonts.set(qn("w:cs"), "Times New Roman")
+    rpr.rFonts.set(qn("w:ascii"), font_name)
+    rpr.rFonts.set(qn("w:hAnsi"), font_name)
+    rpr.rFonts.set(qn("w:cs"), font_name)
+    rpr.rFonts.set(qn("w:hint"), "eastAsia")
     if color:
         run.font.color.rgb = RGBColor.from_string(color)
 

@@ -29,6 +29,17 @@ ADMIN_CSRF_HEADER = "X-CSRF-Token"
 DEFAULT_ADMIN_SESSION_TTL_SECONDS = 12 * 60 * 60
 
 
+def _positive_gib_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, str(default))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f"[配置错误] {name} must be a positive integer") from exc
+    if value <= 0:
+        raise SystemExit(f"[配置错误] {name} must be a positive integer")
+    return value * 1024 * 1024 * 1024
+
+
 @dataclass(frozen=True)
 class RuntimePaths:
     base_dir: str
@@ -78,6 +89,8 @@ class EnvironmentConfig:
     max_docx_xml_bytes: int
     max_docx_media_bytes: int
     max_docx_compression_ratio: int
+    max_managed_storage_bytes: int
+    min_free_disk_bytes: int
     trust_proxy_headers: bool
     trusted_proxy_ips: set[str]
 
@@ -196,6 +209,8 @@ def load_environment_config(load_secret: Callable[[str, str], str]) -> Environme
         max_docx_xml_bytes=parse_int_env("MAX_DOCX_XML_SIZE_MB", 20) * 1024 * 1024,
         max_docx_media_bytes=parse_int_env("MAX_DOCX_MEDIA_SIZE_MB", 30) * 1024 * 1024,
         max_docx_compression_ratio=parse_int_env("MAX_DOCX_COMPRESSION_RATIO", 100),
+        max_managed_storage_bytes=_positive_gib_env("MAX_MANAGED_STORAGE_GB", 20),
+        min_free_disk_bytes=_positive_gib_env("MIN_FREE_DISK_GB", 5),
         trust_proxy_headers=trust_proxy_headers,
         trusted_proxy_ips={
             ip.strip()

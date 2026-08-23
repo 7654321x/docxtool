@@ -151,7 +151,7 @@ class ProcessingFlagsTest(unittest.TestCase):
                     ("title_cont", "中共内江市东兴区政协党组班子"),
                     ("title_cont", "2025年度民主生活会对照检查材料"),
                     ("role_name", "区政协办公室主任  李弟弟"),
-                    ("heading1", "一、一级标题。"),
+                    ("heading1", "一、一级标题"),
                     ("body", "这里是应当作为正文保留的完整说明文字。"),
                 ],
             )
@@ -164,6 +164,13 @@ class ProcessingFlagsTest(unittest.TestCase):
                     ("sign_date", "2025年10月15日"),
                 ],
             )
+            self.assertTrue(any(
+                change.action == "normalize_heading_terminal_period"
+                and change.before == "一、一级标题。"
+                and change.after == "一、一级标题"
+                and change.applied
+                for change in data.normalization_changes
+            ))
 
     def test_smart_mode_splits_heading_body_despite_inline_page_break(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -181,7 +188,7 @@ class ProcessingFlagsTest(unittest.TestCase):
             self.assertEqual(
                 [(item.type_id, item.text) for item in data.paragraphs],
                 [
-                    ("heading1", "一、一级标题。"),
+                    ("heading1", "一、一级标题"),
                     ("body", "这里是应当独立排版的正文前半部分，后半部分仍应识别为同一段正文内容。"),
                 ],
             )
@@ -229,7 +236,7 @@ class ProcessingFlagsTest(unittest.TestCase):
             self.assertEqual(
                 [(item.type_id, item.text) for item in data.paragraphs],
                 [
-                    ("heading1", "一、总体要求。"),
+                    ("heading1", "一、总体要求"),
                     ("body", "正文内容完整保留。"),
                     ("addressing", "各位委员、同志们！"),
                     ("body", "后续正文继续正常排版。"),

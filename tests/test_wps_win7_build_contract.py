@@ -32,3 +32,18 @@ def test_wps_build_refreshes_the_project_metadata_before_freezing() -> None:
     assert "--no-build-isolation" in build_script
     assert "metadata.version('docxtool')" in build_script
     assert "WPS_BUILD_PACKAGE_VERSION_MISMATCH" in build_script
+
+
+def test_wps_build_dependencies_are_hash_locked() -> None:
+    build_script = (ROOT / "apps" / "wps" / "scripts" / "build-exe.ps1").read_text(
+        encoding="utf-8"
+    )
+    lock_text = (ROOT / "apps" / "wps" / "requirements-build.lock").read_text(
+        encoding="utf-8"
+    )
+
+    assert "--require-hashes" in build_script
+    assert "requirements-build.lock" in build_script
+    for package in ("pyinstaller==6.22.0", "pyside2 @", "shiboken2 @"):
+        assert package in lock_text
+    assert lock_text.count("--hash=sha256:") >= 10

@@ -11,7 +11,7 @@ from typing import Callable, Mapping
 
 from .config import WPS_SESSION_TTL_SECONDS
 
-LOGGER = logging.getLogger("docx_tool")
+LOGGER = logging.getLogger("docx_tool.wps")
 _SESSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
 
 
@@ -117,6 +117,44 @@ def authenticated_session(
             conn.close()
     return {
         "session_hash": token_digest,
+        "user_id": row["user_id"],
+        "device_id": row["device_id"],
+        "username": row["username"],
+        "user_status": row["user_status"],
+        "device_name": row["device_name"],
+        "platform": row["platform"],
+        "device_status": row["device_status"],
+        "device_last_seen_at": int(row["device_last_seen_at"]),
+        "app_version": row["app_version"],
+        "created_at": int(row["created_at"]),
+        "expires_at": int(row["expires_at"]),
+    }
+
+
+def require_active_principal(conn, principal: Mapping[str, object], now: int) -> dict:
+    """Revalidate a detached principal inside the caller-owned write transaction."""
+    row = conn.execute(
+        """SELECT s.*, u.username, u.status AS user_status,
+                  d.device_name, d.platform, d.status AS device_status,
+                  d.last_seen_at AS device_last_seen_at
+           FROM wps_sessions s
+           JOIN wps_users u ON u.id=s.user_id
+           JOIN wps_devices d ON d.id=s.device_id
+           WHERE s.session_hash=?""",
+        (principal["session_hash"],),
+    ).fetchone()
+    if row is None:
+        raise WpsAuthError("SESSION_INVALID", "登录状态无效，请重新登录", 401)
+    if row["user_id"] != principal.get("user_id") or row["device_id"] != principal.get("device_id"):
+        raise WpsAuthError("SESSION_INVALID", "登录状态无效，请重新登录", 401)
+    if int(row["expires_at"]) <= int(now):
+        raise WpsAuthError("SESSION_EXPIRED", "登录已过期，请重新登录", 401)
+    if row["user_status"] != "active":
+        raise WpsAuthError("ACCOUNT_DISABLED", "账号已停用", 403)
+    if row["device_status"] != "active":
+        raise WpsAuthError("DEVICE_DISABLED", "当前设备已停用", 403)
+    return {
+        "session_hash": row["session_hash"],
         "user_id": row["user_id"],
         "device_id": row["device_id"],
         "username": row["username"],

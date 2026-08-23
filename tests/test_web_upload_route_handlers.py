@@ -83,6 +83,10 @@ class FakeDocxValidationError(Exception):
         self.status = 400
 
 
+class FakeStorageCapacityError(Exception):
+    pass
+
+
 def _default_kwargs(tmp_path: Path, logger: FakeLogger) -> dict:
     """传入临时目录和 logger，返回上传处理器测试所需的默认依赖。"""
     return {
@@ -121,6 +125,14 @@ def _default_kwargs(tmp_path: Path, logger: FakeLogger) -> dict:
         "optional_set_cookie_headers": lambda cookie: [("Set-Cookie", cookie)] if cookie else [],
         "file_too_large_error": lambda: ("FILE_TOO_LARGE", "文件过大", 413),
         "internal_server_error": lambda: ("INTERNAL", "内部错误", 500),
+        "reserve_storage": lambda _reservation_id, _size: None,
+        "release_storage": lambda _reservation_id: None,
+        "storage_capacity_error_type": RuntimeError,
+        "storage_capacity_exceeded_error": lambda: (
+            "STORAGE_CAPACITY_EXCEEDED",
+            "服务器存储空间不足",
+            507,
+        ),
     }
 
 
@@ -157,6 +169,26 @@ def test_handle_upload_raw_returns_format_config_error(tmp_path: Path) -> None:
     assert handler.responses == [
         ("json_error", ("BAD_CONFIG", "配置错误", 400, "X-Format-Config", "invalid"))
     ]
+
+
+def test_handle_upload_raw_rejects_capacity_before_creating_directory(tmp_path: Path) -> None:
+    logger = FakeLogger()
+    kwargs = _default_kwargs(tmp_path, logger)
+    kwargs["storage_capacity_error_type"] = FakeStorageCapacityError
+    kwargs["reserve_storage"] = lambda _task_id, _size: (_ for _ in ()).throw(
+        FakeStorageCapacityError()
+    )
+    handler = FakeHandler(b"docx")
+
+    handle_upload_raw(handler, **kwargs)
+
+    assert handler.responses == [
+        (
+            "json_error_fields",
+            ("STORAGE_CAPACITY_EXCEEDED", "服务器存储空间不足", 507),
+        )
+    ]
+    assert not (tmp_path / "task-1").exists()
 
 
 def test_handle_upload_raw_cleans_incomplete_upload(tmp_path: Path) -> None:

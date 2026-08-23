@@ -46,9 +46,7 @@ def dispatch_reader_get(
                 else None
             ),
             "chapters": (
-                [asdict(chapter) for chapter in service.list_chapters(state["current_book"].id)]
-                if state["current_book"] is not None
-                else []
+                [asdict(chapter) for chapter in state["chapters"]]
             ),
             "settings": asdict(state["settings"]),
         }
@@ -113,6 +111,7 @@ def dispatch_reader_post(
             _required_body_int(body, "chapter_index", "READER_PROGRESS_INVALID"),
             _required_body_int(body, "text_offset", "READER_PROGRESS_INVALID"),
             _required_body_number(body, "scroll_ratio", "READER_PROGRESS_INVALID"),
+            _required_body_int(body, "revision", "READER_PROGRESS_INVALID"),
         )
         _log("INFO", "reader.progress.saved", "阅读进度已保存", request_id, book_id_short=progress.book_id[:12])
         return {"progress": asdict(progress)}

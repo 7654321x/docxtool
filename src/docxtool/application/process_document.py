@@ -126,7 +126,7 @@ def process_uploaded_docx_task(
         log_event(
             logger,
             20,
-            "task.start",
+            "document.process.start",
             "开始处理上传文档",
             module="web",
             component="task",
@@ -230,7 +230,7 @@ def process_uploaded_docx_task(
         log_event(
             logger,
             20,
-            "task.complete",
+            "document.process.complete",
             "文档处理完成",
             module="web",
             component="task",
@@ -265,7 +265,7 @@ def process_uploaded_docx_task(
         log_event(
             logger,
             40,
-            "task.failed",
+            "document.process.failed",
             "文档处理失败",
             module="web",
             component="task",

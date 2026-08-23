@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from docxtool.document.errors import ExportError
+
 
 TYPE_TO_RULE_INDEX: dict[str, int] = {
     "title": 0,
@@ -30,6 +32,12 @@ TYPE_TO_RULE_INDEX: dict[str, int] = {
     "attachment_page_mark": 19,
     "attachment_title": 20,
     "attachment_body": 21,
+    "note": 5,
+    "list": 5,
+    "list_item": 5,
+    "quote": 5,
+    "annotation": 5,
+    "closing": 5,
     "sign_org": 22,
     "sign_date": 23,
     "number": 6,
@@ -64,9 +72,12 @@ STRUCTURE_SENSITIVE_TYPES = frozenset({
 })
 
 
-def rule_index_for_type(type_id: str) -> int | None:
-    """查询样式规则行；传入 type_id，返回行号或 None。"""
-    return TYPE_TO_RULE_INDEX.get(type_id)
+def rule_index_for_type(type_id: str) -> int:
+    """查询样式规则行；未知文本类型立即中止渲染。"""
+    try:
+        return TYPE_TO_RULE_INDEX[type_id]
+    except KeyError as exc:
+        raise ExportError(f"RENDER_TYPE_UNSUPPORTED:{type_id}") from exc
 
 
 def is_head_type_requiring_gap(type_id: str) -> bool:

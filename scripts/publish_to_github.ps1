@@ -202,7 +202,7 @@ try {
         $nodeTestFiles = @(Get-ChildItem -LiteralPath "tests", "apps/wps/tests" -File -Recurse -Filter "*.test.mjs" |
             ForEach-Object { [System.IO.Path]::GetRelativePath($SourceRoot, $_.FullName) })
         Invoke-Checked $scanPython @("-m", "pytest")
-        Invoke-Checked $scanPython @("-m", "ruff", "check", "src", "tests", "scripts")
+        Invoke-Checked $scanPython @("-m", "ruff", "check", "src", "tests", "scripts", "apps/reader", "apps/wps")
         if ($nodeTestFiles) {
             Invoke-Checked node (@("--test") + $nodeTestFiles)
         }

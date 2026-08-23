@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Tuple
 
-from docxtool.document.segmentation.source_locator import visible_character_count
+from docxtool.document.text.source_locator import visible_character_count
 
 
 def validate_source_span_partition(source: str, spans: list[Tuple[int, int]]) -> None:

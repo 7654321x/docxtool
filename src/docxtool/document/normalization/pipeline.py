@@ -10,6 +10,8 @@ from __future__ import annotations
 
 from typing import Any, Callable, Iterable, Sequence
 
+from docxtool.document.normalization.render_effects import prepare_render_effects
+
 
 def capture_pre_normalization_snapshot(
     data: Any,
@@ -135,6 +137,14 @@ def apply_post_recognition_normalization(
         normalize_tail_structures_func(data.paragraphs)
         reorder_attachment_note_before_signature_func(data.paragraphs)
         assign_numbering_func(data.paragraphs, rules)
+    prepare_render_effects(
+        data,
+        strict_preservation=strict_preservation,
+        record_heading_period_changes=(
+            structural_preservation and not local_scope
+        ),
+    )
+    if not strict_preservation and not (structural_preservation and not local_scope):
         record_applied_normalization_changes_func(data, before_normalization)
 
     if structural_preservation and numbering_enabled:

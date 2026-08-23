@@ -3,7 +3,108 @@
 
 from __future__ import annotations
 
+import logging
+
+from docxtool.document.errors import ExportError
+from docxtool.document.diagnostics.logging import log_event
+
+from .render_types import rule_index_for_type
 from .special_items import render_special_item
+from .inline_effects import INLINE_HEADING_BODY_MIN_CHARS
+
+
+def _run_style_diagnostic(paragraph, *, limit: int = 24) -> str:
+    """Return run lengths and applied font properties without exposing text."""
+    parts = []
+    for run in list(paragraph.runs)[:limit]:
+        rpr = run._element.rPr
+        rfonts = rpr.rFonts if rpr is not None else None
+        font = run.font
+        size = font.size.pt if font.size is not None else None
+        parts.append(
+            ":".join(
+                (
+                    str(len(run.text or "")),
+                    str(rfonts.get(qn("w:eastAsia"), "") if rfonts is not None else ""),
+                    str(rfonts.get(qn("w:ascii"), "") if rfonts is not None else ""),
+                    str(rfonts.get(qn("w:hAnsi"), "") if rfonts is not None else ""),
+                    str(rfonts.get(qn("w:hint"), "") if rfonts is not None else ""),
+                    "" if size is None else f"{size:g}",
+                    "" if font.bold is None else str(bool(font.bold)),
+                )
+            )
+        )
+    if len(paragraph.runs) > limit:
+        parts.append(f"...+{len(paragraph.runs) - limit}")
+    return ";".join(parts)
+
+
+def _log_heading2_inline_diagnostic(
+    paragraph,
+    *,
+    event: str,
+    paragraph_index: int,
+    source_text_length: int,
+    source_inline_body_start,
+    rendered_inline_body_start,
+    strict_preservation: bool,
+    heading_rule,
+    body_rule,
+    run_count_before=None,
+    split_applied=None,
+    offset_corrected=None,
+) -> None:
+    full_text = paragraph.text or ""
+    period_index = full_text.find("。")
+    body_text_length = (
+        len(full_text[rendered_inline_body_start:].strip())
+        if isinstance(rendered_inline_body_start, int)
+        and 0 <= rendered_inline_body_start <= len(full_text)
+        else 0
+    )
+    log_event(
+        logger,
+        logging.DEBUG,
+        event,
+        "二级标题行内正文样式诊断",
+        module="engine",
+        component="paragraph_renderer",
+        fields={
+            "paragraph_index": paragraph_index,
+            "original_text_length": source_text_length,
+            "rendered_text_length": len(full_text),
+            "source_inline_body_start": source_inline_body_start,
+            "rendered_inline_body_start": rendered_inline_body_start,
+            "period_index": period_index,
+            "body_text_length": body_text_length,
+            "run_count_before": run_count_before,
+            "run_count_after": len(paragraph.runs),
+            "run_style_signature": _run_style_diagnostic(paragraph),
+            "split_applied": split_applied,
+            "offset_corrected": offset_corrected,
+            "strict_preservation": strict_preservation,
+            "heading_font": getattr(heading_rule, "font", None),
+            "body_font": getattr(body_rule, "font", None),
+            "heading_size_pt": getattr(heading_rule, "font_size_pt", None),
+            "body_size_pt": getattr(body_rule, "font_size_pt", None),
+            "heading_bold": getattr(heading_rule, "bold", None),
+            "body_bold": getattr(body_rule, "bold", None),
+        },
+    )
+
+
+def _resolve_heading2_period_split_at(paragraph, source_inline_body_start):
+    """Resolve a period-body split against the final visible paragraph text."""
+    if not isinstance(source_inline_body_start, int) or source_inline_body_start <= 0:
+        return None
+    full_text = paragraph.text or ""
+    period_index = full_text.find("。")
+    if period_index < 0:
+        return None
+    split_at = period_index + 1
+    if len(full_text[split_at:].strip()) < INLINE_HEADING_BODY_MIN_CHARS:
+        return None
+    return split_at
 
 
 def _sync_from_core(module) -> None:
@@ -45,8 +146,14 @@ def render_document_items(
     letterhead_enabled = context.letterhead_enabled
     style_profile = context.style_profile
 
+    expected_item_count = len(render_items)
+    rendered_item_count = 0
+    special_item_count = 0
+
     for i, pd in enumerate(render_items):
         if render_special_item(context, pd, compatibility_module=_compatibility_module):
+            rendered_item_count += 1
+            special_item_count += 1
             continue
 
         para_no = paragraph_i
@@ -56,10 +163,7 @@ def render_document_items(
             preserve_layout = pd.meta.get("layout_policy") == "preserve_layout"
 
             # 确定对应的 StyleRule 索引
-            rule_index = TYPE_TO_RULE_INDEX.get(pd.type_id)
-            if rule_index is None:
-                logger.warning("[渲染] 未知段落类型 %r，显式使用正文规则", pd.type_id)
-                rule_index = 5
+            rule_index = rule_index_for_type(pd.type_id)
             raw_rule = rules[rule_index] if rule_index < len(rules) else StyleRule.default_for_row(rule_index)
 
             # glossary_title 特殊处理（内联段落）
@@ -82,6 +186,7 @@ def render_document_items(
                 page_break = OxmlElement('w:pageBreakBefore')
                 pPr.append(page_break)
                 prev_was_title = True
+                rendered_item_count += 1
                 continue
 
             # meta → 重写规则（按文种分派）
@@ -104,24 +209,10 @@ def render_document_items(
 
             # 标题先清理旧编号，再建段落
             text = pd.text
-            # A standalone heading is not a body sentence. Its terminal
-            # Chinese full stop is copied formatting noise and is removed in
-            # every editable processing mode at all four heading levels.
-            stripped_text = text.rstrip()
-            first_period = stripped_text.find("。")
-            has_inline_body = (
-                first_period >= 0
-                and len(stripped_text[first_period + 1:].strip())
-                >= _INLINE_HEADING_BODY_MIN_CHARS
-            )
+            render_effects = dict(pd.meta.get("render_effects") or {})
+            inline_body_start = render_effects.get("inline_body_start")
+            has_inline_body = isinstance(inline_body_start, int) and inline_body_start > 0
             inline_body_remains_in_paragraph = has_inline_body
-            if (
-                not strict_preservation
-                and pd.type_id in ("heading1", "heading2", "heading3", "heading4")
-                and stripped_text.endswith("。")
-                and not has_inline_body
-            ):
-                text = stripped_text[:-1]
             if numbering_enabled and normalization_processing and not preserve_layout:
                 numbering_result = normalize_numbering_text(text, safe=numbering_mode != "off")
                 if numbering_result.changed:
@@ -131,9 +222,6 @@ def render_document_items(
                 normalization_processing or numbering_correction
             ):
                 text = _strip_heading_numbering(text)
-                # 一/二级标题特殊处理：句号分割的行内标题（政协报告体例）
-                if normalization_processing and pd.type_id in ("heading1", "heading2"):
-                    text = _handle_heading_period(text)
 
             inline_tokens = list(getattr(pd, "inline_tokens", None) or [])
             if normalization_processing and not preserve_layout:
@@ -188,7 +276,7 @@ def render_document_items(
                 spacing.set(qn('w:lineRule'), 'exact')
             pPr.append(spacing)
             if i < 3:
-                logger.info(f"[段落{i}] XML: grid={'on' if settings.chars_per_line>0 else 'off'}")
+                logger.debug(f"[段落{i}] XML: grid={'on' if settings.chars_per_line>0 else 'off'}")
             # 禁用 Word 自动上下文间距
             ctxSpc = OxmlElement('w:contextualSpacing')
             ctxSpc.set(qn('w:val'), '0')
@@ -288,12 +376,16 @@ def render_document_items(
             # Compatibility input can still contain a heading/body sentence
             # in one ParagraphData item. Split it once into a heading and one
             # complete body paragraph; later body sentences stay together.
-            if not strict_preservation and pd.type_id == "heading1" and "。" in para.text:
+            if not strict_preservation and pd.type_id == "heading1" and has_inline_body:
                 full_text = para.text
-                expected_body_text = full_text.split("。", 1)[1].strip()
+                rendered_inline_body_start = inline_body_start + max(
+                    0, len(full_text) - len(text)
+                )
+                expected_body_text = full_text[rendered_inline_body_start:].strip()
                 body_rule = rules[5] if len(rules) > 5 else StyleRule.default_for_row(5)
                 body_para = _apply_inline_heading_body_split(
                     para, full_text, resolved, body_rule, line_twips,
+                    split_at=rendered_inline_body_start,
                     remove_heading_period=True,
                     body_style_id=_style_id_for_type("body", style_profile),
                 )
@@ -345,7 +437,11 @@ def render_document_items(
                 _apply_special_bold(para, pd.text)
 
             if not preserve_layout and pd.type_id == "responsibility_line" and para.runs:
-                _apply_responsibility_line(para, pd.text)
+                _apply_responsibility_line(
+                    para,
+                    pd.text,
+                    list(render_effects.get("responsibility_lines") or []),
+                )
 
             # 冒号关键词加粗（如"责任单位：区政府" → "责任单位："加粗）
             if (
@@ -355,7 +451,11 @@ def render_document_items(
                 and pd.meta.get("colon_bold")
                 and para.runs
             ):
-                _apply_colon_bold(para, pd.text)
+                _apply_colon_bold(
+                    para,
+                    pd.text,
+                    render_effects.get("colon_bold_range"),
+                )
 
             if (
                 not preserve_layout
@@ -387,8 +487,10 @@ def render_document_items(
                 rPr = OxmlElement('w:rPr')
                 rF = OxmlElement('w:rFonts')
                 rF.set(qn('w:eastAsia'), resolved.font)
-                rF.set(qn('w:ascii'), 'Times New Roman')
-                rF.set(qn('w:hAnsi'), 'Times New Roman')
+                rF.set(qn('w:ascii'), resolved.font)
+                rF.set(qn('w:hAnsi'), resolved.font)
+                rF.set(qn('w:cs'), resolved.font)
+                rF.set(qn('w:hint'), 'eastAsia')
                 rPr.append(rF)
                 sz = OxmlElement('w:sz')
                 sz.set(qn('w:val'), str(int(resolved.font_size_pt * 2)))  # half-pt → 1/2pt
@@ -401,20 +503,75 @@ def render_document_items(
 
             if pd.type_id == "heading2":
                 body_rule = rules[5] if len(rules) > 5 else StyleRule.default_for_row(5)
+                legacy_rendered_inline_body_start = (
+                    inline_body_start + max(0, len(para.text) - len(text))
+                    if has_inline_body
+                    else None
+                )
+                period_rendered_inline_body_start = (
+                    _resolve_heading2_period_split_at(para, inline_body_start)
+                    if has_inline_body
+                    else None
+                )
+                rendered_inline_body_start = (
+                    legacy_rendered_inline_body_start
+                    if inline_heading2_colon
+                    else period_rendered_inline_body_start
+                )
+                offset_corrected = (
+                    not inline_heading2_colon
+                    and period_rendered_inline_body_start is not None
+                )
+                run_count_before = len(para.runs)
+                _log_heading2_inline_diagnostic(
+                    para,
+                    event="render.heading2.inline_body.plan",
+                    paragraph_index=i,
+                    source_text_length=len(pd.text),
+                    source_inline_body_start=inline_body_start,
+                    rendered_inline_body_start=rendered_inline_body_start,
+                    strict_preservation=strict_preservation,
+                    heading_rule=resolved,
+                    body_rule=body_rule,
+                    run_count_before=run_count_before,
+                    offset_corrected=offset_corrected,
+                )
                 if not strict_preservation and inline_heading2_colon:
                     _apply_numbered_heading2_colon_format(
-                        para, para.text, resolved, body_rule
+                        para, rendered_inline_body_start, resolved, body_rule
                     )
                 elif not strict_preservation and inline_heading2_period:
                     _apply_numbered_heading2_period_format(
-                        para, para.text, resolved, body_rule
+                        para, rendered_inline_body_start, resolved, body_rule
                     )
                 elif not strict_preservation:
                     _apply_numbered_heading2_period_format(
-                        para, para.text, resolved, body_rule
+                        para, rendered_inline_body_start, resolved, body_rule
                     )
                 else:
-                    _enforce_inline_heading2_format(para, resolved.bold, body_rule.bold)
+                    # WPS 正式排版使用 strict_preservation=True，但同一物理
+                    # 段落中的句号后文本仍必须切换到正文规则。这里只调整
+                    # 行内 run 样式，不改变源文字、段落边界或物理顺序。
+                    if rendered_inline_body_start is not None:
+                        _apply_numbered_heading2_period_format(
+                            para, rendered_inline_body_start, resolved, body_rule
+                        )
+                    else:
+                        _enforce_inline_heading2_format(para, resolved.bold, body_rule.bold)
+                _log_heading2_inline_diagnostic(
+                    para,
+                    event="render.heading2.inline_body.result",
+                    paragraph_index=i,
+                    source_text_length=len(pd.text),
+                    source_inline_body_start=inline_body_start,
+                    rendered_inline_body_start=rendered_inline_body_start,
+                    strict_preservation=strict_preservation,
+                    heading_rule=resolved,
+                    body_rule=body_rule,
+                    run_count_before=run_count_before,
+                    split_applied=(len(para.runs) != run_count_before),
+                    offset_corrected=offset_corrected,
+                )
 
             # 名词解释条目（编号后执行：关键词黑体，正文仿宋）
             if not preserve_layout and pd.meta.get("glossary_item") and para.runs:
@@ -450,7 +607,7 @@ def render_document_items(
             # 段落排版日志（每段汇总格式信息）
             text_digest = hashlib.sha256(pd.text.encode("utf-8")).hexdigest()[:12]
             indent = getattr(resolved, 'first_line_indent', 0)
-            logger.info(
+            logger.debug(
                 f"[排版] #{i} {pd.type_id} | "
                 f"chars={len(pd.text)} text_sha256={text_digest} | "
                 f"字体={resolved.font} | "
@@ -463,7 +620,7 @@ def render_document_items(
             )
             # 输出 heading1 拆出的 body 日志
             for log_line in _deferred_body_log:
-                logger.info(log_line)
+                logger.debug(log_line)
             _deferred_body_log.clear()
 
             # 记录头部区域；后接正文或一级标题时需要空一行。
@@ -480,20 +637,18 @@ def render_document_items(
                 stats[k] = stats.get(k, 0) + 1
             else:
                 stats["body"] += 1
+            rendered_item_count += 1
 
         except ExportError:
             raise
         except Exception as e:
-            if is_structure_sensitive_type(pd.type_id):
-                raise ExportError(
-                    f"结构段落排版失败: type={pd.type_id} index={i}"
-                ) from e
-            logger.error(f"[引擎] 段落 {i} 异常: {e}，降级为纯文本")
-            # 降级兜底：不跳过，用原始文本 + 正文格式写入
-            try:
-                fallback = doc.add_paragraph(pd.text)
-                fallback.alignment = WD_ALIGN_PARAGRAPH.JUSTIFY
-                stats["body"] += 1
-            except Exception:
-                pass  # 最终兜底：实在写不了才跳过
-            continue
+            raise ExportError(
+                f"RENDER_PARAGRAPH_FAILED:type={pd.type_id}:index={i}"
+            ) from e
+
+    if rendered_item_count != expected_item_count:
+        raise ExportError(
+            "RENDER_OBJECT_CONSERVATION_FAILED:"
+            f"expected={expected_item_count}:rendered={rendered_item_count}:"
+            f"special={special_item_count}"
+        )

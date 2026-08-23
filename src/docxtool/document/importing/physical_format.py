@@ -7,7 +7,7 @@ from typing import Any
 
 from docxtool.document.effective_format import resolve_effective_run_format
 from docxtool.document.models import SourceRun
-from docxtool.document.segmentation.source_locator import apply_segment_format_features
+from docxtool.document.text.source_locator import apply_segment_format_features
 
 
 def apply_physical_format_features(paragraph, features: Any) -> None:

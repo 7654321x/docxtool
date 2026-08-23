@@ -33,7 +33,7 @@ recognition：候选、上下文和 Beam 解码，裁决最终 type_id
   ↓
 normalization：按已确认语义规范化文字、编号、日期和尾部顺序
   ↓
-DocumentStructure / LayoutPolicy
+DocumentStructure（全文结构树） / LayoutPolicy
   ↓
 engine：按最终结构和格式配置导出完整 DOCX
 ```
@@ -60,7 +60,9 @@ Web、SDK 和 WPS 复用同一主链。Reader 不进入该链路。
 
 ### Structure、LayoutPolicy 与 Engine
 
-`DocumentData.recognition_structure` 在规范化和一致性同步后构建。`document/analysis/layout_policy.py` 是 `NORMALIZE`、`PRESERVE_LAYOUT`、`PRESERVE_OBJECT` 的唯一推断位置。Engine 只消费最终结构、配置、物理保护事实和布局策略，不重新识别文字。
+`DocumentData.recognition_structure` 在规范化和一致性同步后构建，是全文结构的唯一内部模型。它以最终输出顺序记录版头、标题、主送、正文标题树、附件说明、落款、来源注释、内嵌文档、附件和未知内容；每个元素只能进入一个树节点，并保留索引级来源证据。
+
+第一期结构树只用于诊断和一致性校验：非标准顺序、标题跨级和未知内容只记录问题，不重排、不补齐、不阻止排版。`document/analysis/layout_policy.py` 仍是 `NORMALIZE`、`PRESERVE_LAYOUT`、`PRESERVE_OBJECT` 的唯一推断位置。Engine 只消费最终结构、配置、物理保护事实和布局策略，不重新识别文字。
 
 ### 稳定归属
 
@@ -146,6 +148,7 @@ SDK 默认不返回正文，不调用 WPS、Office.js 或 VSTO API，也不创�
 4. `web.handler` 与 `web.compatibility` 可在全新解释器独立导入。
 5. 可见文字、关系、表格、图片、页眉页脚、分节和受保护对象必须完整守恒。
 6. 结构排版失败必须抛出真实异常，不得降级成正文或生成假成功文件。
+7. 全文结构树必须保持最终元素顺序且逐项覆盖；常规文档歧义只能形成诊断问题，不得隐式改写内容。
 
 ## 验证
 

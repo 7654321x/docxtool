@@ -15,7 +15,7 @@ from docxtool.document.segmentation import (
     validate_source_span_partition,
     visible_character_count,
 )
-from docxtool.document.segmentation.source_locator import build_physical_source_features
+from docxtool.document.text.source_locator import build_physical_source_features
 from docxtool.document.source_tape import canonicalize_text
 from docxtool.document.models import NativeNumbering
 

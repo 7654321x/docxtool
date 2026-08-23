@@ -163,6 +163,10 @@ def test_process_uploaded_docx_task_returns_done_result(tmp_path: Path) -> None:
     assert state["export_calls"][0][4]["cleanup_options"] == {"enabled": True}
     assert state["reset_tokens"]
     assert logger.infos
+    assert [record[2].get("event") for record in logger.records] == [
+        "document.process.start",
+        "document.process.complete",
+    ]
 
 
 def test_process_uploaded_docx_task_uses_output_suffix_from_format_config(tmp_path: Path) -> None:
@@ -212,7 +216,7 @@ def test_process_uploaded_docx_task_returns_sanitized_internal_error(tmp_path: P
     assert result["recognition_summary"] == {}
     assert state["reset_tokens"]
     assert any(
-        record[2].get("event") == "task.failed"
+        record[2].get("event") == "document.process.failed"
         and record[2].get("error_type") == "RuntimeError"
         and record[3]
         for record in logger.records

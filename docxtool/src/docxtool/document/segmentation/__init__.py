@@ -5,7 +5,7 @@ paragraph boundary helpers.  Importer keeps compatibility aliases while the
 implementation moves here step by step.
 """
 
-from docxtool.document.segmentation.source_locator import (
+from docxtool.document.text.source_locator import (
     apply_segment_format_features,
     assign_segment_ordinals,
     build_segment_features,

@@ -14,6 +14,9 @@ try {
     & $python -m pytest "apps/wps/tests" -q
     if ($LASTEXITCODE) { throw "WPS_APP_TESTS_FAILED" }
 
+    & $python -m ruff check "apps/reader" "apps/wps"
+    if ($LASTEXITCODE) { throw "WPS_APP_RUFF_FAILED" }
+
     if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
         throw "NODE_NOT_FOUND"
     }

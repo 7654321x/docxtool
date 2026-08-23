@@ -6,9 +6,9 @@ import re
 from typing import Any, Callable, Optional, Tuple
 
 from docxtool.document.models import ParagraphFeatures, SegmentBoundaryCandidate
-from docxtool.document.recognition.model import DocumentMode
+from docxtool.document.models import DocumentMode
 from docxtool.document.segmentation import conservation as conservation_module
-from docxtool.document.segmentation.source_locator import (
+from docxtool.document.text.source_locator import (
     is_structurally_invisible_character,
     source_line_spans,
     trim_source_span,

@@ -1,8 +1,9 @@
-"""Read-only structural model for an imported official document.
+"""Read-only full-document structure model for an imported official document.
 
-The analyzer consumes the existing importer result.  It never mutates document
-objects, paragraph data, or OOXML nodes, and it is intentionally not wired into
-the rendering pipeline.
+The analyzer consumes final recognition and normalization results.  It never
+mutates document objects, paragraph data, or OOXML nodes.  Its tree is an
+internal diagnostic model: rendering continues to consume the existing final
+paragraph types and layout policies.
 """
 
 from __future__ import annotations
@@ -26,6 +27,24 @@ class BlockKind(str, Enum):
     ATTACHMENT_NOTE = "attachment_note"
     SIGNATURE = "signature"
     ATTACHMENT_CONTENT = "attachment_content"
+    UNKNOWN = "unknown"
+
+
+class StructureNodeKind(str, Enum):
+    """Semantic nodes used by the full-document structure tree."""
+
+    DOCUMENT = "document"
+    FRONT_MATTER = "front_matter"
+    TITLE = "title"
+    RECIPIENT = "recipient"
+    BODY = "body"
+    HEADING = "heading"
+    CONTENT = "content"
+    ATTACHMENT_NOTE = "attachment_note"
+    SIGNATURE = "signature"
+    SOURCE_NOTE = "source_note"
+    EMBEDDED_DOCUMENT = "embedded_document"
+    ATTACHMENT = "attachment"
     UNKNOWN = "unknown"
 
 
@@ -65,6 +84,7 @@ class ElementRef:
     evidence: tuple[str, ...]
     source_index: int | None = None
     text: str = ""
+    semantic_type_id: str = ""
 
 
 @dataclass(frozen=True)
@@ -100,6 +120,36 @@ class AttachmentBlock:
 
 
 @dataclass(frozen=True)
+class StructureNode:
+    """One text-free semantic node in document order.
+
+    ``element_indexes`` are directly owned by this node.  Container nodes own
+    no elements; each document element is owned by exactly one node across the
+    whole tree.  ``source_indexes`` are derived from those direct elements and
+    remain index-only provenance.
+    """
+
+    node_id: str
+    kind: StructureNodeKind
+    element_indexes: tuple[int, ...]
+    source_indexes: tuple[int, ...]
+    confidence: float
+    evidence: tuple[str, ...]
+    children: tuple["StructureNode", ...] = ()
+    heading_level: int | None = None
+
+
+@dataclass(frozen=True)
+class StructureIssue:
+    """A non-mutating structural diagnostic without document text."""
+
+    code: str
+    element_indexes: tuple[int, ...]
+    evidence: tuple[str, ...] = ()
+    severity: str = "warning"
+
+
+@dataclass(frozen=True)
 class BoundaryRule:
     before: BlockKind
     after: BlockKind
@@ -129,6 +179,9 @@ class DocumentStructure:
     unknown: tuple[BlockSpan, ...]
     elements: tuple[ElementRef, ...]
     boundary_rules: tuple[BoundaryRule, ...] = BOUNDARY_RULES
+    root: StructureNode | None = None
+    issues: tuple[StructureIssue, ...] = ()
+    model_version: str = "official-document-v1"
 
 
 _STYLE_KINDS = {
@@ -221,6 +274,7 @@ def analyze_document_structure(document_data) -> DocumentStructure:
             tuple(item for item in title_span.elements if item.kind == ElementKind.DOCUMENT_TITLE),
             tuple(item for item in title_span.elements if item.kind == ElementKind.TITLE_METADATA),
         )
+    root, issues = _build_structure_tree(elements, labels, tuple(attachments))
     structure = DocumentStructure(
         front,
         title,
@@ -230,6 +284,8 @@ def analyze_document_structure(document_data) -> DocumentStructure:
         tuple(attachments),
         tuple(span for span in spans if span.kind == BlockKind.UNKNOWN),
         elements,
+        root=root,
+        issues=issues,
     )
     validate_document_structure(structure, len(elements))
     return structure
@@ -252,22 +308,435 @@ def validate_document_structure(structure: DocumentStructure, element_count: int
         previous_end = span.end_index
     if sorted(covered) != list(range(element_count)):
         raise ValueError("document structure does not account for every element")
+    if structure.root is not None:
+        _validate_structure_tree(structure, element_count)
+
+
+@dataclass
+class _NodeBuilder:
+    node_id: str
+    kind: StructureNodeKind
+    element_indexes: list[int]
+    children: list["_NodeBuilder"]
+    heading_level: int | None = None
+
+
+_HEADING_LEVELS = {
+    ElementKind.HEADING_1: 1,
+    ElementKind.HEADING_2: 2,
+    ElementKind.HEADING_3: 3,
+    ElementKind.HEADING_4: 4,
+}
+_TREE_ORDER = {
+    StructureNodeKind.FRONT_MATTER: 10,
+    StructureNodeKind.TITLE: 20,
+    StructureNodeKind.RECIPIENT: 30,
+    StructureNodeKind.BODY: 40,
+    StructureNodeKind.ATTACHMENT_NOTE: 50,
+    StructureNodeKind.SIGNATURE: 60,
+    StructureNodeKind.SOURCE_NOTE: 70,
+    StructureNodeKind.EMBEDDED_DOCUMENT: 80,
+    StructureNodeKind.ATTACHMENT: 90,
+}
+
+
+def _build_structure_tree(
+    elements: tuple[ElementRef, ...],
+    labels: list[BlockKind],
+    attachments: tuple[AttachmentBlock, ...],
+) -> tuple[StructureNode, tuple[StructureIssue, ...]]:
+    """Build the canonical full-document tree without changing source order."""
+
+    attachment_indexes = {
+        element.index
+        for attachment in attachments
+        for element in attachment.span.elements
+    }
+    groups: list[tuple[StructureNodeKind, list[int]]] = []
+    for index, element in enumerate(elements):
+        kind = _tree_kind_for_element(
+            index,
+            element,
+            labels[index],
+            attachment_indexes,
+        )
+        if groups and groups[-1][0] == kind:
+            groups[-1][1].append(index)
+        else:
+            groups.append((kind, [index]))
+
+    issues: list[StructureIssue] = []
+    children: list[StructureNode] = []
+    for kind, indexes in groups:
+        if kind == StructureNodeKind.BODY:
+            node = _build_body_node(elements, indexes, issues)
+        else:
+            node = _freeze_node(
+                _NodeBuilder(
+                    f"{kind.value}:{indexes[0]}",
+                    kind,
+                    indexes,
+                    [],
+                ),
+                elements,
+            )
+        children.append(node)
+        if kind == StructureNodeKind.UNKNOWN:
+            issues.append(
+                StructureIssue(
+                    "STRUCTURE_UNKNOWN_CONTENT",
+                    tuple(indexes),
+                    ("unclassified-content",),
+                )
+            )
+
+    _append_top_level_order_issues(children, issues)
+    root = _freeze_node(
+        _NodeBuilder("document", StructureNodeKind.DOCUMENT, [], []),
+        elements,
+        children=tuple(children),
+    )
+    return root, tuple(issues)
+
+
+def _tree_kind_for_element(
+    index: int,
+    element: ElementRef,
+    label: BlockKind,
+    attachment_indexes: set[int],
+) -> StructureNodeKind:
+    if index in attachment_indexes:
+        return StructureNodeKind.ATTACHMENT
+    if element.semantic_type_id == "recipient":
+        return StructureNodeKind.RECIPIENT
+    if element.semantic_type_id == "source_note":
+        return StructureNodeKind.SOURCE_NOTE
+    if element.semantic_type_id == "embedded_document_title":
+        return StructureNodeKind.EMBEDDED_DOCUMENT
+    if label == BlockKind.FRONT_MATTER:
+        return StructureNodeKind.FRONT_MATTER
+    if label == BlockKind.TITLE:
+        return StructureNodeKind.TITLE
+    if label == BlockKind.ATTACHMENT_NOTE:
+        return StructureNodeKind.ATTACHMENT_NOTE
+    if label == BlockKind.SIGNATURE:
+        return StructureNodeKind.SIGNATURE
+    if label == BlockKind.BODY:
+        return StructureNodeKind.BODY
+    if element.kind == ElementKind.UNKNOWN:
+        return StructureNodeKind.UNKNOWN
+    return StructureNodeKind.UNKNOWN
+
+
+def _build_body_node(
+    elements: tuple[ElementRef, ...],
+    indexes: list[int],
+    issues: list[StructureIssue],
+) -> StructureNode:
+    builder = _NodeBuilder(
+        f"body:{indexes[0]}",
+        StructureNodeKind.BODY,
+        [],
+        [],
+    )
+    heading_stack: list[_NodeBuilder] = []
+    pending_content: list[int] = []
+
+    def current_parent() -> _NodeBuilder:
+        return heading_stack[-1] if heading_stack else builder
+
+    def flush_content() -> None:
+        if not pending_content:
+            return
+        current_parent().children.append(
+            _NodeBuilder(
+                f"content:{pending_content[0]}",
+                StructureNodeKind.CONTENT,
+                list(pending_content),
+                [],
+            )
+        )
+        pending_content.clear()
+
+    for index in indexes:
+        if elements[index].kind == ElementKind.UNKNOWN:
+            flush_content()
+            current_parent().children.append(
+                _NodeBuilder(
+                    f"unknown:{index}",
+                    StructureNodeKind.UNKNOWN,
+                    [index],
+                    [],
+                )
+            )
+            issues.append(
+                StructureIssue(
+                    "STRUCTURE_UNKNOWN_CONTENT",
+                    (index,),
+                    ("unclassified-content",),
+                )
+            )
+            continue
+        level = _HEADING_LEVELS.get(elements[index].kind)
+        if level is None:
+            pending_content.append(index)
+            continue
+
+        flush_content()
+        while heading_stack and heading_stack[-1].heading_level >= level:
+            heading_stack.pop()
+        parent = heading_stack[-1] if heading_stack else None
+        if parent is None and level > 1:
+            issues.append(
+                StructureIssue(
+                    "HEADING_PARENT_MISSING",
+                    (index,),
+                    (f"heading-level:{level}", "parent-level:0"),
+                )
+            )
+        elif parent is not None and level > parent.heading_level + 1:
+            issues.append(
+                StructureIssue(
+                    "HEADING_LEVEL_JUMP",
+                    (index,),
+                    (
+                        f"heading-level:{level}",
+                        f"parent-level:{parent.heading_level}",
+                    ),
+                )
+            )
+        heading = _NodeBuilder(
+            f"heading:{index}",
+            StructureNodeKind.HEADING,
+            [index],
+            [],
+            level,
+        )
+        (parent or builder).children.append(heading)
+        heading_stack.append(heading)
+
+    flush_content()
+    return _freeze_node(builder, elements)
+
+
+def _freeze_node(
+    builder: _NodeBuilder,
+    elements: tuple[ElementRef, ...],
+    *,
+    children: tuple[StructureNode, ...] | None = None,
+) -> StructureNode:
+    frozen_children = (
+        children
+        if children is not None
+        else tuple(_freeze_node(child, elements) for child in builder.children)
+    )
+    direct_elements = tuple(elements[index] for index in builder.element_indexes)
+    child_confidences = [child.confidence for child in frozen_children]
+    confidence_values = [item.confidence for item in direct_elements] + child_confidences
+    confidence = min(confidence_values) if confidence_values else 1.0
+    evidence = tuple(
+        dict.fromkeys(
+            value
+            for item in direct_elements
+            for value in item.evidence
+        )
+    )
+    if not evidence:
+        evidence = (f"node:{builder.kind.value}",)
+    return StructureNode(
+        builder.node_id,
+        builder.kind,
+        tuple(builder.element_indexes),
+        _source_indexes(direct_elements),
+        confidence,
+        evidence,
+        frozen_children,
+        builder.heading_level,
+    )
+
+
+def _source_indexes(elements: Iterable[ElementRef]) -> tuple[int, ...]:
+    return tuple(
+        dict.fromkeys(
+            element.source_index
+            for element in elements
+            if element.source_index is not None
+        )
+    )
+
+
+def _append_top_level_order_issues(
+    children: list[StructureNode],
+    issues: list[StructureIssue],
+) -> None:
+    previous_rank = 0
+    for child in children:
+        rank = _TREE_ORDER.get(child.kind)
+        if rank is None:
+            continue
+        indexes = _node_element_indexes(child)
+        if rank < previous_rank:
+            issues.append(
+                StructureIssue(
+                    "STRUCTURE_TOP_LEVEL_ORDER_UNEXPECTED",
+                    indexes,
+                    (f"node-kind:{child.kind.value}",),
+                )
+            )
+        previous_rank = max(previous_rank, rank)
+
+
+def _node_element_indexes(node: StructureNode) -> tuple[int, ...]:
+    indexes = list(node.element_indexes)
+    for child in node.children:
+        indexes.extend(_node_element_indexes(child))
+    return tuple(indexes)
+
+
+def iter_structure_nodes(structure: DocumentStructure) -> Iterable[StructureNode]:
+    """Yield all structure nodes in deterministic tree order."""
+
+    if structure.root is None:
+        return
+    stack = [structure.root]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack.extend(reversed(node.children))
+
+
+def structure_statistics(structure: DocumentStructure) -> dict[str, int | str]:
+    """Return a text-free summary for lifecycle logging."""
+
+    nodes = tuple(iter_structure_nodes(structure))
+    return {
+        "structure_node_count": len(nodes),
+        "heading_count": sum(node.kind == StructureNodeKind.HEADING for node in nodes),
+        "attachment_count": len(structure.attachments),
+        "structure_issue_count": len(structure.issues),
+        "structure_issue_codes": ",".join(
+            sorted({issue.code for issue in structure.issues})
+        ),
+    }
+
+
+def _validate_structure_tree(structure: DocumentStructure, element_count: int) -> None:
+    root = structure.root
+    if root is None:
+        return
+    if root.kind != StructureNodeKind.DOCUMENT:
+        raise ValueError("document structure root must be a document node")
+    if root.element_indexes:
+        raise ValueError("document structure root cannot own elements")
+
+    node_ids: set[str] = set()
+
+    def visit(node: StructureNode) -> list[int]:
+        if not node.node_id or node.node_id in node_ids:
+            raise ValueError("document structure node ids must be unique")
+        node_ids.add(node.node_id)
+        direct_indexes = list(node.element_indexes)
+        if direct_indexes != sorted(direct_indexes):
+            raise ValueError("document structure node indexes must be sorted")
+        if any(index < 0 or index >= element_count for index in direct_indexes):
+            raise ValueError("document structure node index is out of range")
+        expected_sources = _source_indexes(
+            structure.elements[index] for index in direct_indexes
+        )
+        if node.source_indexes != expected_sources:
+            raise ValueError("document structure node sources do not match elements")
+        if node.kind == StructureNodeKind.HEADING:
+            if node.heading_level not in {1, 2, 3, 4}:
+                raise ValueError("heading node has an invalid level")
+        elif node.heading_level is not None:
+            raise ValueError("only heading nodes may define a heading level")
+
+        ordered = list(direct_indexes)
+        for child in node.children:
+            ordered.extend(visit(child))
+        return ordered
+
+    if visit(root) != list(range(element_count)):
+        raise ValueError("document structure tree does not preserve element order")
+    for issue in structure.issues:
+        if any(index < 0 or index >= element_count for index in issue.element_indexes):
+            raise ValueError("document structure issue index is out of range")
 
 
 def _collect_elements(paragraphs: Iterable) -> tuple[ElementRef, ...]:
-    pending: list[tuple[ElementKind, float, tuple[str, ...], int | None, str]] = []
+    pending: list[
+        tuple[ElementKind, float, tuple[str, ...], int | None, str, str]
+    ] = []
     for source_index, paragraph in enumerate(paragraphs):
         if _has_page_break_before(paragraph):
-            pending.append((ElementKind.PAGE_BREAK, 0.98, ("ooxml:pageBreakBefore",), source_index, ""))
+            pending.append(
+                (
+                    ElementKind.PAGE_BREAK,
+                    0.98,
+                    ("ooxml:pageBreakBefore",),
+                    source_index,
+                    "",
+                    "",
+                )
+            )
         elif _has_inline_page_break(paragraph):
-            pending.append((ElementKind.PAGE_BREAK, 0.98, ("inline:w:br-page",), source_index, ""))
-        pending.append(_classify_element(paragraph, source_index))
+            pending.append(
+                (
+                    ElementKind.PAGE_BREAK,
+                    0.98,
+                    ("inline:w:br-page",),
+                    source_index,
+                    "",
+                    "",
+                )
+            )
+        kind, confidence, evidence, _, text = _classify_element(paragraph, source_index)
+        pending.append(
+            (
+                kind,
+                confidence,
+                evidence,
+                source_index,
+                text,
+                _semantic_type_id(paragraph),
+            )
+        )
         if _has_section_break(paragraph):
-            pending.append((ElementKind.PAGE_BREAK, 0.95, ("ooxml:sectPr",), source_index, ""))
+            pending.append(
+                (
+                    ElementKind.PAGE_BREAK,
+                    0.95,
+                    ("ooxml:sectPr",),
+                    source_index,
+                    "",
+                    "",
+                )
+            )
     return tuple(
-        ElementRef(index, kind, confidence, evidence, source_index, text)
-        for index, (kind, confidence, evidence, source_index, text) in enumerate(pending)
+        ElementRef(index, kind, confidence, evidence, source_index, text, semantic_type_id)
+        for index, (
+            kind,
+            confidence,
+            evidence,
+            source_index,
+            text,
+            semantic_type_id,
+        ) in enumerate(pending)
     )
+
+
+def _semantic_type_id(paragraph) -> str:
+    """Return the final recognition type without collapsing compatibility IDs."""
+
+    meta = getattr(paragraph, "meta", {}) or {}
+    for key in ("recognized_type", "recognition_type", "final_type"):
+        value = meta.get(key)
+        if hasattr(value, "value"):
+            value = value.value
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    value = getattr(paragraph, "type_id", "") or ""
+    return str(value).strip()
 
 
 def _classify_element(paragraph, source_index: int):

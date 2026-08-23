@@ -434,6 +434,39 @@ def test_heartbeat_updates_activity_without_extending_expiry(tmp_path, caplog):
     assert "wps.auth.session.expired" in caplog.text
 
 
+def test_stale_principal_cannot_heartbeat_after_session_revocation(tmp_path):
+    path, connect, lock = _setup(tmp_path)
+    registered = _register(connect, lock, now=2000)
+    principal = authenticated_session(
+        {"Authorization": f"Bearer {registered['session_token']}"},
+        connect_func=connect,
+        sql_lock=lock,
+        now_func=lambda: 2100,
+    )
+    with sqlite3.connect(str(path)) as conn:
+        before = conn.execute(
+            "SELECT last_seen_at FROM wps_devices WHERE id=?", (principal["device_id"],)
+        ).fetchone()[0]
+        conn.execute("DELETE FROM wps_sessions WHERE user_id=?", (principal["user_id"],))
+        conn.commit()
+
+    with pytest.raises(WpsAuthError, match="SESSION_INVALID"):
+        heartbeat(
+            principal,
+            {"device_id": principal["device_id"], "app_version": "5.1"},
+            connect_func=connect,
+            sql_lock=lock,
+            client_ip="127.0.0.2",
+            now_func=lambda: 2200,
+            config_version="test-config",
+        )
+
+    with sqlite3.connect(str(path)) as conn:
+        assert conn.execute(
+            "SELECT last_seen_at FROM wps_devices WHERE id=?", (principal["device_id"],)
+        ).fetchone()[0] == before
+
+
 def test_existing_24_hour_session_keeps_its_stored_expiry(tmp_path):
     path, connect, lock = _setup(tmp_path)
     created_at = 5000

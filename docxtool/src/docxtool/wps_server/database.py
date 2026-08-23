@@ -10,7 +10,7 @@ from typing import Callable
 from .config import resolve_wps_database_path
 
 SCHEMA_VERSION = 4
-LOGGER = logging.getLogger("docx_tool")
+LOGGER = logging.getLogger("docx_tool.wps")
 
 _CORE_SCHEMA_STATEMENTS = (
     """CREATE TABLE IF NOT EXISTS wps_users (

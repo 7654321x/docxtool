@@ -46,6 +46,7 @@ def ready_payload(
     database_check: Callable[[], bool],
     output_dir: str,
     log_dir: str,
+    worker_check: Callable[[], bool] | None = None,
 ) -> dict[str, object]:
     """传入数据库检查回调和目录路径，返回 readiness 检查结果。"""
     checks = {
@@ -53,6 +54,8 @@ def ready_payload(
         "output_dir": dir_writable(output_dir),
         "log_dir": dir_writable(log_dir),
     }
+    if worker_check is not None:
+        checks["workers"] = worker_check()
     return {"ok": all(checks.values()), "checks": checks}
 
 

@@ -84,7 +84,7 @@ def classify_legacy_paragraph(
         logger.debug("[修复] OCR 标题升级 chars=%s", len(text))
 
     scores_str = " → ".join(score_log) if score_log else "by_style"
-    logger.info(
+    logger.debug(
         "[打分] chars=%s text_sha256=%s | %s → %s",
         len(text),
         hashlib.sha256(text.encode("utf-8")).hexdigest()[:12],

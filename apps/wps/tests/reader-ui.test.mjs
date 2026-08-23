@@ -69,7 +69,7 @@ function createHarness(options = {}) {
       calls.push({ method: "state" });
       return {
         books: [book], current_book: book,
-        progress: { book_id: book.id, chapter_index: Number(options.progressChapterIndex || 0), text_offset: Number(options.progressOffset || 0), scroll_ratio: 0 },
+        progress: { book_id: book.id, chapter_index: Number(options.progressChapterIndex || 0), text_offset: Number(options.progressOffset || 0), scroll_ratio: 0, revision: Number(options.progressRevision || 0) },
         chapters,
         settings: { font_size: 16, line_height: 1.6, theme: "light", opacity: 1, auto_scroll_speed: 1, stealth_mode: false },
       };
@@ -88,7 +88,11 @@ function createHarness(options = {}) {
         text: `${"甲".repeat(firstParagraphChars)}\n${"乙".repeat(availableChars - firstParagraphChars - 1)}`,
       };
     },
-    async saveProgress(progress) { calls.push({ method: "progress", progress }); return { progress }; },
+    async saveProgress(progress) {
+      calls.push({ method: "progress", progress });
+      if (typeof options.saveProgress === "function") return options.saveProgress(progress);
+      return { progress: { ...progress, revision: Number(progress.revision || 0) + 1 } };
+    },
     async saveSettings(settings) { calls.push({ method: "settings", settings }); return { settings }; },
     async navigate(bookId, chapterIndex, textOffset, direction) {
       calls.push({ method: "navigate", bookId, chapterIndex, textOffset, direction });
@@ -203,6 +207,35 @@ test("Reader pauses and saves on visibility, manual selection, panel leave, and 
   assert.equal(harness.context.DocxToolReader._testing.getState().collapsed, false);
   harness.context.DocxToolReader.deactivate();
   assert.equal(harness.elements.get("reader_panel").hidden, true);
+});
+
+test("Reader serializes progress writes and sends the latest pending position", async () => {
+  const resolvers = [];
+  const harness = createHarness({
+    saveProgress(progress) {
+      return new Promise((resolve) => resolvers.push(() => resolve({
+        progress: { ...progress, revision: Number(progress.revision || 0) + 1 },
+      })));
+    },
+  });
+  harness.context.DocxToolReader.initialize();
+  await harness.context.DocxToolReader.activate();
+  await harness.flush();
+
+  harness.elements.get("reader_content").scrollTop = 10;
+  const first = harness.context.DocxToolReader._testing.saveProgress(true);
+  harness.elements.get("reader_content").scrollTop = 200;
+  const second = harness.context.DocxToolReader._testing.saveProgress(true);
+  assert.equal(harness.calls.filter((item) => item.method === "progress").length, 1);
+
+  resolvers.shift()();
+  await harness.flush();
+  const writes = harness.calls.filter((item) => item.method === "progress");
+  assert.equal(writes.length, 2);
+  assert.equal(writes[0].progress.revision, 0);
+  assert.equal(writes[1].progress.revision, 1);
+  resolvers.shift()();
+  await Promise.all([first, second]);
 });
 
 test("Reader pauses while auto-hidden and resumes only when the reading panel reappears", async () => {

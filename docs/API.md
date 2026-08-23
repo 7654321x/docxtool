@@ -361,6 +361,7 @@ curl -X PUT "https://你的域名/api/upload" \
 | 429 | `RATE_LIMITED` | 请求过于频繁 |
 | 429 | `UPLOAD_LIMIT_EXCEEDED` | 当前 IP 在限额窗口内已达上限 |
 | 503 | `QUEUE_FULL` | 任务队列已满 |
+| 507 | `STORAGE_CAPACITY_EXCEEDED` | 永久存储达到全局上限或磁盘低于保留水位 |
 
 ### 3.2 查询任务状态
 
@@ -480,6 +481,8 @@ curl "http://127.0.0.1:9527/download/b3e4d8a8-0f3a-4f1b-b8c3-5f8b35d02c11" \
 | 410 | `FILE_EXPIRED` | 文件路径不可用或被服务器管理员手动移除 |
 
 上传原件、输出文件、任务日志和任务记录永久保留；后台不会按时间自动清理。下载不会删除文件。
+`MAX_MANAGED_STORAGE_GB` 默认为 20，`MIN_FREE_DISK_GB` 默认为 5；达到任一限制后，新上传
+在读取请求体前以 `STORAGE_CAPACITY_EXCEEDED` 拒绝，历史文件不受影响。
 
 ## 4. 管理与监控接口
 

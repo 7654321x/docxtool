@@ -6,7 +6,9 @@ from docx.oxml.ns import qn
 from docxtool.document.engine.document_structure import (
     BOUNDARY_RULES,
     ElementKind,
+    StructureNodeKind,
     analyze_document_structure,
+    structure_statistics,
 )
 from docxtool.document.importer import (
     DocumentData,
@@ -69,6 +71,13 @@ def complete_data():
     ])
 
 
+def tree_indexes(node):
+    result = list(node.element_indexes)
+    for child in node.children:
+        result.extend(tree_indexes(child))
+    return result
+
+
 def test_complete_standard_structure_and_boundaries():
     structure = analyze_document_structure(complete_data())
 
@@ -104,6 +113,101 @@ def test_complete_standard_structure_and_boundaries():
         structure.front_matter, structure.title.span, structure.body.span,
         structure.attachment_note, structure.signature,
     ))
+
+
+def test_full_tree_preserves_order_and_models_recipient_body_and_tail():
+    page = [InlineToken("page_break")]
+    data = DocumentData(paragraphs=[
+        paragraph("全文结构标题", "title"),
+        paragraph(
+            "主送单位：",
+            "addressing",
+            meta={"recognized_type": "recipient"},
+        ),
+        paragraph("一、一级标题", "heading1"),
+        paragraph("一级正文", "body"),
+        paragraph("（一）二级标题", "heading2"),
+        paragraph("二级正文", "body"),
+        paragraph("1.三级标题", "heading3"),
+        paragraph("三级正文", "body"),
+        paragraph("（1）四级标题", "heading4"),
+        paragraph("", "__table__"),
+        paragraph("", "__image__"),
+        paragraph("对象题注", "__object_caption__"),
+        paragraph("附件：材料清单", "attachment_note"),
+        paragraph("测试机关", "sign_org"),
+        paragraph("2026年7月17日", "sign_date"),
+        paragraph("来源说明", "note", meta={"recognized_type": "source_note"}),
+        paragraph("附件1", "attachment_page_mark", tokens=page),
+        paragraph("附件正文", "attachment_body"),
+    ])
+
+    structure = analyze_document_structure(data)
+
+    assert structure.root is not None
+    assert [child.kind for child in structure.root.children] == [
+        StructureNodeKind.TITLE,
+        StructureNodeKind.RECIPIENT,
+        StructureNodeKind.BODY,
+        StructureNodeKind.ATTACHMENT_NOTE,
+        StructureNodeKind.SIGNATURE,
+        StructureNodeKind.SOURCE_NOTE,
+        StructureNodeKind.ATTACHMENT,
+    ]
+    body = structure.root.children[2]
+    heading1 = body.children[0]
+    heading2 = heading1.children[1]
+    heading3 = heading2.children[1]
+    heading4 = heading3.children[1]
+    assert [heading1.heading_level, heading2.heading_level, heading3.heading_level, heading4.heading_level] == [1, 2, 3, 4]
+    assert tree_indexes(structure.root) == list(range(len(structure.elements)))
+    assert "全文结构标题" not in repr(structure.root)
+    assert structure_statistics(structure) == {
+        "structure_node_count": 16,
+        "heading_count": 4,
+        "attachment_count": 1,
+        "structure_issue_count": 0,
+        "structure_issue_codes": "",
+    }
+
+
+def test_tree_reports_heading_gaps_and_unknown_content_without_reordering():
+    data = DocumentData(paragraphs=[
+        paragraph("标题", "title"),
+        paragraph("一、一级标题", "heading1"),
+        paragraph("1.三级标题", "heading3"),
+        paragraph("未知内容", "mystery"),
+    ])
+
+    structure = analyze_document_structure(data)
+
+    assert structure.root is not None
+    body = next(node for node in structure.root.children if node.kind == StructureNodeKind.BODY)
+    heading1 = body.children[0]
+    assert heading1.kind == StructureNodeKind.HEADING
+    assert heading1.children[0].kind == StructureNodeKind.HEADING
+    assert heading1.children[0].heading_level == 3
+    assert heading1.children[0].children[0].kind == StructureNodeKind.UNKNOWN
+    assert {issue.code for issue in structure.issues} == {
+        "HEADING_LEVEL_JUMP",
+        "STRUCTURE_UNKNOWN_CONTENT",
+    }
+    assert tree_indexes(structure.root) == list(range(len(structure.elements)))
+
+
+def test_tree_keeps_unparented_heading_as_body_child_with_diagnostic():
+    data = DocumentData(paragraphs=[
+        paragraph("标题", "title"),
+        paragraph("1.三级标题", "heading3"),
+        paragraph("正文", "body"),
+    ])
+
+    structure = analyze_document_structure(data)
+
+    body = next(node for node in structure.root.children if node.kind == StructureNodeKind.BODY)
+    assert body.children[0].kind == StructureNodeKind.HEADING
+    assert body.children[0].heading_level == 3
+    assert any(issue.code == "HEADING_PARENT_MISSING" for issue in structure.issues)
 
 
 def test_no_letterhead_and_title_date_is_not_signature():

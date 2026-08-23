@@ -28,19 +28,6 @@ def extract_inline_tokens(paragraph) -> List[InlineToken]:
     return tokens
 
 
-def inline_tokens_text(tokens: List[InlineToken]) -> str:
-    """传入行内 token 列表，返回用于识别的可见文本和软换行拼接结果。"""
-    parts = []
-    for token in tokens or []:
-        if token.kind == "text":
-            parts.append(token.text)
-        elif token.kind == "tab":
-            parts.append("\t")
-        elif token.kind == "line_break":
-            parts.append("\n")
-    return "".join(parts)
-
-
 def normalize_inline_tokens(
     tokens: List[InlineToken],
     *,

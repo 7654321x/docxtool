@@ -6,8 +6,8 @@ from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
 
 from docxtool.document.models import ParagraphFeatures
-from docxtool.document.recognition.model import DocumentMode
-from docxtool.document.segmentation.source_locator import trim_source_span
+from docxtool.document.models import DocumentMode
+from docxtool.document.text.source_locator import trim_source_span
 
 
 @dataclass

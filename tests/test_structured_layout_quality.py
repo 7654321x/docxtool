@@ -10,6 +10,7 @@ from docx.oxml.ns import qn
 
 from docxtool.document.engine import export_doc
 from docxtool.document.importer import DocxImporter, DocumentData, ParagraphData, ParagraphFeatures
+from docxtool.document.normalization.render_effects import prepare_render_effects
 from docxtool.document.style_config import PageSettings, StyleRule
 from docxtool.security.docx_integrity import validate_docx_integrity
 
@@ -74,6 +75,16 @@ def _run_east_asia_font(paragraph: ET.Element, text: str) -> str | None:
             fonts = run.find("w:rPr/w:rFonts", NS)
             return fonts.get(qn("w:eastAsia")) if fonts is not None else None
     return None
+
+
+def _run_fonts_by_text(paragraph: ET.Element) -> dict[str, ET.Element]:
+    result = {}
+    for run in paragraph.findall("w:r", NS):
+        run_text = "".join(element.text or "" for element in run.findall("w:t", NS))
+        fonts = run.find("w:rPr/w:rFonts", NS)
+        if run_text and fonts is not None:
+            result[run_text] = fonts
+    return result
 
 
 def _spacing_after_lines(paragraph: ET.Element) -> str | None:
@@ -361,6 +372,45 @@ def test_heading4_does_not_insert_blank_paragraph_after_it(tmp_path: Path) -> No
     assert texts[heading_index + 1] == "正文内容"
 
 
+def test_heading3_and_heading4_numbering_punctuation_follows_heading_font(tmp_path: Path) -> None:
+    output = tmp_path / "heading-numbering-fonts.docx"
+    data = DocumentData(
+        paragraphs=[
+            ParagraphData(
+                "三级标题",
+                "heading3",
+                "1.三级标题",
+                ParagraphFeatures(),
+                meta={"numbering": "1."},
+            ),
+            ParagraphData(
+                "四级标题",
+                "heading4",
+                "（1）四级标题",
+                ParagraphFeatures(),
+                meta={"numbering": "（1）"},
+            ),
+        ],
+        filepath="generated.docx",
+    )
+
+    export_doc(data, _rules(), PageSettings(), str(output))
+
+    paragraphs = _paragraphs(_document_xml(output))
+    heading3_fonts = _run_fonts_by_text(paragraphs[0])
+    heading4_fonts = _run_fonts_by_text(paragraphs[1])
+    assert heading3_fonts["1"].get(qn("w:hint")) == "default"
+    assert heading3_fonts["1"].get(qn("w:ascii")) == "Times New Roman"
+    assert heading3_fonts["."].get(qn("w:hint")) == "eastAsia"
+    assert heading3_fonts["."].get(qn("w:eastAsia")) == _rules()[3].font
+    assert heading4_fonts["1"].get(qn("w:hint")) == "default"
+    assert heading4_fonts["1"].get(qn("w:ascii")) == "Times New Roman"
+    for punctuation in ("（", "）"):
+        assert heading4_fonts[punctuation].get(qn("w:hint")) == "eastAsia"
+        assert heading4_fonts[punctuation].get(qn("w:eastAsia")) == _rules()[4].font
+    assert validate_docx_integrity(output).ok is True
+
+
 def test_heading2_title_runs_stay_bold_when_inline_body_is_split(tmp_path: Path) -> None:
     output = tmp_path / "output.docx"
     data = DocumentData(
@@ -376,6 +426,7 @@ def test_heading2_title_runs_stay_bold_when_inline_body_is_split(tmp_path: Path)
         filepath="generated.docx",
     )
 
+    prepare_render_effects(data, strict_preservation=False)
     export_doc(data, _rules(), PageSettings(), str(output))
     paragraph = _paragraphs(_document_xml(output))[0]
 
@@ -385,6 +436,76 @@ def test_heading2_title_runs_stay_bold_when_inline_body_is_split(tmp_path: Path)
         ("强化理论武装，筑牢思想政治根基。", True),
         ("坚持学习提升履职能力和服务水平。", False),
     ]
+
+
+def test_strict_heading2_inline_body_uses_body_font_after_period(tmp_path: Path) -> None:
+    output = tmp_path / "strict-heading2-inline-body-font.docx"
+    rules = _rules()
+    rules[2].font = "楷体_GB2312"
+    rules[5].font = "仿宋_GB2312"
+    data = DocumentData(
+        paragraphs=[
+            ParagraphData(
+                "（一）标题内容。这里是正文内容",
+                "heading2",
+                "（一）标题内容。这里是正文内容",
+                ParagraphFeatures(),
+            ),
+        ],
+        filepath="generated.docx",
+        strict_preservation=True,
+        processing_strategy="structural",
+    )
+
+    prepare_render_effects(data, strict_preservation=True)
+    export_doc(data, rules, PageSettings(), str(output))
+    paragraph = _paragraphs(_document_xml(output))[0]
+    fonts = _run_fonts_by_text(paragraph)
+
+    assert fonts["（一）标题内容。"].get(qn("w:eastAsia")) == "楷体_GB2312"
+    assert fonts["这里是正文内容"].get(qn("w:eastAsia")) == "仿宋_GB2312"
+    assert validate_docx_integrity(output).ok is True
+
+
+def test_heading2_inline_body_resolves_final_period_after_numbering(
+    tmp_path: Path,
+) -> None:
+    """编号已存在于段落文本时，句号后的正文不得继承标题样式。"""
+    source = "（一）标题内容。这里是正文内容"
+    for strict in (False, True):
+        output = tmp_path / f"heading2-numbered-period-{strict}.docx"
+        rules = _rules()
+        rules[2].font = "楷体_GB2312"
+        rules[5].font = "仿宋_GB2312"
+        data = DocumentData(
+            paragraphs=[
+                ParagraphData(
+                    source,
+                    "heading2",
+                    source,
+                    ParagraphFeatures(),
+                    meta={
+                        "numbering": "（一）",
+                        "numbering_correction": not strict,
+                    },
+                ),
+            ],
+            filepath="generated.docx",
+            strict_preservation=strict,
+            processing_strategy="structural",
+        )
+
+        prepare_render_effects(data, strict_preservation=strict)
+        export_doc(data, rules, PageSettings(), str(output))
+        paragraph = _paragraphs(_document_xml(output))[0]
+
+        assert _text(paragraph) == source
+        runs = _run_text_and_bold(paragraph)
+        assert "".join(text for text, _ in runs) == source
+        assert "".join(text for text, bold in runs if bold) == "（一）标题内容。"
+        assert "".join(text for text, bold in runs if not bold) == "这里是正文内容"
+        assert _run_east_asia_font(paragraph, "这里是正文内容") == "仿宋_GB2312"
+        assert validate_docx_integrity(output).ok is True
 
 
 def test_short_inline_heading2_body_uses_the_body_rule(tmp_path: Path) -> None:
@@ -402,6 +523,7 @@ def test_short_inline_heading2_body_uses_the_body_rule(tmp_path: Path) -> None:
         filepath="generated.docx",
     )
 
+    prepare_render_effects(data, strict_preservation=False)
     export_doc(data, _rules(), PageSettings(), str(output))
     paragraph = _paragraphs(_document_xml(output))[0]
 

@@ -24,10 +24,35 @@ from docxtool.document.engine.signature_block import (
 )
 from docxtool.document.importer import DocxImporter, ParagraphData, ParagraphFeatures
 from docxtool.document.style_config import ExportError, PageSettings, StyleRule, logger
+from docxtool.security.docx_integrity import validate_docx_integrity
 
 
 def _rules():
     return [StyleRule.default_for_row(i) for i in range(10)]
+
+
+def test_export_does_not_emit_per_paragraph_info(tmp_path: Path, caplog) -> None:
+    source = tmp_path / "source.docx"
+    output = tmp_path / "output.docx"
+    document = Document()
+    document.add_paragraph("第一段")
+    document.add_paragraph("第二段")
+    document.save(source)
+    data = DocxImporter().load(str(source), _rules(), strict_preservation=False)
+    caplog.clear()
+
+    with caplog.at_level(logging.INFO, logger="docx_tool"):
+        export_doc(data, _rules(), PageSettings(), str(output))
+
+    info_messages = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno == logging.INFO
+    ]
+    assert not any(message.startswith("[排版] #") for message in info_messages)
+    assert not any(message.startswith("[段落") and "XML:" in message for message in info_messages)
+    assert not any(message.startswith("[网格]") for message in info_messages)
+    assert not any(message.startswith("[页面]") for message in info_messages)
 
 
 def test_export_tail_order_crosses_ignorable_empty_paragraphs() -> None:
@@ -466,6 +491,42 @@ class BodyOrderExportTest(unittest.TestCase):
                 _body_order(output),
                 [("paragraph", "before"), ("image", ""), ("paragraph", "after")],
             )
+
+    def test_glossary_title_and_image_are_each_consumed_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            source = tmp / "source.docx"
+            output = tmp / "output.docx"
+            image = tmp / "tiny.png"
+            image.write_bytes(base64.b64decode(
+                "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/p9sAAAAASUVORK5CYII="
+            ))
+
+            doc = Document()
+            doc.add_paragraph("排版说明")
+            doc.add_paragraph("名词解释")
+            doc.add_paragraph("术语说明")
+            doc.add_picture(str(image))
+            doc.add_paragraph("结束正文")
+            doc.save(source)
+
+            data = DocxImporter().load(str(source), _rules(), strict_preservation=False)
+            glossary_title = next(item for item in data.paragraphs if item.text == "名词解释")
+            glossary_title.type_id = "glossary_title"
+
+            export_doc(data, _rules(), PageSettings(), str(output))
+
+            self.assertEqual(
+                _body_order(output),
+                [
+                    ("paragraph", "排版说明"),
+                    ("paragraph", "名词解释"),
+                    ("paragraph", "术语说明"),
+                    ("image", ""),
+                    ("paragraph", "结束正文"),
+                ],
+            )
+            self.assertTrue(validate_docx_integrity(output).ok)
 
     def test_preserves_manual_page_breaks_line_breaks_and_tabs(self):
         with tempfile.TemporaryDirectory() as tmp:

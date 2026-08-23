@@ -664,6 +664,10 @@ class Handler(BaseHTTPRequestHandler):
             optional_set_cookie_headers=_responses_optional_set_cookie_headers,
             file_too_large_error=_responses_upload_file_too_large_error,
             internal_server_error=_responses_internal_server_error,
+            reserve_storage=_reserve_upload_storage,
+            release_storage=_storage_release,
+            storage_capacity_error_type=_StorageCapacityError,
+            storage_capacity_exceeded_error=_responses_storage_capacity_exceeded_error,
         )
 
     def _handle_status(self, task_id: str):

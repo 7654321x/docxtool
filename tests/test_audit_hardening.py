@@ -13,6 +13,8 @@ from docx.shared import Pt
 
 from docxtool.document.engine.numbering import chinese_integer
 from docxtool.document.importer import DocxImporter, extract_features as extract_run_features
+from docxtool.document import importer as importer_module
+from docxtool.document.pipeline import document_pipeline
 from docxtool.document.recognition import RecognitionConfig, apply_recognition, extract_blocks
 from docxtool.document.recognition.candidates import StyleCandidateProvider
 from docxtool.document.recognition.compatibility import TYPE_ID_MAP, to_paragraph_type
@@ -67,9 +69,19 @@ def test_recognition_modes_apply_only_authoritative_results() -> None:
 
 
 def test_every_supported_recognition_type_has_central_mapping_without_unknown_body_fallback() -> None:
+    from docxtool.document.engine.paragraph_styles import TYPE_TO_STYLE_ID
+    from docxtool.document.engine.render_types import TYPE_TO_RULE_INDEX
+
     assert TYPE_ID_MAP
     assert all(to_paragraph_type(item) for item in TYPE_ID_MAP)
     assert to_paragraph_type(ParagraphType.UNKNOWN) is None
+    emitted_text_types = {
+        type_id
+        for paragraph_type, type_id in TYPE_ID_MAP.items()
+        if paragraph_type is not ParagraphType.CAPTION
+    }
+    assert emitted_text_types <= TYPE_TO_RULE_INDEX.keys()
+    assert emitted_text_types <= TYPE_TO_STYLE_ID.keys()
 
 
 @pytest.mark.parametrize(
@@ -189,6 +201,110 @@ def test_import_log_names_the_hashed_source_path_accurately(tmp_path: Path, capl
     assert records[0].document_id == hashlib.sha256(str(source).encode("utf-8")).hexdigest()[:12]
     assert "file_sha256=" not in records[0].getMessage()
     assert str(source) not in records[0].getMessage()
+
+
+def test_import_does_not_emit_per_paragraph_info(tmp_path: Path, caplog) -> None:
+    source = tmp_path / "info-noise.docx"
+    document = Document()
+    document.add_paragraph("第一段")
+    document.add_paragraph("第二段")
+    document.save(source)
+
+    caplog.set_level(logging.INFO, logger="docx_tool")
+    DocxImporter().load(str(source), _rules())
+
+    assert not any(
+        record.levelno == logging.INFO and record.getMessage().startswith("[识别] #")
+        for record in caplog.records
+    )
+    assert not any(
+        record.levelno == logging.INFO and record.getMessage().startswith("[打分]")
+        for record in caplog.records
+    )
+
+
+def test_materialization_failure_is_owned_by_recognition_lifecycle(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+) -> None:
+    source = tmp_path / "materialization-failure.docx"
+    document = Document()
+    document.add_paragraph("普通正文")
+    document.save(source)
+
+    def fail_materialization(*_args, **_kwargs):
+        raise RuntimeError("materialization failed")
+
+    monkeypatch.setattr(importer_module, "_materialize_text_paragraph", fail_materialization)
+    caplog.set_level(logging.INFO, logger="docx_tool")
+
+    with pytest.raises(RuntimeError, match="materialization failed"):
+        DocxImporter().load(str(source), _rules())
+
+    events = [getattr(record, "event", "") for record in caplog.records]
+    assert "recognition.start" in events
+    assert "recognition.failed" in events
+    assert "recognition.complete" not in events
+
+
+def test_mode_detection_failure_is_owned_by_segmentation_lifecycle(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+) -> None:
+    source = tmp_path / "mode-detection-failure.docx"
+    document = Document()
+    document.add_paragraph("普通正文")
+    document.save(source)
+
+    def fail_mode_detection(_features):
+        raise RuntimeError("mode detection failed")
+
+    monkeypatch.setattr(document_pipeline, "detect_mode", fail_mode_detection)
+    caplog.set_level(logging.INFO, logger="docx_tool")
+
+    with pytest.raises(RuntimeError, match="mode detection failed"):
+        DocxImporter().load(str(source), _rules())
+
+    records = list(caplog.records)
+    events = [getattr(record, "event", "") for record in records]
+    assert "segmentation.start" in events
+    assert "segmentation.failed" in events
+    assert "segmentation.complete" not in events
+    failed = next(
+        record for record in records if getattr(record, "event", "") == "segmentation.failed"
+    )
+    assert failed.error_code == "DOCUMENT_SEGMENTATION_FAILED"
+    assert failed.error_type == "RuntimeError"
+    assert isinstance(failed.duration_ms, int)
+
+
+def test_structure_analysis_failure_is_owned_by_normalization_lifecycle(
+    tmp_path: Path,
+    monkeypatch,
+    caplog,
+) -> None:
+    from docxtool.document.analysis import document_structure
+
+    source = tmp_path / "structure-failure.docx"
+    document = Document()
+    document.add_paragraph("普通正文")
+    document.save(source)
+
+    def fail_structure(_data):
+        raise RuntimeError("structure failed")
+
+    monkeypatch.setattr(document_structure, "analyze_document_structure", fail_structure)
+    caplog.set_level(logging.INFO, logger="docx_tool")
+
+    with pytest.raises(RuntimeError, match="structure failed"):
+        DocxImporter().load(str(source), _rules())
+
+    events = [getattr(record, "event", "") for record in caplog.records]
+    assert "normalization.start" in events
+    assert "normalization.failed" in events
+    assert "normalization.complete" not in events
 
 
 def test_non_strict_import_records_applied_changes(tmp_path: Path) -> None:

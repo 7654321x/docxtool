@@ -15,15 +15,17 @@ from docxtool.document.engine.paragraph_styles import (
     style_id_for_type,
 )
 from docxtool.document.engine.render_types import rule_index_for_type
+from docxtool.document.errors import ExportError
 
 
-def test_style_id_for_type_maps_known_types_and_falls_back_to_body() -> None:
+def test_style_id_for_type_maps_known_types_and_rejects_unknown_types() -> None:
     assert style_id_for_type("heading1") == "DCT-Heading1"
     assert style_id_for_type("attachment_note_item") == "DCT-AttachmentNoteItem"
     assert style_id_for_type("glossary_item") == "DCT-Body"
     assert style_id_for_type("meeting_title_meta") == "DCT-Author"
     assert rule_index_for_type("meeting_title_meta") == 12
-    assert style_id_for_type("unknown_type") == "DCT-Body"
+    with pytest.raises(ExportError, match="RENDER_STYLE_UNSUPPORTED:unknown_type"):
+        style_id_for_type("unknown_type")
 
 
 def test_wps_builtin_style_profile_maps_only_body_and_heading_types() -> None:
@@ -36,14 +38,16 @@ def test_wps_builtin_style_profile_maps_only_body_and_heading_types() -> None:
     assert style_id_for_type("heading3", "wps_builtin") == "Heading3"
     assert style_id_for_type("heading4", "wps_builtin") == "Heading4"
     assert style_id_for_type("attachment_note", "wps_builtin") == "DCT-AttachmentNote"
-    assert style_id_for_type("unknown_type", "wps_builtin") == "Normal"
+    with pytest.raises(ExportError, match="RENDER_STYLE_UNSUPPORTED:unknown_type"):
+        style_id_for_type("unknown_type", "wps_builtin")
 
 
 def test_wps_docxtool_style_profile_keeps_structural_styles_out_of_builtin_slots() -> None:
     assert style_id_for_type("body", "wps_docxtool") == "DCT-Body"
     assert style_id_for_type("heading1", "wps_docxtool") == "DCT-Heading1"
     assert style_id_for_type("heading4", "wps_docxtool") == "DCT-Heading4"
-    assert style_id_for_type("unknown_type", "wps_docxtool") == "DCT-Body"
+    with pytest.raises(ExportError, match="RENDER_STYLE_UNSUPPORTED:unknown_type"):
+        style_id_for_type("unknown_type", "wps_docxtool")
 
 
 def test_unknown_style_profile_fails_fast() -> None:

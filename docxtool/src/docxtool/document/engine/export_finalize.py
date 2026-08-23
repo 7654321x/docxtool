@@ -159,7 +159,7 @@ def finalize_export(
         page_settings.page_height_cm - page_settings.margin_top_cm - page_settings.margin_bottom_cm
     )
     max_lines = page_h_cm / (page_settings.line_spacing_value * 0.0353)  # pt→cm
-    logger.info(
+    logger.debug(
         f"[页面] 版心高度={page_h_cm:.1f}cm 行距={page_settings.line_spacing_value}pt → 理论最大={max_lines:.1f}行 设定={page_settings.lines_per_page}行"
     )
 

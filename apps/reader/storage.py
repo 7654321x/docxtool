@@ -14,6 +14,10 @@ class ReaderStorageError(RuntimeError):
     code = "READER_STORAGE_ERROR"
 
 
+class ReaderProgressConflict(ReaderStorageError):
+    code = "READER_PROGRESS_CONFLICT"
+
+
 class ReaderStorage:
     def __init__(self, paths: ReaderPaths) -> None:
         self.paths = paths
@@ -46,7 +50,8 @@ class ReaderStorage:
                         chapter_index INTEGER NOT NULL,
                         text_offset INTEGER NOT NULL,
                         scroll_ratio REAL NOT NULL,
-                        updated_at INTEGER NOT NULL
+                        updated_at INTEGER NOT NULL,
+                        revision INTEGER NOT NULL DEFAULT 0
                     );
                     CREATE TABLE IF NOT EXISTS settings (
                         key TEXT PRIMARY KEY,
@@ -54,8 +59,18 @@ class ReaderStorage:
                     );
                     """
                 )
-                if conn.execute("PRAGMA user_version").fetchone()[0] == 0:
-                    conn.execute("PRAGMA user_version=1")
+                version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+                if version > 2:
+                    raise ReaderStorageError()
+                columns = {
+                    str(row["name"])
+                    for row in conn.execute("PRAGMA table_info(progress)").fetchall()
+                }
+                if "revision" not in columns:
+                    conn.execute(
+                        "ALTER TABLE progress ADD COLUMN revision INTEGER NOT NULL DEFAULT 0"
+                    )
+                conn.execute("PRAGMA user_version=2")
         except sqlite3.Error as exc:
             raise ReaderStorageError() from exc
 
@@ -187,28 +202,100 @@ class ReaderStorage:
             raise ReaderStorageError() from exc
         return _progress_from_row(row) if row is not None else None
 
-    def save_progress(self, progress: ReaderProgress) -> None:
+    def save_progress(self, progress: ReaderProgress, expected_revision: int) -> ReaderProgress:
         try:
             with self._connect() as conn:
-                conn.execute(
-                    """
-                    INSERT INTO progress (book_id,chapter_index,text_offset,scroll_ratio,updated_at)
-                    VALUES (?,?,?,?,?)
-                    ON CONFLICT(book_id) DO UPDATE SET
-                    chapter_index=excluded.chapter_index,
-                    text_offset=excluded.text_offset,
-                    scroll_ratio=excluded.scroll_ratio,
-                    updated_at=excluded.updated_at
-                    """,
-                    (
-                        progress.book_id,
-                        progress.chapter_index,
-                        progress.text_offset,
-                        progress.scroll_ratio,
-                        progress.updated_at,
-                    ),
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute(
+                    "SELECT revision FROM progress WHERE book_id=?", (progress.book_id,)
+                ).fetchone()
+                if row is None:
+                    if expected_revision != 0:
+                        raise ReaderProgressConflict()
+                    revision = 1
+                    conn.execute(
+                        """INSERT INTO progress
+                           (book_id,chapter_index,text_offset,scroll_ratio,updated_at,revision)
+                           VALUES (?,?,?,?,?,?)""",
+                        (
+                            progress.book_id,
+                            progress.chapter_index,
+                            progress.text_offset,
+                            progress.scroll_ratio,
+                            progress.updated_at,
+                            revision,
+                        ),
+                    )
+                else:
+                    revision = expected_revision + 1
+                    cursor = conn.execute(
+                        """UPDATE progress
+                           SET chapter_index=?,text_offset=?,scroll_ratio=?,updated_at=?,revision=?
+                           WHERE book_id=? AND revision=?""",
+                        (
+                            progress.chapter_index,
+                            progress.text_offset,
+                            progress.scroll_ratio,
+                            progress.updated_at,
+                            revision,
+                            progress.book_id,
+                            expected_revision,
+                        ),
+                    )
+                    if cursor.rowcount != 1:
+                        raise ReaderProgressConflict()
+                return ReaderProgress(
+                    progress.book_id,
+                    progress.chapter_index,
+                    progress.text_offset,
+                    progress.scroll_ratio,
+                    progress.updated_at,
+                    revision,
                 )
+        except ReaderProgressConflict:
+            raise
         except sqlite3.Error as exc:
+            raise ReaderStorageError() from exc
+
+    def load_state_snapshot(self) -> dict[str, Any]:
+        """Read books, current selection, progress, chapters, and settings atomically."""
+        try:
+            with self._connect() as conn:
+                conn.execute("BEGIN")
+                settings_rows = conn.execute("SELECT key,value FROM settings").fetchall()
+                settings = {
+                    str(row["key"]): json.loads(row["value"]) for row in settings_rows
+                }
+                books = [
+                    _book_from_row(row)
+                    for row in conn.execute(
+                        "SELECT * FROM books ORDER BY imported_at DESC,id DESC"
+                    ).fetchall()
+                ]
+                current_id = settings.get("last_book_id")
+                current_book = next((book for book in books if book.id == current_id), None)
+                progress = None
+                chapters: list[Chapter] = []
+                if current_book is not None:
+                    progress_row = conn.execute(
+                        "SELECT * FROM progress WHERE book_id=?", (current_book.id,)
+                    ).fetchone()
+                    progress = _progress_from_row(progress_row) if progress_row is not None else None
+                    chapters = [
+                        _chapter_from_row(row)
+                        for row in conn.execute(
+                            "SELECT * FROM chapters WHERE book_id=? ORDER BY chapter_index",
+                            (current_book.id,),
+                        ).fetchall()
+                    ]
+                return {
+                    "settings": settings,
+                    "books": books,
+                    "current_book": current_book,
+                    "progress": progress,
+                    "chapters": chapters,
+                }
+        except (json.JSONDecodeError, sqlite3.Error) as exc:
             raise ReaderStorageError() from exc
 
     def get_setting(self, key: str) -> Any:
@@ -268,4 +355,5 @@ def _progress_from_row(row: sqlite3.Row) -> ReaderProgress:
         text_offset=int(row["text_offset"]),
         scroll_ratio=float(row["scroll_ratio"]),
         updated_at=int(row["updated_at"]),
+        revision=int(row["revision"]),
     )

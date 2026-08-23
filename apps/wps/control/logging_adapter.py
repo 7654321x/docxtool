@@ -91,7 +91,7 @@ SAFE_WPS_LOG_FIELDS = frozenset(
         "conversion_state", "inline_shape_count", "mismatch_count", "section_count",
         "shape_count", "source_format", "target_format", "target_state", "wpsjs_version",
         "document_number_length", "mark_length", "replaceable", "separator_style",
-        "signer_present",
+        "signer_present", "strict_preservation", "inline_heading_body_count",
     }
 )
 

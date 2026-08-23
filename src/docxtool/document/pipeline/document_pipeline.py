@@ -68,6 +68,7 @@ def run_document_pipeline(
                 "document_id": document_id,
                 "error_code": "DOCUMENT_IMPORT_FAILED",
                 "error_type": type(exc).__name__,
+                "duration_ms": int((time.monotonic() - import_started) * 1000),
             },
             exc_info=True,
         )
@@ -133,6 +134,7 @@ def run_document_pipeline(
                 "document_id": document_id,
                 "error_code": "DOCUMENT_IMPORT_FAILED",
                 "error_type": type(exc).__name__,
+                "duration_ms": int((time.monotonic() - import_started) * 1000),
             },
             exc_info=True,
         )
@@ -151,43 +153,6 @@ def run_document_pipeline(
             "duration_ms": int((time.monotonic() - import_started) * 1000),
         },
     )
-    from docxtool.document.analysis.layout_policy import (
-        assign_pre_normalization_layout_hints,
-    )
-
-    assign_pre_normalization_layout_hints(raw_blocks)
-    mode_features = []
-    for block_index, block in enumerate(raw_blocks):
-        if block[0] != "paragraph":
-            continue
-        _, paragraph, paragraph_features, _inline_tokens, _sect_pr = block
-        source_text = paragraph_features.source_physical_text or paragraph.text
-        mode_features.append(DocumentBlock(
-            index=block_index,
-            kind=BlockKind.PARAGRAPH,
-            text=source_text,
-            paragraph_index=len(mode_features),
-            style_name=paragraph_features.style_name,
-            alignment=paragraph_features.alignment,
-            bold=paragraph_features.bold,
-            font_size_pt=paragraph_features.weighted_font_size or paragraph_features.font_size_pt,
-            weighted_font_size=paragraph_features.weighted_font_size,
-            max_font_size=paragraph_features.max_font_size,
-            min_font_size=paragraph_features.min_font_size,
-            bold_char_ratio=paragraph_features.bold_char_ratio,
-            italic_char_ratio=paragraph_features.italic_char_ratio,
-            explicitly_formatted_char_ratio=paragraph_features.explicitly_formatted_char_ratio,
-            raw_reference=paragraph,
-        ))
-    mode_features = [
-        extract_features(
-            block,
-            mode_features[index - 1] if index else None,
-            mode_features[index + 1] if index + 1 < len(mode_features) else None,
-        )
-        for index, block in enumerate(mode_features)
-    ]
-    document_mode = detect_mode(mode_features).mode
     segmentation_started = time.monotonic()
     log_event(
         logger,
@@ -199,6 +164,47 @@ def run_document_pipeline(
         fields={"document_id": document_id},
     )
     try:
+        from docxtool.document.analysis.layout_policy import (
+            assign_pre_normalization_layout_hints,
+        )
+
+        assign_pre_normalization_layout_hints(raw_blocks)
+        mode_features = []
+        for block_index, block in enumerate(raw_blocks):
+            if block[0] != "paragraph":
+                continue
+            _, paragraph, paragraph_features, _inline_tokens, _sect_pr = block
+            source_text = paragraph_features.source_physical_text or paragraph.text
+            mode_features.append(DocumentBlock(
+                index=block_index,
+                kind=BlockKind.PARAGRAPH,
+                text=source_text,
+                paragraph_index=len(mode_features),
+                style_name=paragraph_features.style_name,
+                alignment=paragraph_features.alignment,
+                bold=paragraph_features.bold,
+                font_size_pt=(
+                    paragraph_features.weighted_font_size or paragraph_features.font_size_pt
+                ),
+                weighted_font_size=paragraph_features.weighted_font_size,
+                max_font_size=paragraph_features.max_font_size,
+                min_font_size=paragraph_features.min_font_size,
+                bold_char_ratio=paragraph_features.bold_char_ratio,
+                italic_char_ratio=paragraph_features.italic_char_ratio,
+                explicitly_formatted_char_ratio=(
+                    paragraph_features.explicitly_formatted_char_ratio
+                ),
+                raw_reference=paragraph,
+            ))
+        mode_features = [
+            extract_features(
+                block,
+                mode_features[index - 1] if index else None,
+                mode_features[index + 1] if index + 1 < len(mode_features) else None,
+            )
+            for index, block in enumerate(mode_features)
+        ]
+        document_mode = detect_mode(mode_features).mode
         flat_lines = compatibility._build_logical_lines(
             raw_blocks,
             document_mode=document_mode,
@@ -236,6 +242,7 @@ def run_document_pipeline(
                 "document_id": document_id,
                 "error_code": "DOCUMENT_SEGMENTATION_FAILED",
                 "error_type": type(exc).__name__,
+                "duration_ms": int((time.monotonic() - segmentation_started) * 1000),
             },
             exc_info=True,
         )
@@ -254,97 +261,6 @@ def run_document_pipeline(
         },
     )
 
-    ctx = compatibility.DetectionContext()
-    last_body_idx = compatibility._find_last_body_candidate_index(
-        [item[1] if item[0] == "text" else "" for item in flat_lines],
-        is_attachment_start_func=lambda text: bool(re.match(r"^附件", text)),
-        is_sign_date_func=compatibility._normalization_is_sign_date_text,
-        is_attachment_item_func=lambda text: bool(re.match(r"^\d+[.．、]", text)),
-        is_attachment_page_mark_func=compatibility._is_attachment_page_mark,
-    )
-    for index, item in enumerate(flat_lines):
-        ctx._remaining_has_no_body = index >= last_body_idx
-        materialized = compatibility._materialize_non_text_item(item)
-        if materialized is not None:
-            data.paragraphs.append(materialized)
-            continue
-
-        _, line, paragraph_features, inline_tokens, sect_pr = item
-        next_line, next_features = compatibility._next_text_and_features(flat_lines, index)
-        managed_title = (
-            data.letterhead_detection.status == "managed"
-            and paragraph_features.style_name == "Docxtool Title"
-            and not ctx.has_seen_real_body
-        )
-        if managed_title:
-            type_id = "title" if not ctx.title_texts else "title_cont"
-            meta_patch = {"is_title": True} if type_id == "title" else {}
-            prefix = ""
-            clean_text = line
-        else:
-            structural_type, structural_meta, structural_prefix, fixed_text = (
-                compatibility.detect_structural_type(
-                    line,
-                    next_line,
-                    ctx,
-                    paragraph_features,
-                    next_features,
-                )
-            )
-            if structural_type:
-                structural_meta.pop("numbering", None)
-                type_id = structural_type
-                meta_patch = structural_meta
-                prefix = structural_prefix
-                clean_text = fixed_text
-                ctx.prev_type_id = structural_type
-            else:
-                type_id, meta_patch, prefix = compatibility.detect_paragraph_type(
-                    line,
-                    paragraph_features,
-                    ctx,
-                    rules,
-                )
-                clean_text = compatibility.strip_numbering(line, prefix)
-
-        if strict_preservation or structural_preservation:
-            clean_text = line
-            meta_patch = dict(meta_patch or {})
-            meta_patch.pop("numbering", None)
-            if meta_patch.get("strip_inferred_speech_numbering"):
-                clean_text = compatibility._strip_inferred_speech_numbering(line)
-
-        if ctx.attachment_page_mode and type_id == "body":
-            type_id = "attachment_body"
-        type_id = compatibility._advance_legacy_context(
-            ctx,
-            type_id,
-            clean_text,
-            meta_patch,
-            record_structural_func=compatibility._record_structural,
-        )
-        paragraph = compatibility._materialize_text_paragraph(
-            line=line,
-            clean_text=clean_text,
-            type_id=type_id,
-            features=paragraph_features,
-            meta=meta_patch,
-            inline_tokens=inline_tokens,
-            sect_pr=sect_pr,
-            strict_preservation=strict_preservation,
-            recognition_version=compatibility.RECOGNITION_VERSION_TAG,
-            paragraph_index=len(data.paragraphs),
-            logger=logger,
-        )
-        data.paragraphs.append(paragraph)
-
-    data.doc_mode = document_mode.value
-    before_normalization = compatibility._normalization_capture_pre_normalization_snapshot(
-        data,
-        source_visible_texts,
-    )
-    if strict_preservation:
-        importer._record_strict_normalization_suggestions(data)
     recognition_started = time.monotonic()
     log_event(
         logger,
@@ -356,6 +272,97 @@ def run_document_pipeline(
         fields={"document_id": document_id, "recognition_mode": recognition_mode},
     )
     try:
+        ctx = compatibility.DetectionContext()
+        last_body_idx = compatibility._find_last_body_candidate_index(
+            [item[1] if item[0] == "text" else "" for item in flat_lines],
+            is_attachment_start_func=lambda text: bool(re.match(r"^附件", text)),
+            is_sign_date_func=compatibility._normalization_is_sign_date_text,
+            is_attachment_item_func=lambda text: bool(re.match(r"^\d+[.．、]", text)),
+            is_attachment_page_mark_func=compatibility._is_attachment_page_mark,
+        )
+        for index, item in enumerate(flat_lines):
+            ctx._remaining_has_no_body = index >= last_body_idx
+            materialized = compatibility._materialize_non_text_item(item)
+            if materialized is not None:
+                data.paragraphs.append(materialized)
+                continue
+
+            _, line, paragraph_features, inline_tokens, sect_pr = item
+            next_line, next_features = compatibility._next_text_and_features(flat_lines, index)
+            managed_title = (
+                data.letterhead_detection.status == "managed"
+                and paragraph_features.style_name == "Docxtool Title"
+                and not ctx.has_seen_real_body
+            )
+            if managed_title:
+                type_id = "title" if not ctx.title_texts else "title_cont"
+                meta_patch = {"is_title": True} if type_id == "title" else {}
+                prefix = ""
+                clean_text = line
+            else:
+                structural_type, structural_meta, structural_prefix, fixed_text = (
+                    compatibility.detect_structural_type(
+                        line,
+                        next_line,
+                        ctx,
+                        paragraph_features,
+                        next_features,
+                    )
+                )
+                if structural_type:
+                    structural_meta.pop("numbering", None)
+                    type_id = structural_type
+                    meta_patch = structural_meta
+                    prefix = structural_prefix
+                    clean_text = fixed_text
+                    ctx.prev_type_id = structural_type
+                else:
+                    type_id, meta_patch, prefix = compatibility.detect_paragraph_type(
+                        line,
+                        paragraph_features,
+                        ctx,
+                        rules,
+                    )
+                    clean_text = compatibility.strip_numbering(line, prefix)
+
+            if strict_preservation or structural_preservation:
+                clean_text = line
+                meta_patch = dict(meta_patch or {})
+                meta_patch.pop("numbering", None)
+                if meta_patch.get("strip_inferred_speech_numbering"):
+                    clean_text = compatibility._strip_inferred_speech_numbering(line)
+
+            if ctx.attachment_page_mode and type_id == "body":
+                type_id = "attachment_body"
+            type_id = compatibility._advance_legacy_context(
+                ctx,
+                type_id,
+                clean_text,
+                meta_patch,
+                record_structural_func=compatibility._record_structural,
+            )
+            paragraph = compatibility._materialize_text_paragraph(
+                line=line,
+                clean_text=clean_text,
+                type_id=type_id,
+                features=paragraph_features,
+                meta=meta_patch,
+                inline_tokens=inline_tokens,
+                sect_pr=sect_pr,
+                strict_preservation=strict_preservation,
+                recognition_version=compatibility.RECOGNITION_VERSION_TAG,
+                paragraph_index=len(data.paragraphs),
+                logger=logger,
+            )
+            data.paragraphs.append(paragraph)
+
+        data.doc_mode = document_mode.value
+        before_normalization = compatibility._normalization_capture_pre_normalization_snapshot(
+            data,
+            source_visible_texts,
+        )
+        if strict_preservation:
+            importer._record_strict_normalization_suggestions(data)
         importer._apply_core_classification(data, features)
         compatibility.apply_recognition(
             data,
@@ -373,6 +380,7 @@ def run_document_pipeline(
                 "document_id": document_id,
                 "error_code": "DOCUMENT_RECOGNITION_FAILED",
                 "error_type": type(exc).__name__,
+                "duration_ms": int((time.monotonic() - recognition_started) * 1000),
             },
             exc_info=True,
         )
@@ -429,6 +437,31 @@ def run_document_pipeline(
             strip_auto_numbering_func=importer._strip_auto_numbering,
             sync_recognition_consistency_func=compatibility._sync_recognition_consistency,
         )
+        from docxtool.document.analysis.document_structure import (
+            analyze_document_structure,
+            structure_statistics,
+        )
+        from docxtool.document.analysis.layout_policy import (
+            assign_layout_policies,
+            validate_layout_preservation,
+        )
+
+        data.recognition_structure = analyze_document_structure(data)
+        log_event(
+            logger,
+            20,
+            "structure.analysis.complete",
+            "全文结构模型构建完成",
+            module="recognition",
+            component="structure",
+            fields={
+                "document_id": document_id,
+                **structure_statistics(data.recognition_structure),
+            },
+        )
+        assign_layout_policies(data, data.recognition_structure)
+        validate_layout_preservation(data)
+        data.recognition_diagnostics["structure_tree"] = "built"
     except Exception as exc:
         log_event(
             logger,
@@ -441,6 +474,7 @@ def run_document_pipeline(
                 "document_id": document_id,
                 "error_code": "DOCUMENT_NORMALIZATION_FAILED",
                 "error_type": type(exc).__name__,
+                "duration_ms": int((time.monotonic() - normalization_started) * 1000),
             },
             exc_info=True,
         )
@@ -458,14 +492,4 @@ def run_document_pipeline(
             "duration_ms": int((time.monotonic() - normalization_started) * 1000),
         },
     )
-    from docxtool.document.analysis.document_structure import analyze_document_structure
-    from docxtool.document.analysis.layout_policy import (
-        assign_layout_policies,
-        validate_layout_preservation,
-    )
-
-    data.recognition_structure = analyze_document_structure(data)
-    assign_layout_policies(data, data.recognition_structure)
-    validate_layout_preservation(data)
-    data.recognition_diagnostics["structure_tree"] = "built"
     return data

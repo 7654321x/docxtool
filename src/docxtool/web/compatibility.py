@@ -363,6 +363,7 @@ def _task_process_entry(result_queue, task_id: str, input_path: str, orig_name: 
         ua,
         format_config,
         request_meta,
+        prepare_process=lambda: configure_logging(LOG_DIR, to_file=False),
         process_task_body=_task_process_body,
         sanitize_error=_sanitize_internal_error_detail,
     )
@@ -420,6 +421,47 @@ def _worker_loop():
         TASKS_LOCK,
         mark_task_processing=_mark_task_processing,
         process_task=_process_task,
+        handle_unexpected_task_failure=_handle_unexpected_worker_failure,
+        handle_loop_error=_log_unexpected_worker_error,
+    )
+
+
+def _handle_unexpected_worker_failure(task_id: str, exc: Exception) -> None:
+    """Persist one dequeued task failure through the canonical result boundary."""
+    with TASKS_LOCK:
+        task = dict(TASKS.get(task_id, {}))
+    orig_name = str(task.get("filename", "upload.docx") or "upload.docx")
+    input_path = _task_upload_input_path(UPLOAD_DIR, task_id, orig_name)
+    _record_task_result(
+        task_id,
+        input_path,
+        orig_name,
+        str(task.get("ip", "") or ""),
+        "",
+        {
+            "status": "error",
+            "error": "后台任务执行异常",
+            "error_message": "后台任务执行异常",
+            "error_code": "WORKER_UNEXPECTED_FAILURE",
+            "error_type": type(exc).__name__,
+        },
+    )
+
+
+def _log_unexpected_worker_error(exc: Exception) -> None:
+    """Log a worker-loop failure without exposing task input or local paths."""
+    log_event(
+        logger,
+        40,
+        "worker.loop.failed",
+        "后台任务线程发生未预期异常，线程将继续运行",
+        module="web",
+        component="worker",
+        fields={
+            "error_code": "WORKER_UNEXPECTED_FAILURE",
+            "error_type": type(exc).__name__,
+        },
+        exc_info=True,
     )
 
 def _ensure_workers_started():
@@ -441,19 +483,82 @@ def _process_task(task_id: str, input_path: str, orig_name: str = "upload.docx",
     路径最终都必须进入 ``_record_task_result``，这是数据库、内存状态、日志
     和下载路径保持一致的唯一收口。
     """
-    _task_worker_run_with_boundary(
-        task_id,
-        input_path,
-        orig_name,
-        ip,
-        ua,
-        format_config,
-        request_meta,
-        is_main_thread=threading.current_thread() is threading.main_thread(),
-        direct_runner=_task_process_direct,
-        subprocess_runner=_task_process_subprocess,
-        record_result=_record_task_result,
+    log_event(
+        logger,
+        20,
+        "task.start",
+        "开始处理 Web 排版任务",
+        module="web",
+        component="task",
+        fields={
+            "task_id": task_id[:8],
+            "file_id": _safe_file_identifier(orig_name),
+        },
     )
+    reservation_id = f"process:{task_id}"
+    try:
+        _storage_reserve(
+            reservation_id,
+            MAX_DOCX_UNCOMPRESSED_BYTES,
+            policy=_STORAGE_CAPACITY_POLICY,
+            paths=_managed_storage_paths(),
+        )
+    except _StorageCapacityError:
+        result = {
+            "status": "error",
+            "error": "服务器存储空间不足",
+            "error_message": "服务器存储空间不足",
+            "error_code": "STORAGE_CAPACITY_EXCEEDED",
+        }
+        _record_task_result(task_id, input_path, orig_name, ip, ua, result)
+        return result
+    try:
+        return _task_worker_run_with_boundary(
+            task_id,
+            input_path,
+            orig_name,
+            ip,
+            ua,
+            format_config,
+            request_meta,
+            is_main_thread=threading.current_thread() is threading.main_thread(),
+            direct_runner=_task_process_direct,
+            subprocess_runner=_task_process_subprocess,
+            record_result=_record_task_result,
+            validate_result=lambda result: _validate_task_output_capacity(
+                result,
+                reservation_id=reservation_id,
+            ),
+        )
+    finally:
+        _storage_release(reservation_id)
+
+
+def _validate_task_output_capacity(result: dict, *, reservation_id: str) -> dict:
+    """Reject only the current unpublished output when it crosses a hard limit."""
+    # The finished output is now part of managed usage. Release its estimate
+    # before measuring actual files so the same bytes are not counted twice.
+    _storage_release(reservation_id)
+    if result.get("status") != "done":
+        return result
+    status = _storage_capacity_status(
+        _STORAGE_CAPACITY_POLICY,
+        _managed_storage_paths(),
+    )
+    if status["ok"]:
+        return result
+    output_path = str(result.get("output_path", "") or "")
+    if output_path:
+        _cleanup_output_path(output_path)
+    return {
+        **result,
+        "status": "error",
+        "output_path": "",
+        "output_filename": "",
+        "error": "服务器存储空间不足",
+        "error_message": "服务器存储空间不足",
+        "error_code": "STORAGE_CAPACITY_EXCEEDED",
+    }
 
 def _cleanup_expired_outputs(now: float = None) -> dict:
     """兼容旧入口：生成文件永久保留，不按时间清理。"""
@@ -823,11 +928,22 @@ def _database_ready() -> bool:
 
 def _ready_payload() -> dict:
     """兼容旧私有入口，无需传入数据，返回服务 readiness payload。"""
-    return _build_ready_payload(
+    payload = _build_ready_payload(
         database_check=_database_ready,
         output_dir=OUTPUT_DIR,
         log_dir=LOG_DIR,
+        worker_check=lambda: bool(
+            _task_worker_readiness(WORKER_THREADS, MAX_WORKERS, WORKERS_LOCK)["ok"]
+        ),
     )
+    storage = _storage_capacity_status(
+        _STORAGE_CAPACITY_POLICY,
+        _managed_storage_paths(),
+    )
+    checks = dict(payload["checks"])
+    checks["storage_capacity"] = bool(storage["capacity_ok"])
+    checks["storage_free_space"] = bool(storage["free_space_ok"])
+    return {"ok": all(checks.values()), "checks": checks, "storage": storage}
 
 def _version_payload() -> dict:
     """兼容旧私有入口，无需传入数据，返回公开运行版本信息。"""

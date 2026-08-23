@@ -94,7 +94,7 @@ from docxtool.document.importing.reader import (
 )
 from docxtool.document.importing.relationships import repair_broken_rels as _repair_broken_rels
 from docxtool.document.recognition import apply_recognition
-from docxtool.document.recognition.model import DocumentMode
+from docxtool.document.models import DocumentMode
 from docxtool.document.recognition.core_adapter import (
     apply_core_classification as _recognition_apply_core_classification,
 )
@@ -153,7 +153,7 @@ from docxtool.document.recognition.legacy.classifier import (
 from docxtool.document.recognition.legacy.pipeline import (
     advance_legacy_context as _advance_legacy_context,
 )
-from docxtool.document.segmentation.source_locator import (
+from docxtool.document.text.source_locator import (
     apply_segment_format_features as _apply_segment_format_features,
     inherit_source_locator as _inherit_source_locator,
     set_source_locator as _set_source_locator,

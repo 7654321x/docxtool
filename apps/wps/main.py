@@ -80,7 +80,7 @@ def _read_json(path: Path) -> dict:
 def verify_files() -> None:
     required = [
         "package.json", "manifest.xml", "ribbon.xml", "index.html", "main.js",
-        "js/bootstrap-log.js", "js/bootstrap-complete.js", "js/ribbon.js", "images/taskpane.svg", "host-runtime.js",
+        "js/bootstrap-log.js", "js/bootstrap-complete.js", "js/ribbon.js", "js/user-error-messages.js", "images/taskpane.svg", "host-runtime.js",
         "taskpane.html", "taskpane.js", "format-config.js", "format-settings.html", "format-settings.js", "format-settings.css", "client-config.json",
         "reader/reader-client.js", "reader/reader-ui.js", "reader/reader.css",
         "images/check.svg", "images/eye.svg", "images/eye-off.svg", "images/taskpane-icons.svg",

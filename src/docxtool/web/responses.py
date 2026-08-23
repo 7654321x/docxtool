@@ -136,6 +136,11 @@ def upload_failed_error() -> tuple[str, str, int]:
     return "UPLOAD_FAILED", "文件上传失败，请重试", 400
 
 
+def storage_capacity_exceeded_error() -> tuple[str, str, int]:
+    """Return the stable response used when permanent storage cannot admit a file."""
+    return "STORAGE_CAPACITY_EXCEEDED", "服务器存储空间不足，暂时无法接收新文件", 507
+
+
 def incomplete_upload_error() -> tuple[str, str, int]:
     """无需传入数据，返回上传内容读取不完整的错误码、提示和状态码。"""
     return "INCOMPLETE_UPLOAD", "读取不完整", 400

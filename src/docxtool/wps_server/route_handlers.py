@@ -22,7 +22,7 @@ from .service import (
 )
 from .validation import WpsValidationError
 
-LOGGER = logging.getLogger("docx_tool")
+LOGGER = logging.getLogger("docx_tool.wps")
 API_VERSION = "wps-api-v1"
 
 
@@ -121,13 +121,17 @@ def handle_wps_action(
             elif action == "format_authorize":
                 payload = read_wps_json_request(handler)
                 header_id = handler.headers.get("X-DocxTool-Request-Id", "")
-                if header_id and header_id != payload.get("request_id"):
+                if not header_id:
+                    raise WpsServiceError("REQUEST_ID_REQUIRED", "请求缺少排版请求编号", 400)
+                if header_id != payload.get("request_id"):
                     raise WpsServiceError("REQUEST_ID_MISMATCH", "请求头与请求体编号不一致", 400)
                 data = authorize_format(principal, payload, connect_func=connect_func, sql_lock=sql_lock, format_profile=format_profile, now_func=now_func)
             elif action == "format_result":
                 payload = read_wps_json_request(handler)
                 header_id = handler.headers.get("X-DocxTool-Request-Id", "")
-                if header_id and header_id != payload.get("request_id"):
+                if not header_id:
+                    raise WpsServiceError("REQUEST_ID_REQUIRED", "请求缺少排版请求编号", 400)
+                if header_id != payload.get("request_id"):
                     raise WpsServiceError("REQUEST_ID_MISMATCH", "请求头与请求体编号不一致", 400)
                 data = record_format_result(principal, payload, connect_func=connect_func, sql_lock=sql_lock, now_func=now_func)
             else:

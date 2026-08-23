@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://toolpp.cn/schemas/reader-state-v2.schema.json",
+  "title": "Reader state v2",
+  "type": "object",
+  "required": ["books", "current_book", "progress", "chapters", "settings"],
+  "properties": {
+    "books": {"type": "array", "items": {"$ref": "#/$defs/book"}},
+    "current_book": {"oneOf": [{"$ref": "#/$defs/book"}, {"type": "null"}]},
+    "progress": {"oneOf": [{"$ref": "reader-progress-v2.schema.json"}, {"type": "null"}]},
+    "chapters": {"type": "array", "items": {"$ref": "#/$defs/chapter"}},
+    "settings": {"type": "object"}
+  },
+  "$defs": {
+    "book": {
+      "type": "object",
+      "required": ["id", "display_name", "encoding", "size_bytes", "chapter_count", "imported_at"],
+      "properties": {
+        "id": {"type": "string", "minLength": 1},
+        "display_name": {"type": "string", "minLength": 1},
+        "encoding": {"type": "string", "minLength": 1},
+        "size_bytes": {"type": "integer", "minimum": 0},
+        "chapter_count": {"type": "integer", "minimum": 1},
+        "imported_at": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false
+    },
+    "chapter": {
+      "type": "object",
+      "required": ["book_id", "chapter_index", "title", "start_offset", "end_offset"],
+      "properties": {
+        "book_id": {"type": "string", "minLength": 1},
+        "chapter_index": {"type": "integer", "minimum": 0},
+        "title": {"type": "string"},
+        "start_offset": {"type": "integer", "minimum": 0},
+        "end_offset": {"type": "integer", "minimum": 0}
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

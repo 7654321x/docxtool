@@ -190,6 +190,14 @@ class ConfigDrivenStylesTest(unittest.TestCase):
             [_xml_attr(run._element.rPr.rFonts, "w:eastAsia") for run in runs],
             ["黑体", "黑体", "仿宋_GB2312"],
         )
+        self.assertEqual(
+            [_xml_attr(run._element.rPr.rFonts, "w:ascii") for run in runs],
+            ["Times New Roman", "黑体", "仿宋_GB2312"],
+        )
+        self.assertEqual(
+            [_xml_attr(run._element.rPr.rFonts, "w:hAnsi") for run in runs],
+            ["Times New Roman", "黑体", "仿宋_GB2312"],
+        )
         self.assertTrue(all(run.bold is False for run in runs))
 
     def test_line_spacing_setting_controls_paragraph_and_doc_grid_pitch(self):

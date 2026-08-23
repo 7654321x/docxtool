@@ -34,6 +34,7 @@ from docxtool.document.configuration.validation import load_rules_and_settings
 from docxtool.document.diagnostics.logging import (
     configure_logging,
     get_logger,
+    log_event,
     make_document_log_path,
     reset_context_log_path,
     set_context_log_path,
@@ -359,9 +360,17 @@ from docxtool.web.responses import (
     upload_ip_banned_error as _responses_upload_ip_banned_error,
     upload_limit_exceeded_error as _responses_upload_limit_exceeded_error,
     upload_rate_limited_error as _responses_upload_rate_limited_error,
+    storage_capacity_exceeded_error as _responses_storage_capacity_exceeded_error,
     upload_timeout_error as _responses_upload_timeout_error,
 )
 from docxtool.web.server_runtime import run_http_service as _runtime_run_http_service
+from docxtool.web.storage_capacity import (
+    StorageCapacityError as _StorageCapacityError,
+    StorageCapacityPolicy as _StorageCapacityPolicy,
+    release_storage as _storage_release,
+    reserve_storage as _storage_reserve,
+    storage_capacity_status as _storage_capacity_status,
+)
 from docxtool.web.secrets import (
     WEAK_SECRETS as _SECRETS_WEAK_SECRETS,
     load_secret as _secrets_load_secret,
@@ -406,6 +415,7 @@ from docxtool.web.task_worker import (
     run_worker_loop as _task_worker_run_loop,
     run_task_with_execution_boundary as _task_worker_run_with_boundary,
     start_worker_threads as _task_worker_start_threads,
+    worker_readiness as _task_worker_readiness,
 )
 from docxtool.web.upload_route_handlers import handle_upload_raw as _upload_route_handle_raw
 from docxtool.web.task_statistics import (
@@ -548,6 +558,8 @@ MAX_DOCX_FILE_COUNT = _ENVIRONMENT.max_docx_file_count
 MAX_DOCX_XML_BYTES = _ENVIRONMENT.max_docx_xml_bytes
 MAX_DOCX_MEDIA_BYTES = _ENVIRONMENT.max_docx_media_bytes
 MAX_DOCX_COMPRESSION_RATIO = _ENVIRONMENT.max_docx_compression_ratio
+MAX_MANAGED_STORAGE_BYTES = _ENVIRONMENT.max_managed_storage_bytes
+MIN_FREE_DISK_BYTES = _ENVIRONMENT.min_free_disk_bytes
 TRUST_PROXY_HEADERS = _ENVIRONMENT.trust_proxy_headers
 TRUSTED_PROXY_IPS = _ENVIRONMENT.trusted_proxy_ips
 
@@ -565,6 +577,23 @@ WORKERS_LOCK = _RUNTIME_STATE.workers_lock
 WORKER_THREADS = _RUNTIME_STATE.worker_threads
 
 OUTPUT_DIR = _bootstrap_prepare_output_dir()
+_STORAGE_CAPACITY_POLICY = _StorageCapacityPolicy(
+    max_managed_bytes=MAX_MANAGED_STORAGE_BYTES,
+    min_free_bytes=MIN_FREE_DISK_BYTES,
+)
+
+
+def _managed_storage_paths() -> tuple[str, ...]:
+    return (UPLOAD_DIR, OUTPUT_DIR, LOG_DIR, _DB_PATH, _WPS_DB_PATH)
+
+
+def _reserve_upload_storage(reservation_id: str, incoming_bytes: int):
+    return _storage_reserve(
+        reservation_id,
+        incoming_bytes,
+        policy=_STORAGE_CAPACITY_POLICY,
+        paths=_managed_storage_paths(),
+    )
 
 
 
@@ -1007,28 +1036,71 @@ def _sql_init():
     global _WPS_FORMAT_PROFILE
     try:
         _wps_require_separate_database_paths(_DB_PATH, _WPS_DB_PATH)
-    except RuntimeError:
-        logger.error(
-            "wps.database.initialize.failed | error_code=WPS_DATABASE_PATH_CONFLICT"
+    except RuntimeError as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "wps.database.initialize.failed",
+            "WPS 数据库路径配置冲突",
+            module="wps",
+            component="database",
+            fields={
+                "error_code": "WPS_DATABASE_PATH_CONFLICT",
+                "error_type": type(exc).__name__,
+            },
+            exc_info=True,
         )
         raise
     _web_sql_init()
     try:
         _wps_initialize_database(_wps_sql, _WPS_SQL_LOCK)
-    except Exception:
-        logger.exception("wps.database.initialize.failed")
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "wps.database.initialize.failed",
+            "WPS 数据库初始化失败",
+            module="wps",
+            component="database",
+            fields={
+                "error_code": "WPS_DATABASE_INITIALIZE_FAILED",
+                "error_type": type(exc).__name__,
+            },
+            exc_info=True,
+        )
         raise
-    logger.info(
-        "wps.database.initialize.completed"
+    log_event(
+        logger,
+        logging.INFO,
+        "wps.database.initialize.completed",
+        "WPS 数据库初始化完成",
+        module="wps",
+        component="database",
     )
     try:
         _WPS_FORMAT_PROFILE = _wps_load_active_format_profile()
-    except Exception:
-        logger.exception("wps.format_config.failed")
+    except Exception as exc:
+        log_event(
+            logger,
+            logging.ERROR,
+            "wps.format_config.failed",
+            "WPS 格式配置加载失败",
+            module="wps",
+            component="format_config",
+            fields={
+                "error_code": "WPS_FORMAT_CONFIG_LOAD_FAILED",
+                "error_type": type(exc).__name__,
+            },
+            exc_info=True,
+        )
         raise
-    logger.info(
-        "wps.format_config.loaded | config_version=%s",
-        _WPS_FORMAT_PROFILE["config_version"],
+    log_event(
+        logger,
+        logging.INFO,
+        "wps.format_config.loaded",
+        "WPS 格式配置加载完成",
+        module="wps",
+        component="format_config",
     )
 
 

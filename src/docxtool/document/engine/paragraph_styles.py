@@ -10,7 +10,7 @@ from __future__ import annotations
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
-from docxtool.document.diagnostics.logging import logger
+from docxtool.document.errors import ExportError
 
 
 STYLE_PROFILE_DOCXTOOL = "docxtool"
@@ -49,6 +49,17 @@ TYPE_TO_STYLE_ID: dict[str, str] = {
     "attachment_page_mark": "DCT-AttachmentMark",
     "attachment_title": "DCT-AttachmentTitle",
     "attachment_body": "DCT-AttachmentBody",
+    "note": "DCT-Body",
+    "list": "DCT-Body",
+    "list_item": "DCT-Body",
+    "quote": "DCT-Body",
+    "annotation": "DCT-Body",
+    "closing": "DCT-Body",
+    "glossary_title": "DCT-Title",
+    "number": "DCT-Body",
+    "letter": "DCT-Body",
+    "page_number": "DCT-Body",
+    "superscript": "DCT-Body",
 }
 
 _WPS_BUILTIN_TYPE_TO_STYLE_ID: dict[str, str] = {
@@ -90,17 +101,7 @@ def style_id_for_type(
             return style_id
     style_id = TYPE_TO_STYLE_ID.get(type_id)
     if style_id is None:
-        fallback = (
-            "Normal"
-            if resolved_profile == STYLE_PROFILE_WPS_BUILTIN
-            else "DCT-Body"
-        )
-        logger.warning(
-            "[渲染] 未知段落类型 %r，显式使用正文样式 %s",
-            type_id,
-            fallback,
-        )
-        return fallback
+        raise ExportError(f"RENDER_STYLE_UNSUPPORTED:{type_id}")
     return style_id
 
 

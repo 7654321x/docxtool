@@ -3,6 +3,10 @@
 
   const app = window.Application;
   const config = window.DocxToolWpsConfig || {};
+  const userErrors = window.DocxToolUserErrors;
+  if (!userErrors || typeof userErrors.messageForCode !== "function") {
+    throw new Error("WPS_USER_ERROR_MESSAGES_UNAVAILABLE");
+  }
   const TASKPANE_KEY = "docxtool_wps_taskpane_id_v1";
   const TASKPANE_VERSION_KEY = "docxtool_wps_taskpane_version_v1";
   const paneInstanceId = `pane-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
@@ -903,44 +907,7 @@
   }
 
   function displayError(code) {
-    const errorCode = String(code || "");
-    if (!errorCode) return "";
-    const messages = {
-      WPS_PUBLIC_SERVER_UNAVAILABLE: "服务器暂时无法连接，请检查网络后重试。",
-      WPS_PUBLIC_CLIENT_BLOCKED: "客户端访问受限，请更新客户端或联系管理员。",
-      WPS_PUBLIC_RESPONSE_INVALID: "服务器响应异常，请稍后重试。",
-      WPS_PUBLIC_ACCOUNT_REQUIRED: "请从登录窗口登录或注册后重新打开 WPS。",
-      SESSION_INVALID: "登录已失效，请重新登录。",
-      SESSION_EXPIRED: "登录已失效，请重新登录。",
-      INVALID_CREDENTIALS: "登录信息无效，请重新登录。",
-      ACCOUNT_DISABLED: "当前账号已被停用，请联系管理员。",
-      DEVICE_DISABLED: "当前设备已被停用，请联系管理员。",
-      WPS_COMMAND_BUSY: "当前已有操作正在处理，请稍候。",
-      WPS_HOST_NOT_READY: "WPS 主服务尚未就绪，请关闭 WPS 后重新打开。",
-      WPS_REQUEST_ACK_TIMEOUT: "WPS 未能接收命令，请关闭 WPS 后重新打开。",
-      WPS_HOST_CONTEXT_REPLACED: "WPS 状态已更新，请关闭 WPS 后重新打开。",
-      WPS_PANEL_READY_TERMINAL_TIMEOUT: "WPS 工作区初始化超时，请关闭 WPS 后重新打开。",
-      WPS_BRIDGE_RESPONSE_INVALID: "本地服务响应异常，请关闭 WPS 后重新打开。",
-      WPS_ACCOUNT_PENDING_RESULT_COUNT_INVALID: "本地账号状态异常，请关闭 WPS 后重新打开。",
-      WPS_FORMAT_PAGE_SPEC_INVALID: "请输入有效页码范围。",
-      WPS_FORMAT_PAGE_OUT_OF_RANGE: "页码超出当前文档范围。",
-      WPS_FORMAT_PAGE_API_UNAVAILABLE: "当前 WPS 版本不支持按页码排版。",
-      WPS_DOCUMENT_NOT_DOCX: "当前文档不是 DOCX，请先另存为 DOCX 后重试。",
-      WPS_APPLY_AUTHORIZATION_REQUIRED: "本次排版授权已失效，请重新点击一键排版。",
-      WPS_APPLY_AUTHORIZATION_INVALID: "本次排版授权已失效，请重新点击一键排版。",
-      WPS_LETTERHEAD_MARK_REQUIRED: "请输入发文机关标志。",
-      WPS_LETTERHEAD_DOCUMENT_NUMBER_INVALID: "发文字号格式应为：机关代字〔四位年份〕顺序号号。",
-      WPS_LETTERHEAD_ALREADY_EXISTS: "当前文档已存在版头，请确认后再替换。",
-      WPS_LETTERHEAD_EXISTING_AMBIGUOUS: "无法确定现有版头边界，未修改文档。",
-      WPS_LETTERHEAD_MARK_TOO_LONG: "发文机关标志过长，无法在版心内排下。",
-      WPS_LETTERHEAD_JOINT_SOURCE_UNSUPPORTED: "当前只支持单机关发文版头，未修改文档。"
-    };
-    if (messages[errorCode]) return messages[errorCode];
-    if (errorCode.startsWith("WPS_PUBLIC_")) return "服务器暂时无法连接，请检查网络后重试。";
-    if (errorCode.startsWith("WPS_LETTERHEAD_")) return "版头操作失败，请关闭 WPS 后重新打开。";
-    if (errorCode.startsWith("WPS_FORMAT_")) return "本地格式服务异常，请关闭 WPS 后重新打开。";
-    if (errorCode.startsWith("WPS_READER_") || errorCode.startsWith("READER_")) return "本地阅读服务异常，请关闭 WPS 后重新打开。";
-    return "本地服务异常，请关闭 WPS 后重新打开。";
+    return userErrors.messageForCode(code);
   }
 
   function displayDocumentMode(value) {
@@ -1226,11 +1193,11 @@
     );
     const warnings = Array.isArray(state.compatibility_warnings) ? state.compatibility_warnings.map(formatWarning) : [];
     if (state.result_sync_status === "pending" && accountPendingResultCount > 0) {
-      warnings.unshift("排版已完成，结果尚未同步");
+      warnings.unshift("排版结果正在同步");
       const pendingKey = `${(state.active_request || state.last_request || {}).request_id || ""}:${accountPendingResultCount}`;
       if (pendingKey !== lastResultSyncPending) {
         lastResultSyncPending = pendingKey;
-        log("WARNING", "taskpane.result.sync.pending", "排版已完成，结果正在等待公网补报", {
+        log("WARNING", "taskpane.result.sync.pending", "排版结果正在等待公网同步", {
           request_id: (state.active_request || state.last_request || {}).request_id || "",
           result_sync_status: state.result_sync_status,
           pending_result_count: accountPendingResultCount

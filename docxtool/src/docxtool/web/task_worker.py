@@ -24,12 +24,15 @@ def run_task_with_execution_boundary(
     direct_runner: Callable[[str, str, str, str, str, dict | None, dict | None], dict],
     subprocess_runner: Callable[[str, str, str, str, str, dict | None, dict | None], dict],
     record_result: Callable[[str, str, str, str, str, dict], None],
+    validate_result: Callable[[dict], dict] | None = None,
 ) -> dict:
     """传入任务参数、执行器和记录回调，选择 direct/subprocess 路径并返回任务结果。"""
     if is_main_thread:
         result = direct_runner(task_id, input_path, orig_name, ip, ua, format_config, request_meta)
     else:
         result = subprocess_runner(task_id, input_path, orig_name, ip, ua, format_config, request_meta)
+    if validate_result is not None:
+        result = validate_result(result)
     record_result(task_id, input_path, orig_name, ip, ua, result)
     return result
 
@@ -57,14 +60,44 @@ def ensure_worker_threads_started(
     max_workers: int,
     worker_target: Callable[[], None],
     start_threads: Callable[[int, Callable[[], None]], list[threading.Thread]] = start_worker_threads,
+    now: Callable[[], float] = time.time,
 ) -> bool:
-    """传入线程列表、锁和启动状态，必要时启动 worker 线程并返回本次是否新启动。"""
+    """Prune dead workers, replenish configured capacity, and report whether any started."""
     with workers_lock:
-        if worker_state.get("started", False):
-            return False
-        worker_threads.extend(start_threads(max_workers, worker_target))
-        worker_state["started"] = True
-        return True
+        alive_threads = [
+            thread
+            for thread in worker_threads
+            if callable(getattr(thread, "is_alive", None)) and thread.is_alive()
+        ]
+        worker_threads[:] = alive_threads
+        missing = max(0, max_workers - len(alive_threads))
+        if missing:
+            worker_threads.extend(start_threads(missing, worker_target))
+        worker_state.update(
+            {
+                "started": bool(worker_threads),
+                "alive_count": len(worker_threads),
+                "expected_count": max_workers,
+            }
+        )
+        if missing:
+            worker_state["last_replenished_at"] = now()
+        return bool(missing)
+
+
+def worker_readiness(worker_threads: list, expected_count: int, workers_lock) -> dict[str, int | bool]:
+    """Return the configured and currently alive worker capacity under one lock."""
+    with workers_lock:
+        alive_count = sum(
+            1
+            for thread in worker_threads
+            if callable(getattr(thread, "is_alive", None)) and thread.is_alive()
+        )
+    return {
+        "ok": alive_count == expected_count,
+        "alive_count": alive_count,
+        "expected_count": expected_count,
+    }
 
 
 def wait_for_next_task(task_queue, queue_condition) -> tuple[str, tuple]:
@@ -103,14 +136,20 @@ def process_next_queued_task(
     *,
     mark_task_processing: Callable[[str], None],
     process_task: Callable[[str, str, str, str, str, dict | None, dict | None], object],
+    handle_unexpected_task_failure: Callable[[str, Exception], None] | None = None,
     now: Callable[[], float] = time.time,
 ) -> str:
     """传入队列、状态容器和处理回调，消费一个任务并返回已处理的任务 ID。"""
     task_id, payload = wait_for_next_task(task_queue, queue_condition)
     input_path, orig_name, ip, ua, format_config, request_meta = payload
-    mark_task_processing(task_id)
-    mark_memory_task_processing(task_id, tasks, tasks_lock, started_at=now())
-    process_task(task_id, input_path, orig_name, ip, ua, format_config, request_meta)
+    try:
+        mark_task_processing(task_id)
+        mark_memory_task_processing(task_id, tasks, tasks_lock, started_at=now())
+        process_task(task_id, input_path, orig_name, ip, ua, format_config, request_meta)
+    except Exception as exc:
+        if handle_unexpected_task_failure is not None:
+            handle_unexpected_task_failure(task_id, exc)
+        raise
     return task_id
 
 
@@ -122,19 +161,29 @@ def run_worker_loop(
     *,
     mark_task_processing: Callable[[str], None],
     process_task: Callable[[str, str, str, str, str, dict | None, dict | None], object],
+    handle_unexpected_task_failure: Callable[[str, Exception], None] | None = None,
+    handle_loop_error: Callable[[Exception], None] | None = None,
+    error_backoff_seconds: float = 0.1,
+    sleep: Callable[[float], None] = time.sleep,
     now: Callable[[], float] = time.time,
 ) -> None:
     """传入队列、状态容器和处理回调，持续消费后台任务；本函数不返回。"""
     while True:
-        process_next_queued_task(
-            task_queue,
-            queue_condition,
-            tasks,
-            tasks_lock,
-            mark_task_processing=mark_task_processing,
-            process_task=process_task,
-            now=now,
-        )
+        try:
+            process_next_queued_task(
+                task_queue,
+                queue_condition,
+                tasks,
+                tasks_lock,
+                mark_task_processing=mark_task_processing,
+                process_task=process_task,
+                handle_unexpected_task_failure=handle_unexpected_task_failure,
+                now=now,
+            )
+        except Exception as exc:
+            if handle_loop_error is not None:
+                handle_loop_error(exc)
+            sleep(error_backoff_seconds)
 
 
 def run_task_in_subprocess(
@@ -226,11 +275,14 @@ def run_task_process_entry(
     format_config: dict | None,
     request_meta: dict | None,
     *,
+    prepare_process: Callable[[], None] | None = None,
     process_task_body: Callable[[str, str, str, str, str, dict | None, dict | None], dict],
     sanitize_error: Callable[[object], str],
 ) -> dict:
     """传入结果队列、任务参数和处理回调，执行子进程任务并返回已写队列的结果字典。"""
     try:
+        if prepare_process is not None:
+            prepare_process()
         result = process_task_body(task_id, input_path, orig_name, ip, ua, format_config, request_meta)
     except Exception as exc:
         result = {

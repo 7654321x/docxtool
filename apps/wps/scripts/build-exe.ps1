@@ -109,7 +109,7 @@ function Assert-WindowedExecutable {
 }
 
 if (-not $SkipInstall) {
-    & $Python -m pip install --disable-pip-version-check -r (Join-Path $ProjectRoot "apps\wps\requirements-build.txt")
+    & $Python -m pip install --disable-pip-version-check --require-hashes -r (Join-Path $ProjectRoot "apps\wps\requirements-build.lock")
     if ($LASTEXITCODE -ne 0) { throw "PyInstaller installation failed." }
 }
 

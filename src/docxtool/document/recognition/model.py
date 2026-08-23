@@ -5,14 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 
-
-class DocumentMode(str, Enum):
-    UNKNOWN = "unknown"
-    NORMAL = "normal"
-    REPORT = "report"
-    NOTICE = "notice"
-    PLAN = "plan"
-    MEETING_MINUTES = "meeting_minutes"
+from docxtool.document.models.document_mode import DocumentMode
 
 
 class SectionKind(str, Enum):

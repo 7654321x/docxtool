@@ -30,7 +30,7 @@ jobs:
         run: python -m pytest
 
       - name: Run ruff
-        run: python -m ruff check src tests scripts
+        run: python -m ruff check src tests scripts apps/reader apps/wps
 
       - name: Verify package build
         run: python -m build

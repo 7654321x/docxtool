@@ -16,6 +16,10 @@ const FORMAT_CONFIG_SOURCE = await readFile(
   new URL("../../format-config.js", import.meta.url),
   "utf8",
 );
+const USER_ERROR_MESSAGES_SOURCE = await readFile(
+  new URL("../../js/user-error-messages.js", import.meta.url),
+  "utf8",
+);
 const MAIN_SOURCE = await readFile(new URL("../../main.js", import.meta.url), "utf8");
 const RIBBON_SOURCE = await readFile(
   new URL("../../js/ribbon.js", import.meta.url),
@@ -477,6 +481,7 @@ function makeHostHarness({
     DocxToolEarlyLog() {},
   };
   context.window = context;
+  vm.runInNewContext(USER_ERROR_MESSAGES_SOURCE, context, { filename: "user-error-messages.js" });
   vm.runInNewContext(HOST_SOURCE, context, { filename: "host-runtime.js" });
 
   return {
@@ -957,6 +962,7 @@ function makeTaskpaneHarness(initialState, {
   context.window = context;
   context.self = context;
   context.top = context;
+  vm.runInNewContext(USER_ERROR_MESSAGES_SOURCE, context, { filename: "user-error-messages.js" });
   vm.runInNewContext(FORMAT_CONFIG_SOURCE, context, { filename: "format-config.js" });
   vm.runInNewContext(TASKPANE_SOURCE, context, { filename: "taskpane.js" });
   return {
@@ -1051,6 +1057,7 @@ export {
   HOST_SOURCE,
   TASKPANE_SOURCE,
   FORMAT_CONFIG_SOURCE,
+  USER_ERROR_MESSAGES_SOURCE,
   MAIN_SOURCE,
   RIBBON_SOURCE,
   BOOTSTRAP_COMPLETE_SOURCE,

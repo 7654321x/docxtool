@@ -15,7 +15,7 @@ from docxtool.document.importing import numbering as numbering_module
 from docxtool.document.importing.features import extract_paragraph_features
 from docxtool.document.importing.numbering import detect_numbering_prefix
 from docxtool.document.models import ParagraphFeatures
-from docxtool.document.segmentation import source_locator as source_locator_module
+from docxtool.document.text import source_locator as source_locator_module
 
 
 def _set_east_asia_font(run, name: str, ascii_name: str = "Arial") -> None:

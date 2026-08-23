@@ -10,7 +10,7 @@ import uuid
 
 from docxtool.auth.passwords import hash_password, verify_password
 
-from .auth import create_session_in_connection, device_fingerprint_hash
+from .auth import create_session_in_connection, device_fingerprint_hash, require_active_principal
 from .config import (
     WPS_CONTROLLED_COMMANDS,
     WPS_HEARTBEAT_INTERVAL_SECONDS,
@@ -31,7 +31,7 @@ from .validation import (
     validate_username,
 )
 
-LOGGER = logging.getLogger("docx_tool")
+LOGGER = logging.getLogger("docx_tool.wps")
 _WPS_ARGON2_LIMIT = threading.BoundedSemaphore(2)
 _DUMMY_PASSWORD = "DocxToolWpsDummy01"
 
@@ -285,11 +285,12 @@ def heartbeat(principal, payload, *, connect_func, sql_lock, client_ip, now_func
         raise WpsServiceError("DEVICE_MISMATCH", "请求设备与登录设备不一致", 403)
     app_version = validate_app_version(payload["app_version"])
     now = int(now_func())
-    was_offline = principal["device_last_seen_at"] < now - WPS_OFFLINE_AFTER_SECONDS
     with sql_lock:
         conn = connect_func()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            active_principal = require_active_principal(conn, principal, now)
+            was_offline = active_principal["device_last_seen_at"] < now - WPS_OFFLINE_AFTER_SECONDS
             conn.execute("UPDATE wps_sessions SET last_seen_at=?,app_version=? WHERE session_hash=?", (now, app_version, principal["session_hash"]))
             conn.execute("UPDATE wps_devices SET last_seen_at=?,last_ip=?,app_version=? WHERE id=?", (now, client_ip[:80], app_version, principal["device_id"]))
             conn.commit()
@@ -305,9 +306,9 @@ def heartbeat(principal, payload, *, connect_func, sql_lock, client_ip, now_func
             principal["device_id"][:12],
         )
     return {
-        "account_status": "active",
-        "device_status": "active",
-        "session_expires_at": principal["expires_at"],
+        "account_status": active_principal["user_status"],
+        "device_status": active_principal["device_status"],
+        "session_expires_at": active_principal["expires_at"],
         "heartbeat_interval_seconds": WPS_HEARTBEAT_INTERVAL_SECONDS,
         "features": public_feature_manifest(),
         "config_version": config_version,
@@ -383,6 +384,7 @@ def authorize_format(principal, payload, *, connect_func, sql_lock, format_profi
         conn = connect_func()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            require_active_principal(conn, principal, now)
             row = conn.execute("SELECT * FROM wps_format_requests WHERE request_id=?", (request_id,)).fetchone()
             if row is None:
                 conn.execute(
@@ -465,6 +467,7 @@ def record_format_result(principal, payload, *, connect_func, sql_lock, now_func
         conn = connect_func()
         try:
             conn.execute("BEGIN IMMEDIATE")
+            require_active_principal(conn, principal, now)
             row = conn.execute("SELECT * FROM wps_format_requests WHERE request_id=?", (request_id,)).fetchone()
             if row is None:
                 raise WpsServiceError("FORMAT_REQUEST_NOT_FOUND", "排版请求不存在", 404)

@@ -32,6 +32,7 @@ def test_apply_inline_heading_body_split_outputs_heading_and_single_body_paragra
         heading_rule,
         body_rule,
         560,
+        split_at=paragraph.text.index("。") + 1,
         remove_heading_period=True,
     )
 
@@ -50,6 +51,7 @@ def test_apply_inline_heading_body_split_ignores_short_or_missing_body() -> None
         StyleRule.default_for_row(1),
         StyleRule.default_for_row(5),
         560,
+        split_at=paragraph.text.index("。") + 1,
     )
 
     assert result is None
@@ -66,6 +68,7 @@ def test_apply_inline_heading_body_split_uses_requested_body_style() -> None:
         StyleRule.default_for_row(1),
         StyleRule.default_for_row(5),
         560,
+        split_at=paragraph.text.index("。") + 1,
         body_style_id="Normal",
     )
 

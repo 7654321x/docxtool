@@ -402,16 +402,15 @@ class AccountRuntime:
             response.get("heartbeat_interval_seconds"),
             "heartbeat.heartbeat_interval_seconds",
         )
-        account_status = response.get("account_status")
-        device_status = response.get("device_status")
-        if account_status is not None:
-            updated["user_status"] = _required_text(
-                account_status, "heartbeat.account_status"
-            )
-        if device_status is not None:
-            updated["device_status"] = _required_text(
-                device_status, "heartbeat.device_status"
-            )
+        updated["session_expires_at"] = _required_int(
+            response.get("session_expires_at"), "heartbeat.session_expires_at"
+        )
+        updated["user_status"] = _required_text(
+            response.get("account_status"), "heartbeat.account_status"
+        )
+        updated["device_status"] = _required_text(
+            response.get("device_status"), "heartbeat.device_status"
+        )
         self._store.save_account(updated)
         self._account = updated
         added_notifications = self._merge_pending_notifications(notifications)

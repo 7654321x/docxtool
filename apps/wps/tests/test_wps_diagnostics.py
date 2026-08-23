@@ -82,6 +82,7 @@ def test_wps_bootstrap_structure_is_explicit():
     expected_order = (
         "runtime/config",
         "js/bootstrap-log.js",
+        "js/user-error-messages.js",
         "host-runtime.js",
         "js/ribbon.js",
         "js/bootstrap-complete.js",

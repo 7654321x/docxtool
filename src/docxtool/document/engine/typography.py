@@ -17,11 +17,21 @@ from docx.shared import Pt
 DIGIT_LATIN_RE = re.compile(r"([0-9]+|[a-zA-Z]+)")
 
 
-def set_run_fonts(run, cn_font="宋体", en_font="Times New Roman") -> None:
-    """设置 run 的中英文字体。
+def _set_font_hint(run, value: str) -> None:
+    rPr = run._element.get_or_add_rPr()
+    rFonts = rPr.find(qn("w:rFonts"))
+    if rFonts is None:
+        rFonts = OxmlElement("w:rFonts")
+        rPr.append(rFonts)
+    rFonts.set(qn("w:hint"), value)
 
-    传入 python-docx run、中文字体名和英文字体名；返回 None。函数会把
-    eastAsia 设置为中文字体，ascii/hAnsi 设置为英文字体。
+
+def set_run_fonts(run, cn_font="宋体", en_font="Times New Roman") -> None:
+    """设置 run 的基础字体。
+
+    传入 python-docx run、中文字体名和兼容保留的英文字体参数；返回 None。
+    默认先让所有字符跟随当前中文/东亚样式，数字和英文字母由
+    ``apply_digit_latin_font`` 在字符拆分后单独覆盖为西文字体。
     """
     run.font.name = en_font
     rPr = run._element.get_or_add_rPr()
@@ -30,8 +40,20 @@ def set_run_fonts(run, cn_font="宋体", en_font="Times New Roman") -> None:
         rFonts = OxmlElement("w:rFonts")
         rPr.append(rFonts)
     rFonts.set(qn("w:eastAsia"), cn_font)
-    rFonts.set(qn("w:ascii"), en_font)
-    rFonts.set(qn("w:hAnsi"), en_font)
+    rFonts.set(qn("w:ascii"), cn_font)
+    rFonts.set(qn("w:hAnsi"), cn_font)
+    rFonts.set(qn("w:hint"), "eastAsia")
+
+
+def _set_non_digit_latin_font(rPr) -> None:
+    """让非数字/字母片段使用已有的东亚字体。"""
+    fonts = rPr.find(qn("w:rFonts")) if rPr is not None else None
+    east_asia = fonts.get(qn("w:eastAsia")) if fonts is not None else None
+    if not east_asia:
+        return
+    fonts.set(qn("w:ascii"), east_asia)
+    fonts.set(qn("w:hAnsi"), east_asia)
+    fonts.set(qn("w:hint"), "eastAsia")
 
 
 def apply_superscript_split(paragraph) -> None:
@@ -68,6 +90,7 @@ def apply_superscript_split(paragraph) -> None:
                 new_run.font.superscript = True
                 new_run.font.name = "Times New Roman"
                 new_run.font.size = Pt(16)
+                _set_font_hint(new_run, "default")
             else:
                 new_run.font.name = run.font.name
                 new_run.font.size = run.font.size
@@ -92,19 +115,21 @@ def apply_superscript_split(paragraph) -> None:
 def apply_digit_latin_font(paragraph) -> None:
     """把段落中的数字和拉丁字母拆分为 Times New Roman。
 
-    传入 python-docx 段落；返回 None。含软换行的段落会跳过，避免破坏
-    标题或手动换行结构。
+    传入 python-docx 段落；返回 None。只跳过实际包含软换行的 run，避免
+    破坏手动换行结构；同一段落中的其他普通 run 仍继续处理。
     """
-    for run in paragraph.runs:
-        if run._element.find(qn("w:br")) is not None:
-            return
-
     all_runs = list(paragraph.runs)
     for run in all_runs:
         text = run.text
-        if not text or not DIGIT_LATIN_RE.search(text):
+        if not text:
+            continue
+        if run._element.find(qn("w:br")) is not None:
             continue
         if run.font.superscript:
+            continue
+
+        if not DIGIT_LATIN_RE.search(text):
+            _set_non_digit_latin_font(run._element.find(qn("w:rPr")))
             continue
 
         rPr_xml = run._element.find(qn("w:rPr"))
@@ -133,6 +158,9 @@ def apply_digit_latin_font(paragraph) -> None:
                     nrPr.append(fonts)
                 fonts.set(qn("w:ascii"), "Times New Roman")
                 fonts.set(qn("w:hAnsi"), "Times New Roman")
+                fonts.set(qn("w:hint"), "default")
+            else:
+                _set_non_digit_latin_font(new_r.find(qn("w:rPr")))
             insert_after.addnext(new_r)
             insert_after = new_r
 
@@ -149,6 +177,7 @@ def apply_universal_superscript(paragraph) -> None:
         if run.font.superscript:
             run.font.name = "Times New Roman"
             run.font.size = Pt(16)
+            _set_font_hint(run, "default")
             text = run.text.strip()
             if re.match(r"^\d+$", text):
                 run.text = f"[{text}]"

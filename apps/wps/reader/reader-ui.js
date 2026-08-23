@@ -14,6 +14,8 @@
   let playElapsedMs = 0;
   let playbackLoading = false;
   let lastSavedAt = 0;
+  let pendingProgress = null;
+  let progressSavePromise = null;
   let collapsed = false;
   let resumePlaybackAfterReveal = false;
   let automaticScrollUntil = 0;
@@ -436,23 +438,50 @@
     };
   }
 
-  async function saveProgress(force) {
-    const progress = currentProgress();
-    if (!progress) return;
-    const now = Date.now();
-    if (!force && now - lastSavedAt < SAVE_INTERVAL_MS) return;
-    lastSavedAt = now;
-    try {
-      state.progress = (await client.saveProgress(progress)).progress;
-      log("INFO", "reader.progress.saved", "阅读进度已保存", {
-        book_id_short: progress.book_id.slice(0, 12),
-        progress_offset: progress.text_offset,
-        progress_percent: Number((progress.scroll_ratio * 100).toFixed(2)),
-      });
-    } catch (error) {
-      log("ERROR", "reader.progress.save_failed", "阅读进度保存失败", { error_code: error.message || "READER_PROGRESS_SAVE_FAILED" });
-      displayError(error);
+  async function drainProgressSaves() {
+    while (pendingProgress) {
+      const progress = pendingProgress;
+      pendingProgress = null;
+      progress.revision = Number((state.progress || {}).revision || 0);
+      try {
+        const saved = (await client.saveProgress(progress)).progress;
+        if (activeBook() && saved.book_id === activeBook().id) state.progress = saved;
+        log("INFO", "reader.progress.saved", "阅读进度已保存", {
+          book_id_short: progress.book_id.slice(0, 12),
+          progress_offset: progress.text_offset,
+          progress_percent: Number((progress.scroll_ratio * 100).toFixed(2)),
+          revision: Number(saved.revision || 0),
+        });
+      } catch (error) {
+        if (error && error.message === "READER_PROGRESS_CONFLICT") {
+          state = await client.loadState();
+          node("reader_notice").textContent = "阅读进度已在其他窗口更新，本窗口未覆盖该进度。";
+          log("WARNING", "reader.progress.conflict", "其他窗口已更新阅读进度", {
+            book_id_short: progress.book_id.slice(0, 12),
+            error_code: "READER_PROGRESS_CONFLICT",
+          });
+          continue;
+        }
+        log("ERROR", "reader.progress.save_failed", "阅读进度保存失败", { error_code: error.message || "READER_PROGRESS_SAVE_FAILED" });
+        displayError(error);
+      }
     }
+  }
+
+  function saveProgress(force) {
+    const progress = currentProgress();
+    if (!progress) return Promise.resolve();
+    const now = Date.now();
+    if (!force && now - lastSavedAt < SAVE_INTERVAL_MS) return progressSavePromise || Promise.resolve();
+    lastSavedAt = now;
+    pendingProgress = progress;
+    if (!progressSavePromise) {
+      progressSavePromise = drainProgressSaves().finally(() => {
+        progressSavePromise = null;
+        if (pendingProgress) void saveProgress(true);
+      });
+    }
+    return progressSavePromise;
   }
 
   function pause(save) {
@@ -853,6 +882,7 @@
     _testing: {
       getState: () => ({ state, content, playing, collapsed, resumePlaybackAfterReveal }),
       tick,
+      saveProgress,
       setState(value) { state = value; },
     },
   });

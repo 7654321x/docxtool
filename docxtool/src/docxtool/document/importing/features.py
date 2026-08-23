@@ -6,7 +6,7 @@ from docxtool.document.importing.images import contains_visible_image
 from docxtool.document.importing import numbering as numbering_module
 from docxtool.document.importing import physical_format as physical_format_module
 from docxtool.document.models import ParagraphFeatures
-from docxtool.document.segmentation import source_locator as source_locator_module
+from docxtool.document.text import source_locator as source_locator_module
 from docxtool.document.diagnostics.logging import logger
 
 

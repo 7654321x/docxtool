@@ -10,6 +10,7 @@ from docxtool.document.models.document import (
     FormatScope,
     NormalizationChange,
 )
+from docxtool.document.models.document_mode import DocumentMode
 from docxtool.document.models.paragraph import (
     InlineToken,
     NativeNumbering,
@@ -24,6 +25,7 @@ from docxtool.document.models.source import (
 __all__ = [
     "BodyBlock",
     "DocumentData",
+    "DocumentMode",
     "FormatScope",
     "InlineToken",
     "NativeNumbering",

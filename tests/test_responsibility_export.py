@@ -10,8 +10,10 @@ from docx.oxml.ns import qn
 
 from docxtool.document.engine import export_doc
 from docxtool.document.engine.core import _apply_responsibility_line
+from docxtool.document.engine.inline_effects import normalize_responsibility_lines as _normalize_responsibility_lines
 from docxtool.document.importer import DocxImporter, DocumentData, ParagraphData, ParagraphFeatures
 from docxtool.document.style_config import PageSettings, StyleRule
+from docxtool.document.normalization.render_effects import prepare_render_effects
 from docxtool.security.docx_integrity import validate_docx_integrity
 
 
@@ -74,6 +76,7 @@ def _export_responsibility(tmp_path: Path, text: str) -> tuple[Path, dict]:
         ],
         filepath="generated.docx",
     )
+    prepare_render_effects(data, strict_preservation=False)
     stats = export_doc(data, _rules(), PageSettings(), str(output))
     return output, stats
 
@@ -143,6 +146,7 @@ def test_generic_key_value_line_uses_fixed_layout_and_label_only_bold(tmp_path: 
         filepath="generated.docx",
     )
 
+    prepare_render_effects(data, strict_preservation=False)
     export_doc(data, rules, PageSettings(line_spacing_value=20), str(output))
     paragraph = _paragraphs(_document_xml(output))[0]
 
@@ -210,9 +214,13 @@ def test_responsibility_renderer_is_idempotent() -> None:
     document = Document()
     paragraph = document.add_paragraph("责任单位：区政府责任单位：区政府")
 
-    _apply_responsibility_line(paragraph, paragraph.text)
+    _apply_responsibility_line(
+        paragraph, paragraph.text, _normalize_responsibility_lines(paragraph.text)
+    )
     first = paragraph.text
-    _apply_responsibility_line(paragraph, paragraph.text)
+    _apply_responsibility_line(
+        paragraph, paragraph.text, _normalize_responsibility_lines(paragraph.text)
+    )
 
     assert paragraph.text == first
     assert paragraph.text == "责任单位：区政府\n责任单位：区政府"
@@ -234,6 +242,7 @@ def test_heading1_inline_body_has_dct_body_and_structural_invariants(tmp_path: P
         filepath="generated.docx",
     )
 
+    prepare_render_effects(data, strict_preservation=False)
     stats = export_doc(data, _rules(), PageSettings(), str(output))
 
     assert stats["fallback_count"] == 0

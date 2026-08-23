@@ -63,11 +63,17 @@ ADMIN_TOKEN=<different-long-random-secret>
 PROXY_SECRET=<different-long-random-secret>
 DATABASE_PATH=var/data/stats.db
 WPS_DATABASE_PATH=var/data/wps_plugin.db
+MAX_MANAGED_STORAGE_GB=20
+MIN_FREE_DISK_GB=5
 ```
 
 `ADMIN_TOKEN` 与 `PROXY_SECRET` 必须不同。`setup.sh` 会复用 Python 的密钥校验器，读取
 `MAX_UPLOAD_SIZE_MB` 渲染 Nginx 的 `client_max_body_size`，然后通过 Certbot 配置 HTTPS。
 配置更新前必须先停止托管会话；配置失败时不会启动 Backend。最后在托管会话运行：
+
+永久保存策略不会自动删除文件。Backend 在托管文件总量达到 20GB，或任一托管目录所在
+磁盘的预计剩余空间低于 5GB 时拒绝新上传并将 readiness 标记为异常；两个阈值均由上述
+`.env` 配置控制，必须是正整数。
 
 ```bash
 ./start.sh

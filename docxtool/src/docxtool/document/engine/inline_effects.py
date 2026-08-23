@@ -16,7 +16,6 @@ from docx.shared import Pt
 
 from docxtool.document.engine.inline import copy_run_style, segment_writer
 from docxtool.document.engine.typography import set_run_fonts
-from docxtool.document.recognition.colon import analyze_colon_structure, colon_bold_range
 from docxtool.document.configuration.models import NB_FIXED, NB_SUFFIXES
 
 
@@ -79,11 +78,14 @@ def apply_numbered_bold(paragraph, part: str) -> None:
         run.font.bold = True
 
 
-def apply_colon_bold(paragraph, text: str) -> None:
+def apply_colon_bold(
+    paragraph,
+    text: str,
+    matched: tuple[int, int] | list[int] | None,
+) -> None:
     """冒号标签加粗；传入段落和文本，短标签冒号前加粗，返回 None。"""
     if not paragraph.runs:
         return
-    matched = colon_bold_range(text)
     if matched is not None:
         start, position = matched
         write = _segment_writer(paragraph)
@@ -164,12 +166,11 @@ def apply_key_value_line_format(paragraph) -> None:
         run.font.size = Pt(16)
 
 
-def apply_responsibility_line(paragraph, text: str) -> None:
+def apply_responsibility_line(paragraph, text: str, lines: list[str]) -> None:
     """渲染责任单位行；传入段落和文本，按行加粗标签，返回 None。"""
     if not paragraph.runs:
         paragraph.add_run("")
 
-    lines = normalize_responsibility_lines(text)
     if not lines:
         return
 
@@ -291,22 +292,16 @@ def enforce_inline_heading2_format(paragraph, heading_bold: bool, body_bold: boo
 
 def apply_numbered_heading2_colon_format(
     paragraph,
-    text: str,
+    split_at: int | None,
     heading_rule,
     body_rule,
 ) -> None:
     """Format a numbered heading-2 label and its same-paragraph body."""
-    analysis = analyze_colon_structure(text)
-    if (
-        not analysis.has_colon
-        or analysis.separator_index is None
-        or not analysis.label.strip()
-        or not analysis.value.strip()
-    ):
+    if split_at is None or split_at <= 0:
         return
     _apply_heading2_inline_body_format(
         paragraph,
-        analysis.separator_index + 1,
+        split_at,
         heading_rule,
         body_rule,
     )
@@ -314,20 +309,16 @@ def apply_numbered_heading2_colon_format(
 
 def apply_numbered_heading2_period_format(
     paragraph,
-    text: str,
+    split_at: int | None,
     heading_rule,
     body_rule,
 ) -> None:
     """Format one physical heading-2 paragraph across its sentence boundary."""
-    period_position = text.find("。")
-    if (
-        period_position < 0
-        or len(text[period_position + 1:].strip()) < INLINE_HEADING_BODY_MIN_CHARS
-    ):
+    if split_at is None or split_at <= 0:
         return
     _apply_heading2_inline_body_format(
         paragraph,
-        period_position + 1,
+        split_at,
         heading_rule,
         body_rule,
     )

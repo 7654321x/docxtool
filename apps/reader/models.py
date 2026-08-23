@@ -33,6 +33,7 @@ class ReaderProgress:
     text_offset: int
     scroll_ratio: float
     updated_at: int
+    revision: int = 0
 
 
 @dataclass(frozen=True)

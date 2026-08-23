@@ -245,6 +245,7 @@ class ReaderService:
                 text_offset=current.text_offset,
                 scroll_ratio=self._global_progress_ratio(book.id, current.text_offset),
                 updated_at=current.updated_at,
+                revision=current.revision,
             )
         chapter = self.get_chapter(book.id, 0)
         return ReaderProgress(book.id, chapter.chapter_index, chapter.start_offset, 0.0, 0)
@@ -255,6 +256,7 @@ class ReaderService:
         chapter_index: int,
         text_offset: int,
         scroll_ratio: float,
+        expected_revision: int,
     ) -> ReaderProgress:
         chapter = self.get_chapter(book_id, chapter_index)
         if isinstance(text_offset, bool) or not isinstance(text_offset, int):
@@ -266,6 +268,8 @@ class ReaderService:
         ratio = float(scroll_ratio)
         if not 0.0 <= ratio <= 1.0:
             raise ReaderError("READER_PROGRESS_INVALID")
+        if isinstance(expected_revision, bool) or not isinstance(expected_revision, int) or expected_revision < 0:
+            raise ReaderError("READER_PROGRESS_INVALID")
         progress = ReaderProgress(
             book_id=book_id,
             chapter_index=chapter_index,
@@ -274,7 +278,7 @@ class ReaderService:
             updated_at=int(time.time()),
         )
         try:
-            self.storage.save_progress(progress)
+            progress = self.storage.save_progress(progress, expected_revision)
         except ReaderStorageError as exc:
             raise ReaderError(exc.code) from exc
         return progress
@@ -304,12 +308,24 @@ class ReaderService:
         return ReaderSettings(**merged)
 
     def state(self) -> dict[str, Any]:
-        settings = self.get_settings()
-        current_book = self._current_book()
+        snapshot = self.storage.load_state_snapshot()
+        settings = ReaderSettings(
+            **{
+                key: value
+                for key, value in snapshot["settings"].items()
+                if key in _SETTING_FIELDS and value is not None
+            }
+        )
+        current_book = snapshot["current_book"]
+        progress = snapshot["progress"]
+        if progress is None and current_book is not None and snapshot["chapters"]:
+            first = snapshot["chapters"][0]
+            progress = ReaderProgress(current_book.id, first.chapter_index, first.start_offset, 0.0, 0, 0)
         return {
-            "books": self.list_books(),
+            "books": snapshot["books"],
             "current_book": current_book,
-            "progress": self.load_progress(current_book.id) if current_book else None,
+            "progress": progress,
+            "chapters": snapshot["chapters"],
             "settings": settings,
         }
 

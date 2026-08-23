@@ -1,0 +1,33 @@
+{
+  "heartbeat": {
+    "account_status": "active",
+    "device_status": "active",
+    "session_expires_at": 605800,
+    "features": {"format": true},
+    "config_version": "config-1",
+    "heartbeat_interval_seconds": 600,
+    "notifications": []
+  },
+  "format_authorize": {
+    "allowed": true,
+    "reused": false,
+    "request_id": "fixture-request-1",
+    "command": "apply",
+    "request_status": "authorized",
+    "config_version": "config-1",
+    "format_config": {"features": {}}
+  },
+  "format_result": {
+    "request_id": "fixture-request-1",
+    "status": "success",
+    "reused": false
+  },
+  "reader_progress": {
+    "book_id": "book-1",
+    "chapter_index": 0,
+    "text_offset": 2,
+    "scroll_ratio": 0.2,
+    "updated_at": 1,
+    "revision": 3
+  }
+}

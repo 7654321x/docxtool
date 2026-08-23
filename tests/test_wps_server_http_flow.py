@@ -158,6 +158,14 @@ def test_wps_public_http_flow_updates_admin_statistics(tmp_path, monkeypatch, ca
         assert status == 403
         assert rejected["error"]["code"] == "COMMAND_NOT_ALLOWED"
 
+        status, missing_request_header = request(
+            "/wps-api/v1/format/authorize",
+            {"request_id": "missing-header-001", "command": "apply", "app_version": "5.1"},
+            token=token,
+        )
+        assert status == 400
+        assert missing_request_header["error"]["code"] == "REQUEST_ID_REQUIRED"
+
         request_id = "http-format-request-001"
         status, authorized = request(
             "/wps-api/v1/format/authorize",

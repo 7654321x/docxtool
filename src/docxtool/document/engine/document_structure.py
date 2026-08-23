@@ -11,8 +11,13 @@ from docxtool.document.analysis.document_structure import (
     DocumentStructure,
     ElementKind,
     ElementRef,
+    StructureIssue,
+    StructureNode,
+    StructureNodeKind,
     TitleBlock,
     analyze_document_structure,
+    iter_structure_nodes,
+    structure_statistics,
     validate_document_structure,
 )
 
@@ -27,8 +32,13 @@ __all__ = [
     "DocumentStructure",
     "ElementKind",
     "ElementRef",
+    "StructureIssue",
+    "StructureNode",
+    "StructureNodeKind",
     "TitleBlock",
     "AttachmentBlock",
     "analyze_document_structure",
+    "iter_structure_nodes",
+    "structure_statistics",
     "validate_document_structure",
 ]

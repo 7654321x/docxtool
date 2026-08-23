@@ -84,6 +84,8 @@ window.GetImage = GetImage;
       application_available: Boolean(window.Application),
       document_ready_state: document.readyState
     });
+    await loadScript("js/user-error-messages.js", "user_error_messages");
+    if (!window.DocxToolUserErrors) throw new Error("WPS_USER_ERROR_MESSAGES_UNAVAILABLE");
     await loadScript("host-runtime.js", "host_runtime");
     await loadScript("js/ribbon.js", "ribbon");
     await loadScript("js/bootstrap-complete.js", "complete");

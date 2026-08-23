@@ -75,6 +75,7 @@ from docxtool.document.engine.render_types import (
     is_head_gap_follow_type,
     is_head_type_requiring_gap,
     is_structure_sensitive_type,
+    rule_index_for_type,
 )
 from docxtool.document.engine.inline import (
     segment_writer as _base_segment_writer,

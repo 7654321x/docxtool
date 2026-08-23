@@ -11,7 +11,7 @@ from .config import WPS_OFFLINE_AFTER_SECONDS
 from .service import _hash_wps_password
 from .validation import validate_notification_content, validate_password
 
-LOGGER = logging.getLogger("docx_tool")
+LOGGER = logging.getLogger("docx_tool.wps")
 
 DEFAULT_ADMIN_PAGE_SIZE = 20
 MAX_ADMIN_PAGE_SIZE = 100

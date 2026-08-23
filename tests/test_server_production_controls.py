@@ -530,11 +530,16 @@ class ServerProductionControlsTest(unittest.TestCase):
     def test_health_ready_version_payloads(self):
         self.assertEqual(server._health_payload()["status"], "ok")
 
-        ready = server._ready_payload()
+        with patch(
+            "docxtool.web.app._task_worker_readiness",
+            return_value={"ok": True, "alive_count": 2, "expected_count": 2},
+        ):
+            ready = server._ready_payload()
         self.assertTrue(ready["ok"], ready)
         self.assertTrue(ready["checks"]["database"])
         self.assertTrue(ready["checks"]["output_dir"])
         self.assertTrue(ready["checks"]["log_dir"])
+        self.assertTrue(ready["checks"]["workers"])
 
         version = server._version_payload()
         self.assertEqual(version["file_retention_policy"], "permanent")

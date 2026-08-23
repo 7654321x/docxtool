@@ -1,4 +1,4 @@
-"""Source locator and segment-format helpers for logical paragraph splitting."""
+"""Low-level source locator helpers shared by importing and segmentation."""
 
 from __future__ import annotations
 

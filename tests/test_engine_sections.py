@@ -141,7 +141,7 @@ def test_apply_page_settings_writes_defaults_compat_and_grid() -> None:
     defaults = styles.find(qn("w:docDefaults"))
     r_fonts = defaults.find(".//" + qn("w:rFonts"))
     assert r_fonts.get(qn("w:eastAsia")) == "仿宋_GB2312"
-    assert r_fonts.get(qn("w:ascii")) == "Times New Roman"
+    assert r_fonts.get(qn("w:ascii")) == "仿宋_GB2312"
 
     compat = document.settings._element.find(qn("w:compat"))
     names = {item.get(qn("w:name")) for item in compat.findall(qn("w:compatSetting"))}

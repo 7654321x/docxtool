@@ -33,11 +33,12 @@ def apply_inline_heading_body_split(
     body_rule,
     line_twips: int,
     *,
+    split_at: int | None = None,
     remove_heading_period: bool = False,
     body_style_id: str = "DCT-Body",
 ):
     """输出标题正文拆分；传入段落、文本和样式规则，返回正文段落或 None。"""
-    period = text.find("。")
+    period = split_at - 1 if split_at is not None else -1
     if period <= 0 or period >= len(text) - 1:
         return None
     body_text = text[period + 1:].strip()

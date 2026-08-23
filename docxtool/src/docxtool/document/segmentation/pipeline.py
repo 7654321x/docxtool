@@ -4,11 +4,11 @@ from __future__ import annotations
 
 from typing import Callable, List, Optional, Tuple
 
-from docxtool.document.importing.inline_tokens import inline_tokens_text
+from docxtool.document.text.inline_tokens import inline_tokens_text
 from docxtool.document.models import InlineToken, ParagraphFeatures
-from docxtool.document.recognition.model import DocumentMode
+from docxtool.document.models import DocumentMode
 from docxtool.document.segmentation import partition as partition_module
-from docxtool.document.segmentation.source_locator import (
+from docxtool.document.text.source_locator import (
     assign_segment_ordinals,
     build_segment_features,
     build_unresolved_empty_segment_features,

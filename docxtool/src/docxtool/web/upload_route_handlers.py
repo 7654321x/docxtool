@@ -84,6 +84,10 @@ def handle_upload_raw(
     optional_set_cookie_headers: Callable[[str], list[tuple[str, str]]],
     file_too_large_error: Callable[[], tuple[str, str, int] | tuple[str, str, int, int]],
     internal_server_error: Callable[[], tuple[str, str, int] | tuple[str, str, int, int]],
+    reserve_storage: Callable[[str, int], object],
+    release_storage: Callable[[str], None],
+    storage_capacity_error_type: type[Exception],
+    storage_capacity_exceeded_error: Callable[[], tuple[str, str, int]],
 ) -> None:
     """传入 handler 和上传依赖，完成上传校验、落盘、入队和 JSON 响应。"""
     current_principal = principal(handler.headers, handler.client_address)
@@ -102,6 +106,7 @@ def handle_upload_raw(
 
     task_id = ""
     input_path = ""
+    reservation_active = False
     try:
         try:
             format_config = decode_format_config(handler.headers)
@@ -125,6 +130,12 @@ def handle_upload_raw(
             return
 
         task_id = new_task_id()
+        try:
+            reserve_storage(task_id, length)
+            reservation_active = True
+        except storage_capacity_error_type:
+            handler._json_error_fields(storage_capacity_exceeded_error())
+            return
         raw_name = unquote(handler.headers.get("X-Filename", "upload.docx"))
         os.makedirs(task_upload_dir(task_id), exist_ok=True)
         input_path = task_upload_input_path(task_id, raw_name)
@@ -199,3 +210,6 @@ def handle_upload_raw(
         except Exception:
             pass
         handler._json_error_fields(internal_server_error())
+    finally:
+        if reservation_active:
+            release_storage(task_id)

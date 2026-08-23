@@ -142,6 +142,11 @@ def test_record_task_result_updates_done_task_and_statistics(tmp_path: Path) -> 
     assert task["compatibility_warnings"] == ["old", "new"]
     assert task["error"] == ""
     assert deps["_logger"].info_calls
+    assert [
+        record[2].get("event")
+        for record in deps["_logger"].records
+        if record[2].get("event") == "task.complete"
+    ] == ["task.complete"]
 
 
 def test_record_task_result_cleans_output_and_records_error_for_failed_task(tmp_path: Path) -> None:

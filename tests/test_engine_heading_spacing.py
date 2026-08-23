@@ -11,6 +11,7 @@ from docxtool.document.engine import export_doc
 from docxtool.document.engine import core as engine_core
 from docxtool.document.importer import DocumentData, ParagraphData, ParagraphFeatures
 from docxtool.document.style_config import ExportError, PageSettings, StyleRule, logger
+from docxtool.document.normalization.render_effects import prepare_render_effects
 
 
 def _rules():
@@ -71,6 +72,7 @@ class EngineHeadingSpacingTest(unittest.TestCase):
             processing_strategy=processing_strategy,
             strict_preservation=strict_preservation,
         )
+        prepare_render_effects(doc_data, strict_preservation=strict_preservation)
         export_doc(doc_data, _rules(), PageSettings(), self.out)
         return Document(self.out)
 
@@ -91,7 +93,21 @@ class EngineHeadingSpacingTest(unittest.TestCase):
             self.assertEqual(indent.get(qn("w:firstLineChars")), "0")
             self.assertEqual(indent.get(qn("w:firstLine")), "0")
 
-    def test_numbered_heading2_colon_inline_body_formats_editable_modes_only(self):
+    def test_title2_uses_half_line_before_and_after_spacing(self):
+        paragraph = ParagraphData(
+            text="今后五年工作建议",
+            type_id="title2",
+            original_text="今后五年工作建议",
+            features=ParagraphFeatures(),
+            meta={},
+        )
+
+        document = self._export([paragraph], processing_strategy="normalize")
+
+        self.assertEqual(_spacing_before_lines(document.paragraphs[0]), "50")
+        self.assertEqual(_spacing_after_lines(document.paragraphs[0]), "50")
+
+    def test_numbered_heading2_colon_inline_body_formats_all_modes(self):
         def paragraph():
             return ParagraphData(
                 text="工作安排： 正文内容",
@@ -137,8 +153,10 @@ class EngineHeadingSpacingTest(unittest.TestCase):
         self.assertEqual(strict.paragraphs[0].text, "（一）工作安排： 正文内容")
         self.assertEqual(
             [run.text for run in strict.paragraphs[0].runs if run.text],
-            ["（一）工作安排： 正文内容"],
+            ["（一）工作安排：", " 正文内容"],
         )
+        self.assertEqual(_body_font(strict.paragraphs[0].runs[0]), "楷体_GB2312")
+        self.assertEqual(_body_font(strict.paragraphs[0].runs[1]), "仿宋_GB2312")
 
     def test_heading2_inline_body_participates_in_document_grid(self):
         paragraphs = [
@@ -292,7 +310,7 @@ class EngineHeadingSpacingTest(unittest.TestCase):
         ):
             with self.assertRaisesRegex(
                 ExportError,
-                "结构段落排版失败: type=heading1 index=0",
+                "RENDER_PARAGRAPH_FAILED:type=heading1:index=0",
             ):
                 self._export([paragraph])
 

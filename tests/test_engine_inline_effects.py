@@ -16,6 +16,7 @@ from docxtool.document.engine.inline_effects import (
     normalize_responsibility_lines,
 )
 from docxtool.document.style_config import StyleRule
+from docxtool.document.recognition.colon import colon_bold_range
 
 
 def test_special_bold_keeps_body_after_lead_sentence_not_bold() -> None:
@@ -32,7 +33,7 @@ def test_colon_bold_only_bolds_short_label() -> None:
     doc = Document()
     paragraph = doc.add_paragraph("联系人：张三")
 
-    apply_colon_bold(paragraph, paragraph.text)
+    apply_colon_bold(paragraph, paragraph.text, colon_bold_range(paragraph.text))
 
     runs = [(run.text, run.font.bold) for run in paragraph.runs if run.text]
     assert runs == [("联系人：", True), ("张三", False)]
@@ -41,12 +42,12 @@ def test_colon_bold_only_bolds_short_label() -> None:
 def test_colon_bold_ignores_numeric_colon_and_uses_later_semantic_colon() -> None:
     numeric_doc = Document()
     numeric = numeric_doc.add_paragraph("11:00")
-    apply_colon_bold(numeric, numeric.text)
+    apply_colon_bold(numeric, numeric.text, colon_bold_range(numeric.text))
     assert [(run.text, run.font.bold) for run in numeric.runs if run.text] == [("11:00", None)]
 
     labeled_doc = Document()
     labeled = labeled_doc.add_paragraph("时间：11:00")
-    apply_colon_bold(labeled, labeled.text)
+    apply_colon_bold(labeled, labeled.text, colon_bold_range(labeled.text))
     assert [(run.text, run.font.bold) for run in labeled.runs if run.text] == [
         ("时间：", True),
         ("11:00", False),
@@ -56,14 +57,14 @@ def test_colon_bold_ignores_numeric_colon_and_uses_later_semantic_colon() -> Non
 def test_colon_bold_uses_raw_offset_with_whitespace_around_colons() -> None:
     numeric_doc = Document()
     numeric = numeric_doc.add_paragraph("11　：　00")
-    apply_colon_bold(numeric, numeric.text)
+    apply_colon_bold(numeric, numeric.text, colon_bold_range(numeric.text))
     assert [(run.text, run.font.bold) for run in numeric.runs if run.text] == [
         ("11　：　00", None),
     ]
 
     labeled_doc = Document()
     labeled = labeled_doc.add_paragraph("时间 ： 11:00")
-    apply_colon_bold(labeled, labeled.text)
+    apply_colon_bold(labeled, labeled.text, colon_bold_range(labeled.text))
     assert [(run.text, run.font.bold) for run in labeled.runs if run.text] == [
         ("时间 ：", True),
         (" 11:00", False),
@@ -71,7 +72,7 @@ def test_colon_bold_uses_raw_offset_with_whitespace_around_colons() -> None:
 
     prefixed_doc = Document()
     prefixed = prefixed_doc.add_paragraph("1 : 2 标签：内容")
-    apply_colon_bold(prefixed, prefixed.text)
+    apply_colon_bold(prefixed, prefixed.text, colon_bold_range(prefixed.text))
     assert [(run.text, run.font.bold) for run in prefixed.runs if run.text] == [
         ("1 : 2 ", False),
         ("标签：", True),
@@ -95,7 +96,7 @@ def test_colon_bold_keeps_prefixed_numeric_expression_normal(
     doc = Document()
     paragraph = doc.add_paragraph(value)
 
-    apply_colon_bold(paragraph, paragraph.text)
+    apply_colon_bold(paragraph, paragraph.text, colon_bold_range(paragraph.text))
 
     assert [(run.text, run.font.bold) for run in paragraph.runs if run.text] == [
         (prefix, False),
@@ -108,7 +109,9 @@ def test_responsibility_line_splits_repeated_labels_and_clears_indent() -> None:
     doc = Document()
     paragraph = doc.add_paragraph("责任单位：区政府责任单位：商务局")
 
-    apply_responsibility_line(paragraph, paragraph.text)
+    apply_responsibility_line(
+        paragraph, paragraph.text, normalize_responsibility_lines(paragraph.text)
+    )
 
     assert paragraph.text == "责任单位：区政府\n责任单位：商务局"
     assert [run.font.bold for run in paragraph.runs if run.text.startswith("责任单位：")] == [True, True]
@@ -156,7 +159,9 @@ def test_numbered_heading2_colon_format_splits_fonts_without_splitting_paragraph
     heading_rule = StyleRule.default_for_row(2)
     body_rule = StyleRule.default_for_row(5)
 
-    apply_numbered_heading2_colon_format(paragraph, paragraph.text, heading_rule, body_rule)
+    apply_numbered_heading2_colon_format(
+        paragraph, paragraph.text.index("：") + 1, heading_rule, body_rule
+    )
 
     assert len(doc.paragraphs) == 1
     assert paragraph.text == "（一）出席人员： 正文内容"
@@ -166,7 +171,7 @@ def test_numbered_heading2_colon_format_splits_fonts_without_splitting_paragraph
     assert heading_fonts.get(qn("w:eastAsia")) == heading_rule.font
     assert paragraph.runs[0].font.size.pt == heading_rule.font_size_pt
     assert paragraph.runs[0].font.bold == heading_rule.bold
-    assert heading_fonts.get(qn("w:ascii")) == "Times New Roman"
+    assert heading_fonts.get(qn("w:ascii")) == heading_rule.font
     assert body_fonts.get(qn("w:eastAsia")) == body_rule.font
     assert paragraph.runs[1].font.size.pt == body_rule.font_size_pt
     assert paragraph.runs[1].font.bold == body_rule.bold
@@ -180,7 +185,7 @@ def test_numbered_heading2_colon_format_respects_unbold_heading_config() -> None
     body_rule = StyleRule.default_for_row(5)
 
     apply_numbered_heading2_colon_format(
-        paragraph, paragraph.text, heading_rule, body_rule
+        paragraph, paragraph.text.index(":") + 1, heading_rule, body_rule
     )
 
     assert [(run.text, run.font.bold) for run in paragraph.runs] == [
@@ -199,7 +204,7 @@ def test_numbered_heading2_colon_format_preserves_nontext_run_children() -> None
     body_rule = StyleRule.default_for_row(5)
 
     apply_numbered_heading2_colon_format(
-        paragraph, paragraph.text, heading_rule, body_rule
+        paragraph, paragraph.text.index("：") + 1, heading_rule, body_rule
     )
 
     assert paragraph.text == "（一）标题： 正文"
@@ -216,7 +221,7 @@ def test_numbered_heading2_period_format_applies_full_rules_in_one_paragraph() -
     body_rule = StyleRule.default_for_row(5)
 
     apply_numbered_heading2_period_format(
-        paragraph, paragraph.text, heading_rule, body_rule
+        paragraph, paragraph.text.index("。") + 1, heading_rule, body_rule
     )
 
     assert len(doc.paragraphs) == 1

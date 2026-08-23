@@ -5,7 +5,7 @@ import threading
 import pytest
 
 from docxtool.wps_server import database
-from docxtool.wps_server.auth import authenticated_session
+from docxtool.wps_server.auth import WpsAuthError, authenticated_session
 from docxtool.wps_server.admin import list_format_requests
 from docxtool.wps_server.service import (
     WpsServiceError,
@@ -130,6 +130,61 @@ def test_authorization_is_recorded_once_and_result_is_terminal(tmp_path, caplog)
         )
     assert exc_info.value.code == "REQUEST_STATUS_CONFLICT"
 
+
+def test_stale_principal_cannot_authorize_after_account_is_disabled(tmp_path):
+    path, connect, lock, principal = _context(tmp_path)
+    with sqlite3.connect(str(path)) as conn:
+        conn.execute("UPDATE wps_users SET status='disabled' WHERE id=?", (principal["user_id"],))
+        conn.execute("DELETE FROM wps_sessions WHERE user_id=?", (principal["user_id"],))
+        conn.commit()
+
+    with pytest.raises(WpsAuthError, match="SESSION_INVALID"):
+        authorize_format(
+            principal,
+            {"request_id": "stale-request-001", "command": "apply", "app_version": "5.1"},
+            connect_func=connect,
+            sql_lock=lock,
+            format_profile={"config_version": "config-1", "format_config": {"features": {}}},
+            now_func=lambda: 1200,
+        )
+
+    with sqlite3.connect(str(path)) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM wps_format_requests").fetchone()[0] == 0
+
+
+def test_stale_principal_cannot_report_result_after_session_revocation(tmp_path):
+    path, connect, lock, principal = _context(tmp_path)
+    authorize_format(
+        principal,
+        {"request_id": "stale-result-001", "command": "apply", "app_version": "5.1"},
+        connect_func=connect,
+        sql_lock=lock,
+        format_profile={"config_version": "config-1", "format_config": {"features": {}}},
+        now_func=lambda: 1100,
+    )
+    with sqlite3.connect(str(path)) as conn:
+        conn.execute("DELETE FROM wps_sessions WHERE user_id=?", (principal["user_id"],))
+        conn.commit()
+
+    with pytest.raises(WpsAuthError, match="SESSION_INVALID"):
+        record_format_result(
+            principal,
+            {
+                "request_id": "stale-result-001",
+                "status": "success",
+                "duration_ms": 10,
+                "error_code": "",
+                "app_version": "5.1",
+            },
+            connect_func=connect,
+            sql_lock=lock,
+            now_func=lambda: 1200,
+        )
+
+    with sqlite3.connect(str(path)) as conn:
+        assert conn.execute(
+            "SELECT status FROM wps_format_requests WHERE request_id='stale-result-001'"
+        ).fetchone()[0] == "authorized"
 
 @pytest.mark.parametrize(
     "document_name",

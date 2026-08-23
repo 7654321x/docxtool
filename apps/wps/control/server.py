@@ -1312,6 +1312,8 @@ def create_server(
                     raise
                 code = _error_code(exc)
                 status = 404 if code == "WPS_CONTROL_ROUTE_NOT_FOUND" else 400
+                if code == "READER_PROGRESS_CONFLICT":
+                    status = 409
                 log_event(
                     "ERROR",
                     "control",
@@ -1394,6 +1396,8 @@ def create_server(
                     raise
                 code = _error_code(exc if isinstance(exc, Exception) else Exception(str(exc)))
                 status = 404 if code == "WPS_CONTROL_ROUTE_NOT_FOUND" else 400
+                if code == "READER_PROGRESS_CONFLICT":
+                    status = 409
                 log_event(
                     "ERROR",
                     "control",

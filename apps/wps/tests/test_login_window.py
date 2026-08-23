@@ -189,6 +189,22 @@ def test_user_messages_explain_public_api_failures(code, status, expected):
     assert user_message_for_error(PublicApiError(code, "internal detail", status)) == expected
 
 
+def test_unknown_public_api_error_does_not_expose_english_detail():
+    message = user_message_for_error(
+        PublicApiError("UNKNOWN_PUBLIC_FAILURE", "upstream request failed", 400)
+    )
+
+    assert message == "服务器返回了无法识别的错误，请稍后重试。"
+    assert "upstream request failed" not in message
+
+
+def test_value_error_does_not_expose_english_detail():
+    message = user_message_for_error(ValueError("invalid startup preference"))
+
+    assert message == "输入内容不符合要求，请检查后重试。"
+    assert "invalid startup preference" not in message
+
+
 def test_user_messages_explain_existing_login_window_conflict():
     assert user_message_for_error(RuntimeError("WPS_SINGLE_INSTANCE_LISTEN_FAILED")) == (
         "已有登录窗口或 DocxTool WPS 后台程序正在运行。"

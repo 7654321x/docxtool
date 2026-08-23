@@ -244,7 +244,7 @@ def write_doc_grid(section, settings: PageSettings, doc_mode: str = "") -> bool:
     )
     line_pitch = line_spacing_twips(settings)
 
-    logger.info(
+    logger.debug(
         "[网格] 官方基准字号=%spt 版心=%stwip 每行=%s "
         "charSpace=%s linePitch=%s",
         OFFICIAL_GRID_FONT_SIZE_PT,
@@ -310,8 +310,9 @@ def apply_page_settings(
         rPrDef.append(lang)
         df = OxmlElement("w:rFonts")
         df.set(qn("w:eastAsia"), "仿宋_GB2312")
-        df.set(qn("w:ascii"), "Times New Roman")
-        df.set(qn("w:hAnsi"), "Times New Roman")
+        df.set(qn("w:ascii"), "仿宋_GB2312")
+        df.set(qn("w:hAnsi"), "仿宋_GB2312")
+        df.set(qn("w:hint"), "eastAsia")
         rPrDef.append(df)
         sz = OxmlElement("w:sz")
         sz.set(qn("w:val"), "32")
@@ -324,14 +325,15 @@ def apply_page_settings(
     if not preserve_builtin_styles:
         style = doc.styles["Normal"]
         style.font.size = Pt(16)
-        style.font.name = "Times New Roman"
+        style.font.name = "仿宋_GB2312"
         rPr = style.element.get_or_add_rPr()
         for old in rPr.findall(qn("w:rFonts")):
             rPr.remove(old)
         rFonts = OxmlElement("w:rFonts")
         rFonts.set(qn("w:eastAsia"), "仿宋_GB2312")
-        rFonts.set(qn("w:ascii"), "Times New Roman")
-        rFonts.set(qn("w:hAnsi"), "Times New Roman")
+        rFonts.set(qn("w:ascii"), "仿宋_GB2312")
+        rFonts.set(qn("w:hAnsi"), "仿宋_GB2312")
+        rFonts.set(qn("w:hint"), "eastAsia")
         rPr.insert(0, rFonts)
 
     official_grid_enabled = (
@@ -356,7 +358,7 @@ def apply_page_settings(
                 - int(margins.get(qn("w:left")))
                 - int(margins.get(qn("w:right")))
             )
-            logger.info(
+            logger.debug(
                 "[网格] profile=%s 官方基准字号=%spt 版心=%stwip "
                 "每行=%s charSpace=%s linePitch=%s",
                 resolved_style_profile,
@@ -367,7 +369,7 @@ def apply_page_settings(
                 grid.get(qn("w:linePitch")),
             )
 
-    logger.info(
+    logger.debug(
         "[页面] 边距 上%s 下%s 左%s 右%s cm",
         settings.margin_top_cm,
         settings.margin_bottom_cm,

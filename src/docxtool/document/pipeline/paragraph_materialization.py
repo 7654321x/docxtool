@@ -88,7 +88,7 @@ def materialize_text_paragraph(
         inline_tokens=inline_tokens if strict_preservation or clean_text == line else [],
     )
     text_hash = hashlib.sha256(clean_text.encode("utf-8")).hexdigest()[:12]
-    logger.info(
+    logger.debug(
         "[识别] #%s type=%s chars=%s text_sha256=%s",
         paragraph_index,
         type_id,

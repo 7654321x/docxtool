@@ -1,9 +1,11 @@
 import hashlib
 import logging
+import sqlite3
 
 import pytest
 
 from apps.reader.service import MAX_CONTENT_CHARS, ReaderError, ReaderService
+from apps.reader.paths import reader_paths
 from apps.reader.storage import ReaderStorageError
 
 
@@ -31,8 +33,8 @@ def test_service_keeps_book_progress_and_settings_after_restart(monkeypatch, tmp
     reader = service(monkeypatch, tmp_path)
     first = reader.import_bytes("第一章\n甲".encode(), "first.txt").book
     second = reader.import_bytes("第一章\n乙".encode(), "second.txt").book
-    reader.save_progress(first.id, 0, 2, 0.36)
-    reader.save_progress(second.id, 0, 2, 0.18)
+    reader.save_progress(first.id, 0, 2, 0.36, 0)
+    reader.save_progress(second.id, 0, 2, 0.18, 0)
     reader.select_book(first.id)
     reader.save_settings({"font_size": 18, "stealth_mode": True})
 
@@ -43,6 +45,57 @@ def test_service_keeps_book_progress_and_settings_after_restart(monkeypatch, tmp
     assert restarted.get_settings().stealth_mode is True
     assert restarted.load_progress(first.id).scroll_ratio == 0.4
     assert restarted.load_progress(second.id).scroll_ratio == 0.4
+    assert restarted.load_progress(first.id).revision == 1
+    assert restarted.load_progress(second.id).revision == 1
+
+
+def test_reader_v1_database_migrates_progress_revision_without_data_loss(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv("DOCXTOOL_HOME", str(tmp_path / "home"))
+    paths = reader_paths()
+    paths.ensure_directories()
+    with sqlite3.connect(str(paths.database_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE books (
+                id TEXT PRIMARY KEY, display_name TEXT NOT NULL,
+                stored_filename TEXT NOT NULL UNIQUE, encoding TEXT NOT NULL,
+                size_bytes INTEGER NOT NULL, chapter_count INTEGER NOT NULL,
+                imported_at INTEGER NOT NULL
+            );
+            CREATE TABLE chapters (
+                book_id TEXT NOT NULL, chapter_index INTEGER NOT NULL,
+                title TEXT NOT NULL, start_offset INTEGER NOT NULL,
+                end_offset INTEGER NOT NULL,
+                PRIMARY KEY (book_id, chapter_index)
+            );
+            CREATE TABLE progress (
+                book_id TEXT PRIMARY KEY, chapter_index INTEGER NOT NULL,
+                text_offset INTEGER NOT NULL, scroll_ratio REAL NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            INSERT INTO books VALUES ('book-v1','旧书','book-v1.txt','utf-8',4,1,1);
+            INSERT INTO chapters VALUES ('book-v1',0,'正文',0,4);
+            INSERT INTO progress VALUES ('book-v1',0,2,0.5,10);
+            INSERT INTO settings VALUES ('last_book_id','"book-v1"');
+            PRAGMA user_version=1;
+            """
+        )
+    (paths.books_dir / "book-v1.txt").write_text("正文", encoding="utf-8")
+
+    migrated = ReaderService(paths)
+
+    progress = migrated.load_progress("book-v1")
+    assert progress.text_offset == 2
+    assert progress.revision == 0
+    state = migrated.state()
+    assert state["current_book"].id == "book-v1"
+    assert state["progress"].book_id == "book-v1"
+    assert [chapter.book_id for chapter in state["chapters"]] == ["book-v1"]
+    with sqlite3.connect(str(paths.database_path)) as conn:
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 2
 
 
 def test_service_returns_only_a_bounded_content_block_and_deletes_only_managed_copy(monkeypatch, tmp_path):
@@ -80,7 +133,21 @@ def test_service_rejects_invalid_progress_and_settings(monkeypatch, tmp_path):
     book = reader.import_bytes("第一章\n正文".encode(), "book.txt").book
 
     with pytest.raises(ReaderError, match="READER_PROGRESS_INVALID"):
-        reader.save_progress(book.id, 0, -1, 0)
+        reader.save_progress(book.id, 0, -1, 0, 0)
+
+
+def test_progress_revision_rejects_stale_writer(monkeypatch, tmp_path):
+    reader = service(monkeypatch, tmp_path)
+    book = reader.import_bytes("正文内容".encode("utf-8"), "revision.txt").book
+
+    saved = reader.save_progress(book.id, 0, 2, 0.2, 0)
+    assert saved.revision == 1
+    with pytest.raises(ReaderError) as exc_info:
+        reader.save_progress(book.id, 0, 3, 0.3, 0)
+
+    assert exc_info.value.code == "READER_PROGRESS_CONFLICT"
+    assert reader.load_progress(book.id).text_offset == 2
+    assert reader.load_progress(book.id).revision == 1
     with pytest.raises(ReaderError, match="READER_SETTINGS_INVALID"):
         reader.save_settings({"font_size": 100})
 

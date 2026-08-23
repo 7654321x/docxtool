@@ -243,7 +243,32 @@ def format_current_document(
                 raise
             log_event("ERROR", "format", "import.failed", "DOCX 导入识别失败", {"operation_id_short": operation_id[:12], "request_id": request_id, "stage": "import", "error_type": type(exc).__name__, "error_code": "WPS_FORMAT_IMPORT_FAILED", "duration_ms": int((time.monotonic() - stage_started) * 1000)})
             raise RuntimeError("WPS_FORMAT_IMPORT_FAILED") from exc
-        log_event("INFO", "format", "import.completed", "DOCX 导入识别完成", {"operation_id_short": operation_id[:12], "request_id": request_id, "stage": "import", "document_mode": document.doc_mode or "UNKNOWN", "paragraph_count": len(document.paragraphs), "duration_ms": int((time.monotonic() - stage_started) * 1000)})
+        log_event(
+            "INFO",
+            "format",
+            "import.completed",
+            "DOCX 导入识别完成",
+            {
+                "operation_id_short": operation_id[:12],
+                "request_id": request_id,
+                "stage": "import",
+                "document_mode": document.doc_mode or "UNKNOWN",
+                "paragraph_count": len(document.paragraphs),
+                "processing_strategy": getattr(
+                    document, "processing_strategy", processing["strategy"]
+                ),
+                "strict_preservation": bool(
+                    getattr(document, "strict_preservation", False)
+                ),
+                "inline_heading_body_count": sum(
+                    1
+                    for paragraph in document.paragraphs
+                    if paragraph.type_id == "heading2"
+                    and getattr(paragraph, "meta", {}).get("heading_inline_body")
+                ),
+                "duration_ms": int((time.monotonic() - stage_started) * 1000),
+            },
+        )
 
         stage_started = time.monotonic()
         log_event("INFO", "format", "engine.export.start", "开始执行 DocxTool Engine 导出", {"operation_id_short": operation_id[:12], "request_id": request_id, "stage": "engine_export"})

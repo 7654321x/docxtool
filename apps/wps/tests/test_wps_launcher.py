@@ -16,7 +16,8 @@ def test_verify_files_requires_new_bootstrap_files(monkeypatch, tmp_path):
         "ribbon.xml",
         "index.html",
         "main.js",
-        "js/bootstrap-log.js",
+            "js/bootstrap-log.js",
+            "js/user-error-messages.js",
             "js/bootstrap-complete.js",
             "js/ribbon.js",
             "images/taskpane.svg",
@@ -86,7 +87,8 @@ def test_taskpane_scrolls_content_without_moving_header():
     assert 'load("./reader/reader-client.js?v=2")' in source
     assert 'load("./reader/reader-ui.js?v=8")' in source
     assert 'load("./format-config.js?v=2")' in source
-    assert 'load("./taskpane.js?v=26")' in source
+    assert 'load("./js/user-error-messages.js?v=2")' in source
+    assert 'load("./taskpane.js?v=28")' in source
 
 def test_taskpane_format_settings_opens_the_central_dialog():
     root = Path(__file__).resolve().parents[1]

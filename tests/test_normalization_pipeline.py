@@ -143,6 +143,38 @@ def test_post_recognition_normalization_preserves_strict_order() -> None:
     assert events == ["sync"]
 
 
+def test_strict_normalization_records_heading_period_without_mutating_text() -> None:
+    """Strict mode reports the final-type suggestion but preserves visible text."""
+    events: list[str] = []
+    heading = ParagraphData(
+        text="一、总体要求。",
+        type_id="heading1",
+        original_text="一、总体要求。",
+        features=ParagraphFeatures(),
+    )
+    data = DocumentData(paragraphs=[heading])
+
+    apply_post_recognition_normalization(
+        data,
+        [],
+        [],
+        strict_preservation=True,
+        structural_preservation=False,
+        processing_strategy="strict",
+        numbering_enabled=False,
+        before_normalization=[],
+        **_callbacks(events),
+    )
+
+    assert heading.text == "一、总体要求。"
+    assert any(
+        change.action == "normalize_heading_terminal_period"
+        and change.after == "一、总体要求"
+        and change.applied is False
+        for change in data.normalization_changes
+    )
+
+
 def test_post_recognition_normalization_rejects_semantic_type_changes() -> None:
     data = DocumentData(paragraphs=[_paragraph("heading3")])
     callbacks = _callbacks([])

@@ -91,10 +91,7 @@ def user_message_for_error(exc: BaseException) -> str:
     if isinstance(exc, PublicApiError):
         if exc.status >= 500:
             return _MESSAGES["INTERNAL_ERROR"]
-        message = _compact_message(exc.message)
-        return message or "服务器返回了无法识别的错误，请稍后重试。"
+        return "服务器返回了无法识别的错误，请稍后重试。"
     if isinstance(exc, ValueError):
-        message = _compact_message(str(exc))
-        if message and not _ERROR_CODE_RE.fullmatch(message):
-            return message
+        return "输入内容不符合要求，请检查后重试。"
     return "客户端出现异常，请退出 DocxTool WPS 后重试。"

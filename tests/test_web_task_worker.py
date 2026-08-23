@@ -8,11 +8,13 @@ from docxtool.web.task_worker import (
     ensure_worker_threads_started,
     mark_memory_task_processing,
     process_next_queued_task,
+    run_worker_loop,
     run_task_process_entry,
     run_task_in_subprocess,
     run_task_with_execution_boundary,
     start_worker_threads,
     wait_for_next_task,
+    worker_readiness,
 )
 
 
@@ -106,7 +108,7 @@ def test_start_worker_threads_names_daemon_threads_and_starts_them() -> None:
 
 
 def test_ensure_worker_threads_started_only_starts_once() -> None:
-    worker_threads: list[str] = []
+    worker_threads: list[_FakeThread] = []
     workers_lock = threading.RLock()
     worker_state = {"started": False}
     start_calls: list[tuple[int, object]] = []
@@ -119,7 +121,13 @@ def test_ensure_worker_threads_started_only_starts_once() -> None:
     def _start_threads(max_workers: int, target):
         """接收 worker 数量和目标函数，返回模拟线程列表并记录启动调用。"""
         start_calls.append((max_workers, target))
-        return ["thread-1", "thread-2"]
+        threads = [
+            _FakeThread(target=target, name=f"thread-{index + 1}", daemon=True)
+            for index in range(max_workers)
+        ]
+        for thread in threads:
+            thread.start()
+        return threads
 
     first = ensure_worker_threads_started(
         worker_threads,
@@ -140,9 +148,44 @@ def test_ensure_worker_threads_started_only_starts_once() -> None:
 
     assert first is True
     assert second is False
-    assert worker_threads == ["thread-1", "thread-2"]
-    assert worker_state == {"started": True}
+    assert [thread.name for thread in worker_threads] == ["thread-1", "thread-2"]
+    assert worker_state["started"] is True
+    assert worker_state["alive_count"] == 2
+    assert worker_state["expected_count"] == 2
+    assert "last_replenished_at" in worker_state
     assert start_calls == [(2, worker_target)]
+
+
+def test_ensure_worker_threads_started_replaces_only_dead_capacity() -> None:
+    alive = _FakeThread(target=lambda: None, name="alive", daemon=True)
+    alive.start()
+    dead = _FakeThread(target=lambda: None, name="dead", daemon=True)
+    worker_threads = [alive, dead]
+    started: list[int] = []
+
+    def _start_threads(count, target):
+        started.append(count)
+        replacements = []
+        for index in range(count):
+            thread = _FakeThread(target=target, name=f"replacement-{index}", daemon=True)
+            thread.start()
+            replacements.append(thread)
+        return replacements
+
+    changed = ensure_worker_threads_started(
+        worker_threads,
+        threading.RLock(),
+        {},
+        max_workers=2,
+        worker_target=lambda: None,
+        start_threads=_start_threads,
+        now=lambda: 123.0,
+    )
+
+    assert changed is True
+    assert worker_threads[0] is alive
+    assert started == [1]
+    assert worker_readiness(worker_threads, 2, threading.RLock())["ok"] is True
 
 
 def test_wait_for_next_task_pops_oldest_payload() -> None:
@@ -213,6 +256,46 @@ def test_process_next_queued_task_marks_and_processes_one_task() -> None:
     assert tasks["task-1"]["status"] == "processing"
     assert tasks["task-1"]["started_at"] == 456.0
     assert not task_queue
+
+
+def test_run_worker_loop_records_one_unexpected_failure_and_continues() -> None:
+    failures: list[tuple[str, str]] = []
+    loop_errors: list[str] = []
+    calls = 0
+
+    def _process(*_args):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise RuntimeError("worker failed")
+        raise KeyboardInterrupt()
+
+    queue = OrderedDict(
+        [
+            ("task-1", ("one.docx", "one.docx", "", "", None, None)),
+            ("task-2", ("two.docx", "two.docx", "", "", None, None)),
+        ]
+    )
+    try:
+        run_worker_loop(
+            queue,
+            threading.Condition(),
+            {"task-1": {}, "task-2": {}},
+            threading.RLock(),
+            mark_task_processing=lambda _task_id: None,
+            process_task=_process,
+            handle_unexpected_task_failure=lambda task_id, exc: failures.append(
+                (task_id, type(exc).__name__)
+            ),
+            handle_loop_error=lambda exc: loop_errors.append(type(exc).__name__),
+            sleep=lambda _seconds: None,
+        )
+    except KeyboardInterrupt:
+        pass
+
+    assert failures == [("task-1", "RuntimeError")]
+    assert loop_errors == ["RuntimeError"]
+    assert calls == 2
 
 
 def test_run_task_in_subprocess_returns_child_result() -> None:
@@ -295,9 +378,12 @@ def test_run_task_in_subprocess_reports_missing_child_result() -> None:
 
 def test_run_task_process_entry_writes_success_result() -> None:
     queue = _FakePutQueue()
+    order: list[str] = []
 
     def _process_body(task_id, input_path, orig_name, ip, ua, format_config, request_meta):
         """接收完整任务参数，返回模拟 DOCX 处理成功结果。"""
+        assert order == ["prepare"]
+        order.append("process")
         assert (task_id, input_path, orig_name, ip, ua) == (
             "task-1",
             "input.docx",
@@ -318,12 +404,14 @@ def test_run_task_process_entry_writes_success_result() -> None:
         "pytest",
         {"mode": "smart"},
         {"owner": "u"},
+        prepare_process=lambda: order.append("prepare"),
         process_task_body=_process_body,
         sanitize_error=str,
     )
 
     assert result == {"status": "done", "output_path": "out.docx"}
     assert queue.items == [result]
+    assert order == ["prepare", "process"]
 
 
 def test_run_task_process_entry_returns_sanitized_error_on_exception() -> None:
@@ -385,6 +473,10 @@ class _FakeThread:
     def start(self) -> None:
         """标记线程已启动，供断言使用。"""
         self.started = True
+
+    def is_alive(self) -> bool:
+        """Return whether this fake thread has been started."""
+        return self.started
 
 
 class _FakeProcessContext:

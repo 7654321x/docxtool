@@ -356,3 +356,30 @@ def test_ci_node_tests_are_outside_python_matrix_and_not_duplicated() -> None:
     # decoder 只由全量 pytest 收集，不允许单独重复步骤
     assert "python -m pytest tests/test_recognition_decoder.py" not in ci
     assert "run: python -m pytest" in ci
+
+
+def test_document_layer_imports_follow_the_declared_direction() -> None:
+    """Earlier document stages must not import later owners or each other cyclically."""
+    document_root = ROOT / "src" / "docxtool" / "document"
+    forbidden = {
+        "importing": ("docxtool.document.segmentation",),
+        "segmentation": (
+            "docxtool.document.importing",
+            "docxtool.document.recognition",
+        ),
+        "engine": ("docxtool.document.recognition",),
+    }
+    violations: list[str] = []
+    for owner, prefixes in forbidden.items():
+        for path in (document_root / owner).rglob("*.py"):
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+            for node in ast.walk(tree):
+                modules: list[str] = []
+                if isinstance(node, ast.Import):
+                    modules.extend(alias.name for alias in node.names)
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    modules.append(node.module)
+                for module in modules:
+                    if any(module == prefix or module.startswith(prefix + ".") for prefix in prefixes):
+                        violations.append(f"{path.relative_to(ROOT)} -> {module}")
+    assert violations == []

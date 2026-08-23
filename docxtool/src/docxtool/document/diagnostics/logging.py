@@ -58,13 +58,37 @@ _SAFE_EVENT_FIELDS = frozenset(
         "recognition_mode",
         "recognized_count",
         "request_id",
+        "paragraph_index",
+        "original_text_length",
+        "rendered_text_length",
+        "source_inline_body_start",
+        "rendered_inline_body_start",
+        "period_index",
+        "body_text_length",
+        "run_count_before",
+        "run_count_after",
+        "run_style_signature",
+        "split_applied",
+        "strict_preservation",
+        "heading_font",
+        "body_font",
+        "heading_size_pt",
+        "body_size_pt",
+        "heading_bold",
+        "body_bold",
+        "offset_corrected",
         "section_count",
         "segment_count",
         "status",
+        "structure_issue_codes",
+        "structure_issue_count",
+        "structure_node_count",
         "subcomponent",
         "table_count",
         "task_id",
         "warning_count",
+        "heading_count",
+        "attachment_count",
     }
 )
 _SAFE_EVENT_VALUE_TYPES = (str, int, float, bool, type(None))
@@ -239,11 +263,7 @@ def _set_file_handler(log_path: str) -> str:
     target = logging.getLogger(LOGGER_NAME)
     _ensure_console_handler(target)
     if _FILE_HANDLER is not None:
-        target.removeHandler(_FILE_HANDLER)
-        try:
-            _FILE_HANDLER.close()
-        except Exception:
-            pass
+        _close_file_handler()
     _os.makedirs(_os.path.dirname(log_path), exist_ok=True)
     handler = RotatingFileHandler(
         log_path,
@@ -259,11 +279,38 @@ def _set_file_handler(log_path: str) -> str:
     return log_path
 
 
+def _close_file_handler() -> None:
+    """Remove and close the process-owned global file handler."""
+    global _FILE_HANDLER, _CURRENT_LOG_PATH
+    handler = _FILE_HANDLER
+    if handler is None:
+        _CURRENT_LOG_PATH = None
+        return
+    target = logging.getLogger(LOGGER_NAME)
+    if handler in target.handlers:
+        target.removeHandler(handler)
+    try:
+        handler.close()
+    finally:
+        _FILE_HANDLER = None
+        _CURRENT_LOG_PATH = None
+
+
 def configure_logging(log_dir: str, to_file: bool = True) -> None:
     """设置日志输出目录和文件开关（Web 服务启动时调用一次）。"""
     global LOG_TO_FILE, _LOG_DIR
+    previous_log_dir = _LOG_DIR
     LOG_TO_FILE = to_file
     _LOG_DIR = log_dir
+    if not to_file:
+        _close_file_handler()
+    elif (
+        _FILE_HANDLER is not None
+        and previous_log_dir
+        and _os.path.normcase(_os.path.abspath(previous_log_dir))
+        != _os.path.normcase(_os.path.abspath(log_dir))
+    ):
+        _close_file_handler()
 
 
 def get_logger(name: str = LOGGER_NAME) -> logging.Logger:
@@ -283,8 +330,7 @@ def get_logger(name: str = LOGGER_NAME) -> logging.Logger:
         except Exception as exc:
             root_logger.warning(f"无法创建日志文件: {exc}")
     elif not LOG_TO_FILE and _FILE_HANDLER is not None:
-        root_logger.removeHandler(_FILE_HANDLER)
-        _FILE_HANDLER = None
+        _close_file_handler()
     return logging.getLogger(target_name)
 
 
@@ -314,16 +360,7 @@ def reset_context_log_path(token) -> None:
 
 def close_file_log() -> None:
     """Close the active file log handler. Mainly useful for tests and shutdown."""
-    global _FILE_HANDLER, _CURRENT_LOG_PATH
-    if _FILE_HANDLER is None:
-        return
-    target = logging.getLogger(LOGGER_NAME)
-    target.removeHandler(_FILE_HANDLER)
-    try:
-        _FILE_HANDLER.close()
-    finally:
-        _FILE_HANDLER = None
-        _CURRENT_LOG_PATH = None
+    _close_file_handler()
 
 
 logger = get_logger()

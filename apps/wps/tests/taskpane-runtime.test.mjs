@@ -739,7 +739,7 @@ test("TaskPane clears the pending-result warning after account synchronization",
   await harness.flushAsync();
 
   assert.equal(harness.elements.get("status").textContent, "成功");
-  assert.match(harness.elements.get("warnings").textContent, /排版已完成，结果尚未同步/);
+  assert.match(harness.elements.get("warnings").textContent, /排版结果正在同步/);
   assert.equal(
     harness.events().filter((event) => event === "taskpane.result.sync.pending").length,
     1,
