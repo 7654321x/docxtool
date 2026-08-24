@@ -36,6 +36,12 @@ from .reader_routes import (
     dispatch_reader_get,
     dispatch_reader_post,
 )
+from .paper_routes import (
+    PAPER_GET_ROUTES,
+    PAPER_POST_ROUTES,
+    dispatch_paper_get,
+    dispatch_paper_post,
+)
 from .transport.protocol import (
     ControlClientDisconnected as _ControlClientDisconnected,
     client_disconnected as _client_disconnected,
@@ -64,6 +70,8 @@ BUSINESS_ROUTES = frozenset(
         "/v1/format/rollback",
         "/v1/letterhead/inspect",
         "/v1/letterhead/prepare",
+        "/v1/paper/analyze",
+        "/v1/paper/prepare",
     }
 )
 FORMAT_CONFIG_ROUTE = "/v1/format/default"
@@ -127,6 +135,7 @@ class WpsControlApplication:
         session_token: str,
         account_runtime=None,
         reader_service=None,
+        paper_service=None,
         format_profile_store=None,
     ) -> None:
         self.app_root = Path(app_root)
@@ -136,6 +145,7 @@ class WpsControlApplication:
         self.host_bridge = HostBridge()
         self.account_runtime = account_runtime
         self._reader_service = reader_service
+        self._paper_service = paper_service
         self.format_profile_store = format_profile_store or FormatProfileStore()
         self._authorization_lock = threading.RLock()
         self._authorized_requests: Dict[str, Dict[str, Any]] = {}
@@ -330,6 +340,16 @@ class WpsControlApplication:
             request_id=request_id,
         )
 
+    def dispatch_paper_get(self, path: str) -> Dict[str, Any]:
+        return dispatch_paper_get(path)
+
+    def dispatch_paper_post(
+        self, path: str, body: Dict[str, Any], *, request_id: str = ""
+    ) -> Dict[str, Any]:
+        return dispatch_paper_post(
+            self._get_paper_service(), path, body, request_id=request_id
+        )
+
     def _get_reader_service(self):
         if self._reader_service is None:
             from apps.reader import ReaderService
@@ -337,12 +357,27 @@ class WpsControlApplication:
             self._reader_service = ReaderService()
         return self._reader_service
 
+    def _get_paper_service(self):
+        if self._paper_service is None:
+            from apps.paper import PaperService
+
+            self._paper_service = PaperService()
+        return self._paper_service
+
     def _authorize_apply(
-        self, request_id: str, requested_format_config: Optional[dict] = None
+        self,
+        request_id: str,
+        requested_format_config: Optional[dict] = None,
+        *,
+        command: str = "apply",
     ) -> Dict[str, Any]:
         if self.account_runtime is None:
             raise DocumentTransactionError("WPS_PUBLIC_ACCOUNT_REQUIRED")
-        result = self.account_runtime.authorize_format(request_id)
+        result = (
+            self.account_runtime.authorize_format(request_id)
+            if command == "apply"
+            else self.account_runtime.authorize_format(request_id, command=command)
+        )
         if result.get("allowed") is not True:
             raise DocumentTransactionError("WPS_PUBLIC_AUTHORIZATION_REJECTED")
         config = result.get("format_config")
@@ -364,15 +399,20 @@ class WpsControlApplication:
             raise
         return {
             "request_id": request_id,
+            "command": command,
             "config_version": str(result.get("config_version", "")),
             "format_config": validated,
         }
 
-    def _claim_apply_authorization(self, request_id: str) -> Dict[str, Any]:
+    def _claim_apply_authorization(
+        self, request_id: str, *, command: str = "apply"
+    ) -> Dict[str, Any]:
         with self._authorization_lock:
             pending = self._authorized_requests.get(request_id)
             if pending is None:
                 raise DocumentTransactionError("WPS_APPLY_AUTHORIZATION_REQUIRED")
+            if pending.get("command", "apply") != command:
+                raise DocumentTransactionError("WPS_APPLY_AUTHORIZATION_MISMATCH")
             if pending["state"] != "authorized":
                 raise DocumentTransactionError("WPS_APPLY_AUTHORIZATION_CONSUMED")
             pending["state"] = "starting"
@@ -389,12 +429,14 @@ class WpsControlApplication:
             pending["operation_id"] = operation_id
 
     def _require_apply_operation(
-        self, request_id: str, operation_id: str
+        self, request_id: str, operation_id: str, *, command: Optional[str] = None
     ) -> Dict[str, Any]:
         with self._authorization_lock:
             pending = self._authorized_requests.get(request_id)
             if pending is None:
                 raise DocumentTransactionError("WPS_APPLY_AUTHORIZATION_REQUIRED")
+            if command is not None and pending.get("command", "apply") != command:
+                raise DocumentTransactionError("WPS_APPLY_AUTHORIZATION_MISMATCH")
             if (
                 pending["state"] != "executing"
                 or pending["operation_id"] != operation_id
@@ -434,12 +476,13 @@ class WpsControlApplication:
             return None
         request_id = str(completed.get("request_id", ""))
         command = completed.get("command")
-        if (
-            completed["request_status"] == "FAIL"
-            and command in {"apply", "add_letterhead"}
-        ):
+        if completed["request_status"] == "FAIL" and command in {
+            "apply",
+            "paper_apply",
+            "add_letterhead",
+        }:
             self.transactions.rollback_request(request_id)
-        if command != "apply":
+        if command not in {"apply", "paper_apply"}:
             return None
         pending = self._authorized_requests.get(request_id)
         if pending is None or self.account_runtime is None:
@@ -497,10 +540,10 @@ class WpsControlApplication:
                                 "error_type": type(exc).__name__,
                             },
                         )
-                if (
-                    isinstance(displaced, dict)
-                    and displaced.get("command") == "apply"
-                ):
+                if isinstance(displaced, dict) and displaced.get("command") in {
+                    "apply",
+                    "paper_apply",
+                }:
                     displaced_id = str(displaced.get("request_id", ""))
                     pending = self._authorized_requests.get(displaced_id)
                     if pending is not None and self.account_runtime is not None:
@@ -588,12 +631,13 @@ class WpsControlApplication:
                 }
             with self._authorization_lock:
                 self.host_bridge.ensure_command_available(body.get("host_generation"))
-                if command_name == "apply":
+                if command_name in {"apply", "paper_apply"}:
                     authorization = self._authorize_apply(
                         str(body.get("request_id", "")),
                         body.get("format_config")
                         if isinstance(body.get("format_config"), dict)
                         else None,
+                        command=command_name,
                     )
                     log_event(
                         "INFO",
@@ -613,6 +657,7 @@ class WpsControlApplication:
                             "started_at": time.monotonic(),
                             "config_version": authorization["config_version"],
                             "format_config": authorization["format_config"],
+                            "command": command_name,
                             "host_generation": int(body.get("host_generation", 0)),
                             "state": "authorized",
                             "operation_id": "",
@@ -634,6 +679,7 @@ class WpsControlApplication:
                             if isinstance(body.get("format_config"), dict)
                             else None
                         ),
+                        body.get("paper_template_id"),
                     )
                 except HostBridgeError as exc:
                     if authorization is not None and self.account_runtime is not None:
@@ -727,6 +773,54 @@ class WpsControlApplication:
         body: Dict[str, Any],
         request_id: str = "",
     ) -> Dict[str, Any]:
+        if path in PAPER_POST_ROUTES:
+            return self.dispatch_paper_post(path, body, request_id=request_id)
+        if path == "/v1/paper/prepare":
+            started_at = time.monotonic()
+            template_id = str(body.get("template_id", "")).strip()
+            try:
+                self._claim_apply_authorization(request_id, command="paper_apply")
+                operation = self.transactions.prepare_paper(
+                    str(body.get("source_path", "")),
+                    template_id,
+                    request_id=request_id,
+                )
+                try:
+                    self._bind_apply_operation(request_id, operation.operation_id)
+                except Exception:
+                    self._discard_unbound_operation(
+                        operation.operation_id, request_id
+                    )
+                    raise
+            except Exception as exc:
+                log_event(
+                    "ERROR",
+                    "paper",
+                    "paper.prepare.failed",
+                    "论文排版临时文档生成失败",
+                    {
+                        "request_id": request_id,
+                        "stage": "paper_prepare",
+                        "duration_ms": int((time.monotonic() - started_at) * 1000),
+                        "error_type": type(exc).__name__,
+                        "error_code": _error_code(exc),
+                    },
+                )
+                raise
+            result = operation.format_result
+            if result is None:
+                raise DocumentTransactionError("WPS_TRANSACTION_INVALID_STATE")
+            warnings = result.export_stats.get("compatibility_warnings", [])
+            return {
+                "operation_id": operation.operation_id,
+                "state": operation.state,
+                "template_id": template_id,
+                "paragraph_count": result.paragraph_count,
+                "heading_count": result.heading_count,
+                "body_count": result.body_count,
+                "compatibility_warnings": _safe_warnings(warnings),
+                "log_file": result.log_path.name,
+            }
         if path == "/v1/letterhead/inspect":
             result = inspect_letterhead(str(body.get("source_path", "")))
             log_event(
@@ -1041,7 +1135,7 @@ class WpsControlApplication:
             log_event("INFO", "control", "format.commit.request.start", "开始处理 WPS 排版提交请求", {"request_id": request_id, "stage": "format_commit", "operation_id_short": operation_id[:12]})
             try:
                 existing = self.transactions.get(operation_id, request_id)
-                if existing.command == "apply":
+                if existing.command in {"apply", "paper_apply"}:
                     self._require_apply_operation(request_id, operation_id)
                 operation = self.transactions.commit(operation_id, request_id=request_id)
             except Exception as exc:
@@ -1055,7 +1149,7 @@ class WpsControlApplication:
             log_event("INFO", "control", "format.finalize.request.start", "开始处理 WPS 排版完成请求", {"request_id": request_id, "stage": "format_finalize", "operation_id_short": operation_id[:12]})
             try:
                 existing = self.transactions.get(operation_id, request_id)
-                if existing.command == "apply":
+                if existing.command in {"apply", "paper_apply"}:
                     self._require_apply_operation(request_id, operation_id)
                 self.transactions.finalize(operation_id, request_id=request_id)
             except Exception as exc:
@@ -1069,7 +1163,7 @@ class WpsControlApplication:
             log_event("WARNING", "control", "format.rollback.request.start", "开始处理 WPS 排版回滚请求", {"request_id": request_id, "stage": "format_rollback", "operation_id_short": operation_id[:12]})
             try:
                 existing = self.transactions.get(operation_id, request_id)
-                if existing.command == "apply":
+                if existing.command in {"apply", "paper_apply"}:
                     self._require_apply_operation(request_id, operation_id)
                 self.transactions.rollback(
                     operation_id,
@@ -1101,6 +1195,7 @@ def create_server(
     *,
     account_runtime=None,
     reader_service=None,
+    paper_service=None,
     format_profile_store=None,
     allowed_origin: str = "",
 ) -> WpsControlHttpServer:
@@ -1109,6 +1204,7 @@ def create_server(
         session_token,
         account_runtime,
         reader_service=reader_service,
+        paper_service=paper_service,
         format_profile_store=format_profile_store,
     )
     monitor = CommandMonitor(application.dispatch)
@@ -1276,6 +1372,7 @@ def create_server(
                     FORMAT_PROFILES_ACTIVE_ROUTE,
                     FORMAT_PROFILES_DETAIL_ROUTE,
                     *READER_GET_ROUTES,
+                    *PAPER_GET_ROUTES,
                 }:
                     self._json(404, {"ok": False, "error_code": "WPS_CONTROL_ROUTE_NOT_FOUND"})
                     log_event("ERROR", "control", "control.route.not_found", "WPS Control 路由不存在", {"method": "GET", "path": self._safe_path(), "request_id": request_id, "http_status": 404, "error_code": "WPS_CONTROL_ROUTE_NOT_FOUND"})
@@ -1298,6 +1395,8 @@ def create_server(
                     data = application.format_profiles_detail(
                         self._query().get("profile_id", "")
                     )
+                elif route_path in PAPER_GET_ROUTES:
+                    data = application.dispatch_paper_get(route_path)
                 else:
                     data = application.dispatch_reader_get(route_path, self._query())
                 self._json(200, {"ok": True, "data": data})

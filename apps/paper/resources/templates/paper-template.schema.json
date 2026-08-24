@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["template_id", "name", "version", "global_settings", "style_rules", "heading_rules"],
+  "properties": {
+    "template_id": {"type": "string", "pattern": "^[a-z][a-z0-9_]{1,63}$"},
+    "name": {"type": "string", "minLength": 1},
+    "version": {"type": "string", "minLength": 1},
+    "global_settings": {"type": "object"},
+    "flow_rules": {"type": "array"},
+    "style_rules": {"type": "object", "required": ["正文_段落"]},
+    "heading_rules": {"type": "array"}
+  },
+  "additionalProperties": false
+}

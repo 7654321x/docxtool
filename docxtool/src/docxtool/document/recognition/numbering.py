@@ -173,35 +173,40 @@ def resolve_native_numbering_levels(features: list[Any]) -> list[Any]:
 def _native_body_list_positions(features: list[Any]) -> set[int]:
     """Return colon-introduced source-list items that must remain body text."""
     positions: set[int] = set()
-    active_family = ""
-    active_literal_level: int | None = None
+    active_levels: list[int] = []
     for index, item in enumerate(features):
-        if item.native_numbering_present:
-            previous = features[index - 1] if index else None
-            following = features[index + 1] if index + 1 < len(features) else None
-            if previous is not None and (
-                previous.colon_at_end or previous.colon_explanatory_body
-            ) and not _native_numbering_has_immediate_child_heading(item, following):
-                active_family = item.native_numbering_family
-                active_literal_level = item.native_numbering_template_level
-            if active_family and item.native_numbering_family == active_family:
-                positions.add(index)
-                if item.native_numbering_template_level is not None:
-                    active_literal_level = item.native_numbering_template_level
-                continue
-            active_family = ""
-            active_literal_level = None
-            continue
+        level = _numbered_list_level(item)
+        if active_levels:
+            if _word_heading_style_level(item) is None and level is not None:
+                if level in active_levels:
+                    del active_levels[active_levels.index(level) + 1:]
+                    positions.add(index)
+                    continue
+                if level == active_levels[-1] + 1:
+                    active_levels.append(level)
+                    positions.add(index)
+                    continue
+            active_levels = []
+        previous = features[index - 1] if index else None
+        following = features[index + 1] if index + 1 < len(features) else None
         if (
-            active_literal_level is not None
-            and _is_plain_list_continuation(item, active_literal_level)
+            item.native_numbering_present
+            and level is not None
+            and _word_heading_style_level(item) is None
+            and previous is not None
+            and (previous.colon_at_end or previous.colon_explanatory_body)
+            and not _native_numbering_has_immediate_child_heading(item, following)
         ):
+            active_levels = [level]
             positions.add(index)
-            active_literal_level = item.heading_shape_level
-            continue
-        active_family = ""
-        active_literal_level = None
     return positions
+
+
+def _numbered_list_level(item: Any) -> int | None:
+    """Return the effective heading-shaped level for a list item."""
+    if item.native_numbering_present:
+        return item.native_numbering_template_level
+    return item.heading_shape_level
 
 
 def _native_numbering_has_immediate_child_heading(item: Any, following: Any) -> bool:
@@ -216,14 +221,6 @@ def _native_numbering_has_immediate_child_heading(item: Any, following: Any) -> 
         child_level == level + 1
         and _word_heading_style_level(following) == child_level
     )
-
-
-def _is_plain_list_continuation(item: Any, active_level: int) -> bool:
-    """Keep adjacent literal numbering in an active colon-introduced list."""
-    if item.native_numbering_present or _word_heading_style_level(item) is not None:
-        return False
-    level = item.heading_shape_level
-    return level is not None and level in {active_level, active_level + 1}
 
 
 def _native_heading_eligible(features: Any) -> bool:

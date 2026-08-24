@@ -21,13 +21,14 @@
 | WPS 统一公网入口与 Gateway 契约 | [`design/UNIFIED_WPS_PUBLIC_GATEWAY.md`](design/UNIFIED_WPS_PUBLIC_GATEWAY.md) |
 | 文首会议日期与会议说明识别 | [`design/MEETING_TITLE_METADATA_RECOGNITION.md`](design/MEETING_TITLE_METADATA_RECOGNITION.md) |
 | 后台工作台、网页业务和 WPS 管理台设计 | [`design/ADMIN_WORKSPACE_WPS_TECHNICAL_DESIGN.md`](design/ADMIN_WORKSPACE_WPS_TECHNICAL_DESIGN.md) |
+| WPS 论文排版、独立识别链和审阅批注设计 | [`design/WPS_PAPER_FORMATTING_TECHNICAL_DESIGN.md`](design/WPS_PAPER_FORMATTING_TECHNICAL_DESIGN.md) |
 | SDK host-text-v1 测试金标 | [`HOST_TEXT_V1_GOLDEN.json`](HOST_TEXT_V1_GOLDEN.json) |
 
 根目录 [`../公文格式规范.md`](../公文格式规范.md) 维护公文格式依据；`WPS_SERVER_PRD.md`、`WPS_SERVER_TECHNICAL_DESIGN.md` 和 `WPS_READER_PRD.md` 分别维护 WPS 公网产品、实现和 Reader 产品边界。
 
 ## 子目录
 
-- [`design/`](design/)：WPS Reader UI、内置快捷样式、WPS 格式设置、Git 本地基线发布流程和 Codex 工作流等专题技术设计。
+- [`design/`](design/)：WPS Reader UI、内置快捷样式、WPS 格式设置、论文排版、Git 本地基线发布流程和 Codex 工作流等专题技术设计。
 - [`examples/`](examples/)：脱敏 SDK 协议示例。
 - [`migration/`](migration/)：已完成机械迁移和基线记录，不是当前架构来源。
 

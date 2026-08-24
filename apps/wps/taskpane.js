@@ -38,6 +38,10 @@
   const acknowledgedNotificationIds = new Set();
   const notificationAcknowledgementInFlight = new Set();
   let activeMode = "format";
+  let paperTemplates = [];
+  let paperTemplatesLoaded = false;
+  let paperTemplatesLoading = null;
+  let currentPaperTemplateId = "";
   let defaultFormatConfig = null;
   let currentFormatConfig = null;
   let formatConfigVersion = "";
@@ -602,6 +606,8 @@
     const accountServiceRequired = accountErrorCode === "WPS_PUBLIC_ACCOUNT_REQUIRED";
     if (!accountApplyAvailable) node("apply").disabled = true;
     else if (currentState.host_ready === true && panelReadyCompleted && !pendingRequestId) node("apply").disabled = false;
+    if (!accountApplyAvailable) node("paper_apply").disabled = true;
+    else if (currentState.host_ready === true && panelReadyCompleted && !pendingRequestId) node("paper_apply").disabled = false;
     const statusKey = [
       account.signed_in === true,
       accountApplyAvailable,
@@ -636,8 +642,9 @@
   }
 
   function setBusinessButtonsDisabled(disabled) {
-    ["preview", "apply", "format_settings", "add_letterhead", "clear_preview", "health"].forEach((id) => { node(id).disabled = Boolean(disabled); });
+    ["preview", "apply", "format_settings", "add_letterhead", "clear_preview", "health", "paper_preview", "paper_apply", "paper_clear_preview", "paper_refresh_templates"].forEach((id) => { node(id).disabled = Boolean(disabled); });
     if (!disabled && !accountApplyAvailable) node("apply").disabled = true;
+    if (!disabled && !accountApplyAvailable) node("paper_apply").disabled = true;
   }
 
   function readerApi() {
@@ -645,27 +652,103 @@
     return window.DocxToolReader;
   }
 
-  async function switchMode(mode) {
-    if (mode !== "format" && mode !== "reader") throw new Error("WPS_READER_MODE_INVALID");
-    if (mode === activeMode) return;
-    if (mode === "reader") {
-      node("format_mode").hidden = true;
-      node("reader_mode").hidden = false;
-      node("format_mode_tab").classList.remove("primary");
-      node("reader_mode_tab").classList.add("primary");
-      node("format_mode_tab").setAttribute("aria-selected", "false");
-      node("reader_mode_tab").setAttribute("aria-selected", "true");
-      await readerApi().activate();
-    } else {
-      readerApi().deactivate();
-      node("reader_mode").hidden = true;
-      node("format_mode").hidden = false;
-      node("reader_mode_tab").classList.remove("primary");
-      node("format_mode_tab").classList.add("primary");
-      node("reader_mode_tab").setAttribute("aria-selected", "false");
-      node("format_mode_tab").setAttribute("aria-selected", "true");
+  function paperClient() {
+    if (!window.DocxToolPaperClient) throw new Error("WPS_PAPER_UI_UNAVAILABLE");
+    return window.DocxToolPaperClient;
+  }
+
+  function paperUI() {
+    if (!window.DocxToolPaperUI) throw new Error("WPS_PAPER_UI_UNAVAILABLE");
+    return window.DocxToolPaperUI;
+  }
+
+  async function refreshPaperTemplates() {
+    if (paperTemplatesLoading) return paperTemplatesLoading;
+    paperTemplatesLoading = (async () => {
+      const result = await bridgeApi("/v1/paper/templates", null, "", "GET");
+      paperTemplates = paperClient().normalizeTemplates(result && result.templates);
+      const select = node("paper_template");
+      const previous = currentPaperTemplateId;
+      select.replaceChildren();
+      paperTemplates.forEach((template) => {
+        const option = document.createElement("option");
+        option.value = template.template_id;
+        option.textContent = `${template.name}（${template.version}）`;
+        select.appendChild(option);
+      });
+      currentPaperTemplateId = paperTemplates.some((item) => item.template_id === previous)
+        ? previous
+        : paperTemplates[0].template_id;
+      select.value = currentPaperTemplateId;
+      paperTemplatesLoaded = true;
+      node("paper_message").textContent = `已加载 ${paperTemplates.length} 个论文模板。`;
+      log("INFO", "paper.templates.loaded", "论文模板列表已加载", {
+        template_count: paperTemplates.length,
+        template_id: currentPaperTemplateId
+      });
+    })().catch((error) => {
+      paperTemplatesLoaded = false;
+      node("paper_message").textContent = "论文模板暂时无法加载。";
+      node("paper_error").textContent = displayError(stableErrorCode(error, "PAPER_TEMPLATE_LOAD_FAILED"));
+      log("ERROR", "paper.templates.load.failed", "论文模板加载失败", {
+        error_code: stableErrorCode(error, "PAPER_TEMPLATE_LOAD_FAILED"),
+        error_type: error && error.name ? error.name : "Error"
+      });
+      throw error;
+    }).finally(() => {
+      paperTemplatesLoading = null;
+    });
+    return paperTemplatesLoading;
+  }
+
+  async function ensurePaperTemplates() {
+    if (!paperTemplatesLoaded) await refreshPaperTemplates();
+    const selected = node("paper_template").value;
+    currentPaperTemplateId = paperClient().validateTemplateId(selected || currentPaperTemplateId);
+    return currentPaperTemplateId;
+  }
+
+  function renderPaperState(state) {
+    const summary = state && state.paper_analysis;
+    const summaryWithCount = summary
+      ? Object.assign({}, summary, { preview_comment_count: Number(state.paper_preview_comment_count || 0) })
+      : null;
+    paperUI().renderSummary(node("paper_summary"), summaryWithCount);
+    paperUI().renderRows(node("paper_rows"), state && state.paper_rows);
+    if (!state || state.host_ready !== true) {
+      node("paper_message").textContent = "WPS 主服务尚未就绪，请关闭 WPS 后重新打开。";
+      node("paper_error").textContent = displayError("WPS_HOST_NOT_READY");
+      return;
     }
+    const active = state.active_request || state.last_request || {};
+    const paperActive = String(active.command || "").startsWith("paper_") || String(state.stage || "").startsWith("paper_");
+    if (paperActive || activeMode === "paper") {
+      node("paper_message").textContent = state.message || "就绪";
+      node("paper_error").textContent = state.error_code ? displayError(state.error_code) : "";
+    }
+    const warningCodes = [];
+    if (summary && Array.isArray(summary.warning_codes)) warningCodes.push(...summary.warning_codes);
+    if (Array.isArray(state.compatibility_warnings)) warningCodes.push(...state.compatibility_warnings);
+    node("paper_warnings").textContent = warningCodes.length ? `提示：${warningCodes.map(formatWarning).join("；")}` : "";
+  }
+
+  async function switchMode(mode) {
+    if (!["format", "paper", "reader"].includes(mode)) throw new Error("WPS_MODE_INVALID");
+    if (mode === activeMode) return;
+    if (activeMode === "reader") readerApi().deactivate();
+    node("format_mode").hidden = mode !== "format";
+    node("paper_mode").hidden = mode !== "paper";
+    node("reader_mode").hidden = mode !== "reader";
+    ["format", "paper", "reader"].forEach((item) => {
+      const tab = node(`${item}_mode_tab`);
+      tab.classList.toggle("primary", item === mode);
+      tab.setAttribute("aria-selected", item === mode ? "true" : "false");
+    });
+    if (mode === "reader") {
+      await readerApi().activate();
+    } else if (mode === "paper") await ensurePaperTemplates();
     activeMode = mode;
+    renderPaperState(currentState);
     log("INFO", "taskpane.mode.changed", "任务窗格功能模式已切换", { stage: mode });
   }
 
@@ -705,6 +788,10 @@
       await refreshActiveFormatProfile();
       formatConfig = copyJson(currentFormatConfig);
     }
+    let paperTemplateId = "";
+    if (commandName === "paper_preview" || commandName === "paper_apply") {
+      paperTemplateId = await ensurePaperTemplates();
+    }
     const requestId = requestedId || `pane-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
     log("INFO", "taskpane.request.prepare", "开始准备任务窗格请求", {
       request_id: requestId, command: commandName, pane_instance_id: paneInstanceId
@@ -727,22 +814,28 @@
     pendingClaimed = false;
     pendingAckTimedOut = false;
     setBusinessButtonsDisabled(true);
-    node("message").textContent = "命令已发送，等待 WPS 主上下文处理…";
+    node(commandName.startsWith("paper_") ? "paper_message" : "message").textContent = "命令已发送，等待 WPS 主上下文处理…";
+    const requestBody = {
+      request_id: requestId,
+      command: commandName,
+      pane_instance_id: paneInstanceId,
+      host_generation: hostGeneration,
+      format_scope: null,
+      format_config: formatConfig,
+      letterhead: commandName === "add_letterhead" ? commandPayload : null,
+    };
+    if (commandName === "apply") {
+      requestBody.format_scope = requestedFormatScope(commandName);
+    }
+    if (commandName === "paper_preview" || commandName === "paper_apply") {
+      requestBody.paper_template_id = paperTemplateId;
+    }
     log("INFO", "taskpane.bridge.command.submit.start", "开始向通信桥提交命令", {
       request_id: requestId, command: commandName, pane_instance_id: paneInstanceId,
       host_generation: hostGeneration
     });
     try {
-      const formatScope = requestedFormatScope(commandName);
-      const result = await bridgeApi("/v1/bridge/command", {
-        request_id: requestId,
-        command: commandName,
-        pane_instance_id: paneInstanceId,
-        host_generation: hostGeneration,
-        format_scope: formatScope,
-        format_config: formatConfig,
-        letterhead: commandName === "add_letterhead" ? commandPayload : null
-      }, requestId);
+      const result = await bridgeApi("/v1/bridge/command", requestBody, requestId);
       log("INFO", "taskpane.bridge.command.submit.completed", "任务窗格命令已提交", {
         request_id: requestId, command: commandName,
         command_sequence: result.command_sequence, host_generation: hostGeneration,
@@ -1135,6 +1228,7 @@
 
   function render(state) {
     if (updatePendingRequest(state)) return;
+    renderPaperState(state);
     if (state.host_ready !== true) {
       node("status").textContent = displayStatus("NOT_READY");
       node("message").textContent = "WPS 主服务尚未就绪，请关闭 WPS 后重新打开。";
@@ -1359,6 +1453,29 @@
       });
     });
   }));
+  ["paper_preview", "paper_apply", "paper_clear_preview"].forEach((id) => node(id).addEventListener("click", () => {
+    const command = id === "paper_preview"
+      ? "paper_preview"
+      : id === "paper_apply"
+        ? "paper_apply"
+        : "paper_clear_preview";
+    log("INFO", "taskpane.action.clicked", "论文功能按钮已点击", {
+      command, pane_instance_id: paneInstanceId, host_generation: hostGeneration,
+      current_status: currentState.status || "", pending_present: Boolean(pendingRequestId)
+    });
+    void request(command).catch((error) => {
+      const code = stableErrorCode(error, "PAPER_COMMAND_FAILED");
+      node("paper_message").textContent = "论文操作未完成。";
+      node("paper_error").textContent = displayError(code);
+      log("ERROR", "paper.command.failed", "论文功能命令发送失败", {
+        command, error_code: code, error_type: error && error.name ? error.name : "Error"
+      });
+    });
+  }));
+  node("paper_refresh_templates").addEventListener("click", () => {
+    paperTemplatesLoaded = false;
+    void refreshPaperTemplates().catch(() => {});
+  });
   node("add_letterhead").addEventListener("click", openLetterheadForm);
   node("format_settings").addEventListener("click", () => {
     void openFormatSettings().catch((error) => {
@@ -1390,6 +1507,10 @@
   });
   node("format_mode_tab").addEventListener("click", () => void switchMode("format").catch((error) => {
     node("error").textContent = displayError(stableErrorCode(error, "WPS_READER_MODE_SWITCH_FAILED"));
+  }));
+  node("paper_mode_tab").addEventListener("click", () => void switchMode("paper").catch((error) => {
+    const code = stableErrorCode(error, "PAPER_MODE_SWITCH_FAILED");
+    node("paper_error").textContent = displayError(code);
   }));
   node("reader_mode_tab").addEventListener("click", () => void switchMode("reader").catch((error) => {
     node("error").textContent = displayError(stableErrorCode(error, "WPS_READER_MODE_SWITCH_FAILED"));

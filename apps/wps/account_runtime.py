@@ -543,13 +543,15 @@ class AccountRuntime:
                 self._heartbeat_network_failed = exc.network
             raise
 
-    def authorize_format(self, request_id: str) -> dict:
+    def authorize_format(self, request_id: str, command: str = "apply") -> dict:
+        if command not in {"apply", "paper_apply"}:
+            raise ValueError("WPS_CONTROLLED_COMMAND_INVALID")
         try:
             with self._lock:
                 token = self.ensure_session()
                 result = self._api.authorize_format(
                     token,
-                    {"request_id": request_id, "command": "apply", "app_version": package_version()},
+                    {"request_id": request_id, "command": command, "app_version": package_version()},
                 )
                 self._network_available = True
                 self._error_code = ""

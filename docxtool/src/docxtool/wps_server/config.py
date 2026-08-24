@@ -11,7 +11,7 @@ WPS_SESSION_TTL_SECONDS = 7 * 24 * 60 * 60
 WPS_HEARTBEAT_INTERVAL_SECONDS = 10 * 60
 WPS_OFFLINE_AFTER_SECONDS = 30 * 60
 WPS_JSON_MAX_BYTES = 32 * 1024
-WPS_CONTROLLED_COMMANDS = frozenset({"apply"})
+WPS_CONTROLLED_COMMANDS = frozenset({"apply", "paper_apply"})
 
 
 def _parse_server_bool(name: str, value: str | None, *, default: bool) -> bool:
@@ -71,6 +71,12 @@ def public_feature_manifest() -> dict:
                 "name": "一键排版",
                 "enabled": True,
                 "authorization_required": True,
-            }
+            },
+            {
+                "command": "paper_apply",
+                "name": "论文排版",
+                "enabled": True,
+                "authorization_required": True,
+            },
         ],
     }

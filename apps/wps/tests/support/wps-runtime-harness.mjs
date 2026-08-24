@@ -16,6 +16,14 @@ const FORMAT_CONFIG_SOURCE = await readFile(
   new URL("../../format-config.js", import.meta.url),
   "utf8",
 );
+const PAPER_CLIENT_SOURCE = await readFile(
+  new URL("../../paper/paper-client.js", import.meta.url),
+  "utf8",
+);
+const PAPER_UI_SOURCE = await readFile(
+  new URL("../../paper/paper-ui.js", import.meta.url),
+  "utf8",
+);
 const USER_ERROR_MESSAGES_SOURCE = await readFile(
   new URL("../../js/user-error-messages.js", import.meta.url),
   "utf8",
@@ -391,6 +399,31 @@ function makeHostHarness({
         preview_eligible_count: defaultItems.filter((item) => item.preview_eligible).length,
         items: defaultItems,
       };
+    } else if (path === "/v1/paper/templates") {
+      data = {
+        templates: [
+          { template_id: "xizheng", name: "西政格式", version: "1.0" },
+          { template_id: "science_general", name: "理工类通用", version: "1.0" },
+        ],
+      };
+    } else if (path === "/v1/paper/analyze") {
+      data = {
+        template_id: body.template_id || "xizheng",
+        template_version: "1.0",
+        paragraph_count: 2,
+        heading_count: 1,
+        warning_codes: [],
+        nodes: [{ kind: "heading", paragraph_index: 0, level: 1, confidence: 0.95 }],
+      };
+    } else if (path === "/v1/paper/prepare") {
+      data = {
+        operation_id: "paper-operation-test",
+        paragraph_count: 2,
+        heading_count: 1,
+        body_count: 1,
+        compatibility_warnings: [],
+        log_file: "paper-document.log",
+      };
     } else if (path === "/v1/health") {
       data = { docxtool_version: "test" };
     } else if (path === "/v1/format/prepare") {
@@ -666,7 +699,9 @@ function makeTaskpaneHarness(initialState, {
   };
   const ids = [
     "preview", "apply", "format_settings", "add_letterhead", "clear_preview", "health",
-    "format_mode", "reader_mode", "format_mode_tab", "reader_mode_tab",
+    "format_mode", "paper_mode", "reader_mode", "format_mode_tab", "paper_mode_tab", "reader_mode_tab",
+    "paper_preview", "paper_apply", "paper_clear_preview", "paper_refresh_templates", "paper_template",
+    "paper_message", "paper_error", "paper_warnings", "paper_summary", "paper_rows",
     "format_main_panel",
     "format_scope_mode", "format_page_spec",
     "letterhead_modal", "letterhead_mark", "letterhead_number", "letterhead_signer",
@@ -680,6 +715,7 @@ function makeTaskpaneHarness(initialState, {
   elements.get("format_page_spec").focus = () => {};
   elements.get("letterhead_separator").value = "straight";
   elements.get("reader_mode").hidden = true;
+  elements.get("paper_mode").hidden = true;
   elements.get("format_main_panel").hidden = false;
   elements.get("content").scrollTop = 80;
   const body = {
@@ -964,6 +1000,8 @@ function makeTaskpaneHarness(initialState, {
   context.top = context;
   vm.runInNewContext(USER_ERROR_MESSAGES_SOURCE, context, { filename: "user-error-messages.js" });
   vm.runInNewContext(FORMAT_CONFIG_SOURCE, context, { filename: "format-config.js" });
+  vm.runInNewContext(PAPER_CLIENT_SOURCE, context, { filename: "paper-client.js" });
+  vm.runInNewContext(PAPER_UI_SOURCE, context, { filename: "paper-ui.js" });
   vm.runInNewContext(TASKPANE_SOURCE, context, { filename: "taskpane.js" });
   return {
     click(id) {
@@ -1057,6 +1095,8 @@ export {
   HOST_SOURCE,
   TASKPANE_SOURCE,
   FORMAT_CONFIG_SOURCE,
+  PAPER_CLIENT_SOURCE,
+  PAPER_UI_SOURCE,
   USER_ERROR_MESSAGES_SOURCE,
   MAIN_SOURCE,
   RIBBON_SOURCE,

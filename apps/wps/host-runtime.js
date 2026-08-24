@@ -10,9 +10,10 @@
   }
   const TASKPANE_KEY = "docxtool_wps_taskpane_id_v1";
   const TASKPANE_VERSION_KEY = "docxtool_wps_taskpane_version_v1";
-  const TASKPANE_PAGE_VERSION = "28";
+  const TASKPANE_PAGE_VERSION = "29";
   const TASKPANE_DEFAULT_WIDTH = 422;
   const PREVIEW_KEY_PREFIX = "docxtool_wps_preview_v2:";
+  const PAPER_PREVIEW_KEY_PREFIX = "docxtool_wps_paper_preview_v1:";
   const PREVIEW_BATCH_SIZE = 5;
   const TASKPANE_HOST_PROBE_DELAYS_MS = [0, 100, 500, 1000];
   const SAVE_WAIT_ATTEMPTS = 30;
@@ -85,6 +86,7 @@
     __object_caption__: "对象题注", caption: "对象题注", unknown: "未知格式"
   };
   function displayRole(item) {
+    if (item && item.domain === "paper" && item.role_name) return String(item.role_name);
     const role = roleNames[item.type_id] || "未知格式";
     return item.inline_body ? `${role}+行内正文` : role;
   }
@@ -853,8 +855,10 @@
     return sha256(normalizePath(path));
   }
 
-  function previewStorageKey(documentPathHash) {
-    return `${PREVIEW_KEY_PREFIX}${documentPathHash}`;
+  function previewStorageKey(documentPathHash, domain = "official") {
+    return domain === "paper"
+      ? `${PAPER_PREVIEW_KEY_PREFIX}${documentPathHash}`
+      : `${PREVIEW_KEY_PREFIX}${documentPathHash}`;
   }
 
   function previewAuthorIdentities(session) {
@@ -1201,8 +1205,9 @@
     const silent = Boolean(options && options.silent);
     const requestContext = options && options.requestContext;
     const requireDocx = !(options && options.requireDocx === false);
+    const domain = options && options.domain === "paper" ? "paper" : "official";
     const currentHash = await currentDocumentPathHash(requireDocx);
-    const key = previewStorageKey(currentHash);
+    const key = previewStorageKey(currentHash, domain);
     let raw;
     try {
       raw = storage().getItem(key);
@@ -1307,10 +1312,12 @@
     return validated;
   }
 
-  async function applyPreviewComments(items, documentIdentity, requestContext) {
+  async function applyPreviewComments(items, documentIdentity, requestContext, options) {
     const startedAt = Date.now();
-    log("INFO", "preview.comments.start", "开始写入预览批注", contextDetails(requestContext));
-    await clearPreviewComments({ silent: true, requestContext });
+    const domain = options && options.domain === "paper" ? "paper" : "official";
+    const eventPrefix = domain === "paper" ? "paper.preview.comments" : "preview.comments";
+    log("INFO", `${eventPrefix}.start`, domain === "paper" ? "开始写入论文预览批注" : "开始写入预览批注", contextDetails(requestContext));
+    await clearPreviewComments({ silent: true, requestContext, domain });
     const document = activeDocument();
     const comments = document.Comments;
     if (!comments || typeof comments.Add !== "function") {
@@ -1320,10 +1327,15 @@
       throw new Error("WPS_PREVIEW_COMMENT_ADD_UNSUPPORTED");
     }
     const sessionId = randomId();
-    const authors = {
-      confirmed: { author: `DocxTool·${sessionId.slice(-8)}`, initial: "DCT" },
-      review: { author: `DocxTool复核·${sessionId.slice(-8)}`, initial: "DCR" }
-    };
+    const authors = domain === "paper"
+      ? {
+        confirmed: { author: `DocxTool论文·${sessionId.slice(-8)}`, initial: "DCP" },
+        review: { author: `DocxTool论文复核·${sessionId.slice(-8)}`, initial: "DPR" }
+      }
+      : {
+        confirmed: { author: `DocxTool·${sessionId.slice(-8)}`, initial: "DCT" },
+        review: { author: `DocxTool复核·${sessionId.slice(-8)}`, initial: "DCR" }
+      };
     const created = [];
     let applied = 0;
     let confirmedApplied = 0;
@@ -1370,7 +1382,12 @@
         const review = requiresReview ? "；建议人工复核" : "";
         let comment;
         try {
-          comment = comments.Add(range, `识别格式：${role}；置信度 ${confidence}%${review}。`);
+          comment = comments.Add(
+            range,
+            domain === "paper"
+              ? `论文格式：${role}；置信度 ${confidence}%${review}。`
+              : `识别格式：${role}；置信度 ${confidence}%${review}。`
+          );
         } catch (error) {
           log("ERROR", "preview.comment.create_call.failed", "WPS Comments.Add 调用失败", {
             ...contextDetails(requestContext), block_index: item.block_index,
@@ -1414,7 +1431,7 @@
       }
       const currentHash = await currentDocumentPathHash();
       try {
-        storage().setItem(previewStorageKey(currentHash), JSON.stringify({
+        storage().setItem(previewStorageKey(currentHash, domain), JSON.stringify({
           schema_version: 2,
           session_id: sessionId,
           authors
@@ -1458,7 +1475,7 @@
       }
       throw new Error(errorCode);
     }
-    log("INFO", "preview.comments.completed", "预览批注写入完成", {
+    log("INFO", `${eventPrefix}.completed`, domain === "paper" ? "论文预览批注写入完成" : "预览批注写入完成", {
       ...contextDetails(requestContext), applied_count: applied,
       preview_confirmed_count: confirmedApplied, preview_review_count: reviewApplied,
       duration_ms: Date.now() - startedAt
@@ -1872,6 +1889,165 @@
     }
   }
 
+  function paperRoleName(node) {
+    const names = {
+      cover: "封面信息",
+      title: "论文题目",
+      abstract: "中文摘要",
+      abstract_keywords: "中文关键词",
+      english_abstract: "英文摘要",
+      english_keywords: "英文关键词",
+      toc: "目录",
+      heading: "标题",
+      figure: "图或图注",
+      table: "表或表注",
+      equation: "公式",
+      references: "参考文献",
+      acknowledgments: "致谢",
+      appendix: "附录",
+      body: "正文",
+      unknown: "未分类内容"
+    };
+    if (node && node.kind === "heading" && Number.isInteger(node.level)) {
+      return `${node.level}级标题`;
+    }
+    return names[node && node.kind] || "未分类内容";
+  }
+
+  async function bindPaperAnalysis(analysis, hostSnapshot, requestContext) {
+    const paragraphs = new Map(
+      (hostSnapshot.paragraphs || []).map((item) => [item.host_paragraph_index, item])
+    );
+    const nodes = Array.isArray(analysis && analysis.nodes) ? analysis.nodes : [];
+    const items = [];
+    let unresolved = 0;
+    for (let index = 0; index < nodes.length; index += 1) {
+      const node = nodes[index] || {};
+      if (["body", "unknown"].includes(node.kind)) continue;
+      const paragraphIndex = Number(node.paragraph_index);
+      const hostParagraph = Number.isInteger(paragraphIndex) ? paragraphs.get(paragraphIndex) : null;
+      if (!hostParagraph || hostParagraph.is_in_table || typeof hostParagraph.raw_text !== "string" || !hostParagraph.raw_text) {
+        unresolved += 1;
+        continue;
+      }
+      const raw = hostParagraph.raw_text;
+      const rawHash = await sha256(raw);
+      items.push({
+        domain: "paper",
+        block_index: index,
+        paragraph_index: paragraphIndex,
+        host_paragraph_index: paragraphIndex,
+        host_raw_start_utf16: 0,
+        host_raw_end_utf16: raw.length,
+        host_paragraph_raw_sha256: rawHash,
+        raw_fragment_sha256: rawHash,
+        type_id: `paper_${String(node.kind || "unknown")}`,
+        role_name: paperRoleName(node),
+        confidence: Number(node.confidence || 0),
+        binding_status: "confirmed",
+        recommended_action: "verify_host_range",
+        review_level: Number(node.confidence || 0) < 0.85 ? "review" : "confirmed",
+        preview_eligible: true
+      });
+    }
+    log("INFO", "paper.preview.binding.completed", "论文识别结果已绑定到 WPS 文档范围", {
+      ...contextDetails(requestContext),
+      node_count: nodes.length,
+      preview_eligible_count: items.length,
+      unresolved_count: unresolved
+    });
+    return { items, unresolved };
+  }
+
+  async function runPaperPreview(requestContext, documentContext) {
+    const totalStartedAt = Date.now();
+    const sourcePath = documentContext.path;
+    let stage = "paper_comments_clear";
+    try {
+      await clearPreviewComments({ silent: true, requestContext, domain: "paper" });
+      writeState({ status: "RUNNING", stage: "paper_recognition", message: "正在识别论文结构…", error_code: "" });
+      stage = "paper_recognition";
+      const analysis = await api(
+        "/v1/paper/analyze",
+        { source_path: sourcePath, template_id: requestContext.paper_template_id },
+        undefined,
+        requestContext
+      );
+      writeState({ status: "RUNNING", stage: "paper_host_snapshot", message: "论文识别完成，正在验证当前文档位置…" });
+      stage = "paper_host_snapshot";
+      const hostSnapshot = await buildHostSnapshot(requestContext);
+      const binding = await bindPaperAnalysis(analysis, hostSnapshot, requestContext);
+      stage = "paper_comments";
+      const applied = await applyPreviewComments(
+        binding.items,
+        hostSnapshot.document_identity,
+        requestContext,
+        { domain: "paper" }
+      );
+      const paperSummary = {
+        template_id: String(analysis.template_id || requestContext.paper_template_id || ""),
+        template_version: String(analysis.template_version || ""),
+        paragraph_count: Number(analysis.paragraph_count || 0),
+        heading_count: Number(analysis.heading_count || 0),
+        node_count: Array.isArray(analysis.nodes) ? analysis.nodes.length : 0,
+        warning_codes: Array.isArray(analysis.warning_codes) ? analysis.warning_codes : [],
+        unresolved_count: binding.unresolved
+      };
+      const paperRows = binding.items.map((item) => ({
+        role_name: item.role_name,
+        level: Number.isInteger((analysis.nodes[item.block_index] || {}).level)
+          ? analysis.nodes[item.block_index].level
+          : null,
+        confidence: item.confidence,
+        binding_status: item.binding_status,
+        review_level: item.review_level
+      }));
+      writeState({
+        status: "PASS",
+        stage: "paper_preview_completed",
+        message: `论文预览完成：识别 ${paperSummary.node_count} 项；批注 ${applied} 项。`,
+        paper_analysis: paperSummary,
+        paper_rows: paperRows,
+        paper_preview_comment_count: applied,
+        document_identity: hostSnapshot.document_identity,
+        document_name: activeDocumentName(),
+        error_code: ""
+      });
+      log("INFO", "paper.preview.completed", "论文预览完成", {
+        ...contextDetails(requestContext),
+        node_count: paperSummary.node_count,
+        preview_comment_count: applied,
+        unresolved_count: binding.unresolved,
+        total_duration_ms: Date.now() - totalStartedAt
+      });
+    } catch (error) {
+      const errorCode = stableErrorCode(error, "PAPER_PREVIEW_FAILED");
+      log("ERROR", `paper.${stage}.failed`, "论文预览阶段失败", {
+        ...contextDetails(requestContext), stage, error_code: errorCode,
+        error_type: error && error.name ? error.name : "Error",
+        total_duration_ms: Date.now() - totalStartedAt
+      });
+      throw new Error(errorCode);
+    }
+  }
+
+  async function clearPaperPreview(requestContext) {
+    const deleted = await clearPreviewComments({
+      silent: false,
+      requestContext,
+      domain: "paper"
+    });
+    writeState({
+      status: "PASS",
+      stage: "paper_preview_cleared",
+      message: `论文预览已清除：删除 ${deleted} 条论文批注。`,
+      paper_analysis: null,
+      paper_rows: [],
+      paper_preview_comment_count: 0,
+      error_code: ""
+    });
+  }
+
   async function clearPreview(requestContext) {
     const startedAt = Date.now();
     log("INFO", "preview.clear.start", "开始清除预览", contextDetails(requestContext));
@@ -2247,6 +2423,9 @@
       ...contextDetails(requestContext), command, source_format: sourceFormat,
       target_format: "docx", duration_ms: Date.now() - startedAt
     });
+    if (sourceFormat !== "docx" && String(command || "").startsWith("paper_")) {
+      throw new Error("WPS_DOCUMENT_NOT_DOCX");
+    }
     if (sourceFormat === "docx") {
       return {
         path: sourcePath,
@@ -2740,6 +2919,106 @@
     }
   }
 
+  async function runPaperApply(requestContext, documentContext) {
+    const totalStartedAt = Date.now();
+    const document = activeDocument();
+    const sourcePath = documentContext.sourcePath;
+    const targetPath = documentContext.targetPath;
+    let operationId = "";
+    let committed = false;
+    let bridgeDocument = null;
+    let bridgePath = "";
+    let stage = "paper_comments_clear";
+    try {
+      log("INFO", "paper.apply.start", "论文排版开始", contextDetails(requestContext));
+      await clearPreviewComments({ silent: true, requestContext, domain: "paper" });
+      stage = "paper_prepare";
+      writeState({ status: "RUNNING", stage, message: "正在生成论文排版临时文档…", error_code: "" });
+      const prepared = await api(
+        "/v1/paper/prepare",
+        {
+          source_path: sourcePath,
+          template_id: requestContext.paper_template_id
+        },
+        undefined,
+        requestContext
+      );
+      operationId = prepared.operation_id;
+      bridgeDocument = document;
+      bridgePath = formatBridgePath(sourcePath, operationId);
+      await saveFormatBridge(bridgeDocument, bridgePath, requestContext);
+      stage = "commit";
+      writeState({ status: "RUNNING", stage, message: "论文排版结果已生成，正在安全替换当前文档…", operation_id: operationId, error_code: "" });
+      await api("/v1/format/commit", { operation_id: operationId }, undefined, requestContext);
+      committed = true;
+      stage = "document_reopen";
+      try {
+        app.Documents.Open(targetPath);
+      } catch (error) {
+        log("ERROR", "paper.document.open.failed", "论文排版后文档重新打开失败", {
+          ...contextDetails(requestContext), error_code: "WPS_DOCUMENT_OPEN_FAILED",
+          error_type: error && error.name ? error.name : "Error"
+        });
+        throw new Error("WPS_DOCUMENT_OPEN_FAILED");
+      }
+      await waitForActiveDocument(targetPath, requestContext, "paper_reopen");
+      stage = "bridge_cleanup";
+      cleanupFormatBridge(bridgeDocument, bridgePath, requestContext);
+      bridgeDocument = null;
+      bridgePath = "";
+      stage = "finalize";
+      await api("/v1/format/finalize", { operation_id: operationId }, undefined, requestContext);
+      operationId = "";
+      committed = false;
+      const documentIdentity = await currentDocumentPathHash();
+      const warnings = Array.isArray(prepared.compatibility_warnings)
+        ? prepared.compatibility_warnings
+        : [];
+      writeState({
+        status: "PASS",
+        stage: "paper_apply_completed",
+        message: `论文排版完成：${prepared.paragraph_count || 0} 个段落，${prepared.heading_count || 0} 个标题。`,
+        paper_result: prepared,
+        compatibility_warnings: warnings,
+        paper_analysis: null,
+        paper_rows: [],
+        paper_preview_comment_count: 0,
+        document_identity: documentIdentity,
+        document_name: activeDocumentName(),
+        error_code: "",
+        operation_id: ""
+      });
+      log("INFO", "paper.apply.completed", "论文排版完成", {
+        ...contextDetails(requestContext),
+        paragraph_count: Number(prepared.paragraph_count || 0),
+        heading_count: Number(prepared.heading_count || 0),
+        compatibility_warnings: warnings.length,
+        total_duration_ms: Date.now() - totalStartedAt
+      });
+    } catch (error) {
+      const code = stableErrorCode(error, "PAPER_APPLY_FAILED");
+      log("ERROR", `paper.${stage}.failed`, "论文排版阶段失败", {
+        ...contextDetails(requestContext), stage, error_code: code,
+        error_type: error && error.name ? error.name : "Error",
+        total_duration_ms: Date.now() - totalStartedAt
+      });
+      try {
+        await recoverFormat(
+          operationId,
+          sourcePath,
+          targetPath,
+          committed,
+          bridgeDocument,
+          bridgePath,
+          requestContext
+        );
+      } catch (recoveryError) {
+        throw new Error(stableErrorCode(recoveryError, "WPS_FORMAT_RECOVERY_REQUIRED"));
+      }
+      throw new Error(code);
+    }
+  }
+
   async function runHealth(requestContext) {
     const result = await api("/v1/health", null, "GET", requestContext);
     writeState({ status: "PASS", stage: "health", message: `本地服务正常；DocxTool ${result.docxtool_version}`, health: result, error_code: "" });
@@ -2778,7 +3057,7 @@
     try {
       if (!forceStatusBarVisible(name, requestContext)) throw new Error("WPS_STATUS_BAR_ENABLE_FAILED");
       let documentContext = null;
-      if (name === "preview" || name === "apply" || name === "inspect_letterhead" || name === "add_letterhead") {
+      if (name === "preview" || name === "apply" || name === "inspect_letterhead" || name === "add_letterhead" || name === "paper_preview" || name === "paper_apply" || name === "paper_clear_preview") {
         try {
           const formatScope = name === "apply"
             ? await resolvePreFormatPageScope(requestContext.format_scope, requestContext)
@@ -2791,11 +3070,15 @@
             ? "format"
             : (name === "inspect_letterhead" || name === "add_letterhead")
               ? "letterhead"
+              : name.startsWith("paper_")
+                ? "paper"
               : "preview";
           const failureMessage = name === "apply"
             ? "一键排版失败"
             : (name === "inspect_letterhead" || name === "add_letterhead")
               ? "版头操作失败"
+              : name.startsWith("paper_")
+                ? "论文排版失败"
               : "预览排版失败";
           log("ERROR", `${eventPrefix}.preflight.failed`, "功能执行前文档准备失败", {
             ...contextDetails(requestContext), command: name,
@@ -2816,6 +3099,9 @@
       if (name === "panel_ready") await runPanelReady(requestContext);
       else if (name === "preview") await runPreview(requestContext, documentContext);
       else if (name === "apply") await runFormat(requestContext, documentContext);
+      else if (name === "paper_preview") await runPaperPreview(requestContext, documentContext);
+      else if (name === "paper_apply") await runPaperApply(requestContext, documentContext);
+      else if (name === "paper_clear_preview") await clearPaperPreview(requestContext);
       else if (name === "inspect_letterhead") await runInspectLetterhead(requestContext, documentContext);
       else if (name === "add_letterhead") await runAddLetterhead(requestContext, documentContext);
       else if (name === "clear_preview") await clearPreview(requestContext);
@@ -2911,7 +3197,7 @@
       throw new Error("WPS_REQUEST_COMMAND_MISSING");
     }
     let authorization = null;
-    if (command.command === "apply") {
+    if (command.command === "apply" || command.command === "paper_apply") {
       authorization = command.authorization;
       if (!authorization || authorization.request_id !== command.request_id) {
         log("ERROR", "host.bridge.command.authorization_invalid", "一键排版命令缺少有效公网授权", {
@@ -2928,6 +3214,15 @@
         throw new Error("WPS_APPLY_CONFIG_VERSION_REQUIRED");
       }
     }
+    if (command.command === "paper_preview" || command.command === "paper_apply") {
+      if (typeof command.paper_template_id !== "string" || !command.paper_template_id.trim()) {
+        log("ERROR", "host.bridge.command.paper_template_missing", "论文命令缺少模板编号", {
+          request_id: command.request_id, command: command.command,
+          error_code: "PAPER_TEMPLATE_REQUIRED"
+        });
+        throw new Error("PAPER_TEMPLATE_REQUIRED");
+      }
+    }
     if (command.request_id === lastRequestId) {
       log("ERROR", "host.bridge.command.duplicate", "通信桥返回了重复命令", {
         request_id: command.request_id, command: command.command,
@@ -2942,6 +3237,7 @@
       config_version: authorization ? authorization.config_version : "",
       format_scope: command.format_scope || null,
       format_config: command.format_config || null,
+      paper_template_id: command.paper_template_id || "",
       letterhead: command.letterhead || null
     });
     lastRequestId = command.request_id;

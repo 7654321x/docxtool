@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.8.4 - 2026-08-25
+
+- Added the independent `apps/paper/` thesis-formatting domain and WPS TaskPane / Control integration, with shared transaction and preview plumbing.
+- Preserved unknown paper-content nodes in the paper model instead of flattening them into body text, so diagnostics stay visible.
+- Kept the paper technical design aligned with the `apps/paper/` and `apps/reader/` parallel module layout.
+
 ## 5.8.3 - 2026-08-23
 
 - Completed the main-title lifecycle for title-continuation starts, so any completed title block remains closed to later main-title or continuation candidates.

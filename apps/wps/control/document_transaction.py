@@ -13,12 +13,12 @@ import os
 from pathlib import Path
 import shutil
 import threading
-from typing import Dict, Optional
+from typing import Callable, Dict, Optional
 import uuid
 
 from .add_letterhead import add_letterhead_to_document
-from .format_current_document import format_current_document
-from .logging_adapter import file_identity, log_event
+from .format_current_document import FormatResult, format_current_document
+from .logging_adapter import document_log_context, file_identity, log_event
 from .transactions.models import DocumentTransactionError, FormatOperation, sha256_file
 
 
@@ -91,6 +91,7 @@ class DocumentTransactionManager:
         if command not in {
             "preview",
             "apply",
+            "paper_apply",
             "inspect_letterhead",
             "add_letterhead",
         }:
@@ -568,6 +569,205 @@ class DocumentTransactionManager:
         with self._lock:
             self._preparing = False
 
+    def _prepare_document(
+        self,
+        source_path: str,
+        renderer: Callable[[Path, Path, str, dict], object],
+        *,
+        command: str,
+        request_id: str = "",
+        host_snapshot: Optional[dict] = None,
+        selected_host_paragraph_indexes: Optional[list[int]] = None,
+    ) -> FormatOperation:
+        """Prepare one replace-mode document through an explicit renderer."""
+        if command not in {"apply", "paper_apply"}:
+            raise DocumentTransactionError("WPS_TRANSACTION_COMMAND_INVALID")
+        source = Path(source_path).expanduser().resolve()
+        if source.suffix.lower() != ".docx" or not source.is_file():
+            log_event(
+                "ERROR", "transaction", "prepare.input.invalid",
+                "WPS 排版事务源文件无效",
+                {"request_id": request_id, "error_code": "INVALID_DOCX_INPUT"},
+            )
+            raise DocumentTransactionError("INVALID_DOCX_INPUT")
+        self._claim_prepare(request_id)
+        operation_id = uuid.uuid4().hex
+        temporary = source.with_name(
+            f".{source.stem}.docxtool-{operation_id[:12]}.docx"
+        )
+        backup = source.with_name(
+            f".{source.stem}.docxtool-backup-{operation_id[:12]}.docx"
+        )
+        try:
+            if temporary.exists() or backup.exists():
+                log_event(
+                    "ERROR", "transaction", "prepare.path_collision",
+                    "WPS 排版事务临时路径已存在",
+                    {
+                        "operation_id_short": operation_id[:12],
+                        "request_id": request_id,
+                        "error_code": "WPS_TRANSACTION_PATH_COLLISION",
+                    },
+                )
+                raise DocumentTransactionError("WPS_TRANSACTION_PATH_COLLISION")
+            log_event(
+                "DEBUG", "transaction", "prepare.source_hash.start",
+                "开始记录排版前源文件状态",
+                {"operation_id_short": operation_id[:12], "request_id": request_id},
+            )
+            try:
+                source_hash = sha256_file(source)
+            except OSError as exc:
+                log_event(
+                    "ERROR", "transaction", "prepare.source_hash.failed",
+                    "排版前源文件状态读取失败",
+                    {
+                        "operation_id_short": operation_id[:12],
+                        "request_id": request_id,
+                        "error_code": "WPS_TRANSACTION_SOURCE_HASH_FAILED",
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                raise DocumentTransactionError(
+                    "WPS_TRANSACTION_SOURCE_HASH_FAILED"
+                ) from exc
+            log_event(
+                "DEBUG", "transaction", "prepare.source_hash.completed",
+                "排版前源文件状态已记录",
+                {"operation_id_short": operation_id[:12], "request_id": request_id},
+            )
+            log_event(
+                "INFO", "transaction", "prepare.start",
+                "开始生成 WPS 排版临时文档",
+                {
+                    "operation_id_short": operation_id[:12],
+                    "request_id": request_id,
+                    "file_id": file_identity(source),
+                    "command": command,
+                },
+            )
+            scope_arguments = {}
+            if selected_host_paragraph_indexes is not None:
+                scope_arguments = {
+                    "host_snapshot": host_snapshot,
+                    "selected_host_paragraph_indexes": selected_host_paragraph_indexes,
+                }
+            try:
+                result = renderer(source, temporary, operation_id, scope_arguments)
+            except Exception as exc:
+                temporary.unlink(missing_ok=True)
+                log_event(
+                    "ERROR", "transaction", "prepare.failed",
+                    "WPS 排版临时文档生成失败",
+                    {
+                        "operation_id_short": operation_id[:12],
+                        "request_id": request_id,
+                        "stage": "temporary_format",
+                        "file_id": file_identity(source),
+                        "command": command,
+                        "error_code": _error_code(exc, "WPS_FORMAT_PREPARE_FAILED"),
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                raise
+            if not temporary.is_file():
+                raise DocumentTransactionError("WPS_TRANSACTION_OUTPUT_MISSING")
+            try:
+                temporary_hash = sha256_file(temporary)
+            except OSError as exc:
+                temporary.unlink(missing_ok=True)
+                log_event(
+                    "ERROR", "transaction", "prepare.output_hash.failed",
+                    "排版临时文档状态读取失败",
+                    {
+                        "operation_id_short": operation_id[:12],
+                        "request_id": request_id,
+                        "error_code": "WPS_TRANSACTION_OUTPUT_HASH_FAILED",
+                        "error_type": type(exc).__name__,
+                    },
+                )
+                raise DocumentTransactionError(
+                    "WPS_TRANSACTION_OUTPUT_HASH_FAILED"
+                ) from exc
+            if sha256_file(source) != source_hash:
+                temporary.unlink(missing_ok=True)
+                log_event(
+                    "ERROR", "transaction", "prepare.source_changed",
+                    "生成临时文档期间源文件发生变化",
+                    {
+                        "operation_id_short": operation_id[:12],
+                        "request_id": request_id,
+                        "error_code": "DOCUMENT_CHANGED",
+                    },
+                )
+                raise DocumentTransactionError("DOCUMENT_CHANGED")
+            operation = FormatOperation(
+                operation_id=operation_id,
+                source_path=source,
+                target_path=source,
+                source_sha256=source_hash,
+                temporary_sha256=temporary_hash,
+                temporary_path=temporary,
+                backup_path=backup,
+                format_result=result,
+                request_id=request_id,
+                command=command,
+            )
+            with self._lock:
+                try:
+                    self._write_journal(operation)
+                except DocumentTransactionError:
+                    temporary.unlink(missing_ok=True)
+                    raise
+                self._operations[operation_id] = operation
+            result_log_file = getattr(getattr(result, "log_path", None), "name", "")
+            log_event(
+                "INFO", "transaction", "prepare.completed",
+                "WPS 排版临时文档已生成，等待宿主关闭原文档",
+                {
+                    "operation_id_short": operation_id[:12],
+                    "request_id": request_id,
+                    "file_id": file_identity(source),
+                    "command": command,
+                    "log_file": result_log_file,
+                },
+            )
+            return operation
+        finally:
+            self._release_prepare()
+
+    def _render_paper(
+        self,
+        source: Path,
+        temporary: Path,
+        operation_id: str,
+        template_id: str,
+        request_id: str,
+    ) -> FormatResult:
+        from apps.paper import PaperService
+
+        with document_log_context(
+            source, self.log_dir, operation_id, request_id
+        ) as log_path:
+            result = PaperService().format(source, temporary, template_id)
+        warnings = result.get("warnings", [])
+        if not isinstance(warnings, list):
+            warnings = []
+        paragraph_count = int(result.get("paragraph_count", 0))
+        heading_count = int(result.get("heading_count", 0))
+        return FormatResult(
+            output_path=temporary,
+            log_path=Path(log_path),
+            document_mode="PAPER",
+            paragraph_count=paragraph_count,
+            heading_count=heading_count,
+            body_count=max(0, paragraph_count - heading_count),
+            export_stats={
+                "compatibility_warnings": [str(item) for item in warnings],
+                "paper_template_id": template_id,
+            },
+        )
+
     def reserve_upgrade(
         self, source_path: str, *, command: str, request_id: str = ""
     ) -> FormatOperation:
@@ -862,118 +1062,51 @@ class DocumentTransactionManager:
         host_snapshot: Optional[dict] = None,
         selected_host_paragraph_indexes: Optional[list[int]] = None,
     ) -> FormatOperation:
-        source = Path(source_path).expanduser().resolve()
-        if source.suffix.lower() != ".docx" or not source.is_file():
-            log_event(
-                "ERROR", "transaction", "prepare.input.invalid",
-                "WPS 排版事务源文件无效",
-                {"request_id": request_id, "error_code": "INVALID_DOCX_INPUT"},
+        def render(source_file, target_file, operation_id, scope_arguments):
+            return format_current_document(
+                str(source_file),
+                str(target_file),
+                operation_id=operation_id,
+                log_dir=self.log_dir,
+                format_config=format_config,
+                request_id=request_id,
+                **scope_arguments,
             )
-            raise DocumentTransactionError("INVALID_DOCX_INPUT")
-        self._claim_prepare(request_id)
-        operation_id = uuid.uuid4().hex
-        temporary = source.with_name(f".{source.stem}.docxtool-{operation_id[:12]}.docx")
-        backup = source.with_name(f".{source.stem}.docxtool-backup-{operation_id[:12]}.docx")
-        try:
-            if temporary.exists() or backup.exists():
-                log_event(
-                    "ERROR", "transaction", "prepare.path_collision",
-                    "WPS 排版事务临时路径已存在",
-                    {
-                        "operation_id_short": operation_id[:12],
-                        "request_id": request_id,
-                        "error_code": "WPS_TRANSACTION_PATH_COLLISION",
-                    },
-                )
-                raise DocumentTransactionError("WPS_TRANSACTION_PATH_COLLISION")
-            log_event(
-                "DEBUG", "transaction", "prepare.source_hash.start",
-                "开始记录排版前源文件状态",
-                {"operation_id_short": operation_id[:12], "request_id": request_id},
+
+        return self._prepare_document(
+            source_path,
+            render,
+            command="apply",
+            request_id=request_id,
+            host_snapshot=host_snapshot,
+            selected_host_paragraph_indexes=selected_host_paragraph_indexes,
+        )
+
+    def prepare_paper(
+        self,
+        source_path: str,
+        template_id: str,
+        *,
+        request_id: str = "",
+    ) -> FormatOperation:
+        if not isinstance(template_id, str) or not template_id.strip():
+            raise DocumentTransactionError("PAPER_TEMPLATE_REQUIRED")
+
+        def render(source_file, target_file, operation_id, _scope_arguments):
+            return self._render_paper(
+                source_file,
+                target_file,
+                operation_id,
+                template_id.strip(),
+                request_id,
             )
-            try:
-                source_hash = sha256_file(source)
-            except OSError as exc:
-                log_event(
-                    "ERROR", "transaction", "prepare.source_hash.failed",
-                    "排版前源文件状态读取失败",
-                    {
-                        "operation_id_short": operation_id[:12],
-                        "request_id": request_id,
-                        "error_code": "WPS_TRANSACTION_SOURCE_HASH_FAILED",
-                        "error_type": type(exc).__name__,
-                    },
-                )
-                raise DocumentTransactionError(
-                    "WPS_TRANSACTION_SOURCE_HASH_FAILED"
-                ) from exc
-            log_event(
-                "DEBUG", "transaction", "prepare.source_hash.completed",
-                "排版前源文件状态已记录",
-                {"operation_id_short": operation_id[:12], "request_id": request_id},
-            )
-            log_event("INFO", "transaction", "prepare.start", "开始生成 WPS 排版临时文档", {"operation_id_short": operation_id[:12], "request_id": request_id, "file_id": file_identity(source)})
-            try:
-                scope_arguments = {}
-                if selected_host_paragraph_indexes is not None:
-                    scope_arguments = {
-                        "host_snapshot": host_snapshot,
-                        "selected_host_paragraph_indexes": selected_host_paragraph_indexes,
-                    }
-                result = format_current_document(
-                    str(source),
-                    str(temporary),
-                    operation_id=operation_id,
-                    log_dir=self.log_dir,
-                    format_config=format_config,
-                    request_id=request_id,
-                    **scope_arguments,
-                )
-            except Exception as exc:
-                temporary.unlink(missing_ok=True)
-                log_event("ERROR", "transaction", "prepare.failed", "WPS 排版临时文档生成失败", {"operation_id_short": operation_id[:12], "request_id": request_id, "stage": "temporary_format", "file_id": file_identity(source), "error_code": _error_code(exc, "WPS_FORMAT_PREPARE_FAILED"), "error_type": type(exc).__name__})
-                raise
-            try:
-                temporary_hash = sha256_file(temporary)
-            except OSError as exc:
-                temporary.unlink(missing_ok=True)
-                log_event(
-                    "ERROR", "transaction", "prepare.output_hash.failed",
-                    "排版临时文档状态读取失败",
-                    {
-                        "operation_id_short": operation_id[:12],
-                        "request_id": request_id,
-                        "error_code": "WPS_TRANSACTION_OUTPUT_HASH_FAILED",
-                        "error_type": type(exc).__name__,
-                    },
-                )
-                raise DocumentTransactionError(
-                    "WPS_TRANSACTION_OUTPUT_HASH_FAILED"
-                ) from exc
-            if sha256_file(source) != source_hash:
-                temporary.unlink(missing_ok=True)
-                log_event(
-                    "ERROR", "transaction", "prepare.source_changed",
-                    "生成临时文档期间源文件发生变化",
-                    {
-                        "operation_id_short": operation_id[:12],
-                        "request_id": request_id,
-                        "error_code": "DOCUMENT_CHANGED",
-                    },
-                )
-                raise DocumentTransactionError("DOCUMENT_CHANGED")
-            operation = FormatOperation(operation_id=operation_id, source_path=source, target_path=source, source_sha256=source_hash, temporary_sha256=temporary_hash, temporary_path=temporary, backup_path=backup, format_result=result, request_id=request_id, command="apply")
-            with self._lock:
-                try:
-                    self._write_journal(operation)
-                except DocumentTransactionError:
-                    temporary.unlink(missing_ok=True)
-                    raise
-                self._operations[operation_id] = operation
-            log_event("INFO", "transaction", "prepare.completed", "WPS 排版临时文档已生成，等待宿主关闭原文档", {"operation_id_short": operation_id[:12], "request_id": request_id, "file_id": file_identity(source), "log_file": result.log_path.name})
-            return operation
-        finally:
-            self._release_prepare()
+
+        return self._prepare_document(
+            source_path,
+            render,
+            command="paper_apply",
+            request_id=request_id,
+        )
 
     def prepare_letterhead(
         self,

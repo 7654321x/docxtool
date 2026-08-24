@@ -44,6 +44,16 @@
     WPS_APPLY_AUTHORIZATION_REQUIRED: "本次排版授权已失效，请重新点击一键排版。",
     WPS_APPLY_AUTHORIZATION_INVALID: "本次排版授权已失效，请重新点击一键排版。",
     WPS_APPLY_AUTHORIZATION_CONSUMED: "本次排版授权已使用，请重新点击一键排版。",
+    PAPER_TEMPLATE_REQUIRED: "请选择论文排版模板。",
+    PAPER_TEMPLATE_INVALID: "论文排版模板无效，请刷新模板列表后重试。",
+    PAPER_TEMPLATE_NOT_FOUND: "未找到可用论文排版模板，请检查本地服务。",
+    PAPER_TEMPLATE_RESPONSE_INVALID: "论文模板响应异常，请关闭 WPS 后重新打开。",
+    PAPER_DOCUMENT_EMPTY: "论文文档没有可处理内容。",
+    PAPER_HEADING_NOT_FOUND: "未识别到论文标题结构，请检查文档内容或选择其他模板。",
+    WPS_PAPER_UI_UNAVAILABLE: "论文页面加载失败，请关闭 WPS 后重新打开。",
+    PAPER_PREVIEW_FAILED: "论文格式预览失败，请检查文档后重试。",
+    PAPER_APPLY_FAILED: "论文排版失败，原文未被修改，请稍后重试。",
+    PAPER_FIELDS_DEFERRED_TO_WPS: "目录等字段将在 WPS 重新打开文档后更新。",
     WPS_FORMAT_RECOVERY_REQUIRED: "文档恢复未完成，请关闭 WPS 后重新打开，并检查原文档是否正常。",
     WPS_LETTERHEAD_MARK_REQUIRED: "请输入发文机关标志。",
     WPS_LETTERHEAD_DOCUMENT_NUMBER_INVALID: "发文字号格式应为：机关代字〔四位年份〕顺序号号。",
@@ -63,6 +73,7 @@
     if (code.startsWith("WPS_READER_") || code.startsWith("READER_")) {
       return "本地阅读服务异常，请关闭 WPS 后重新打开。";
     }
+    if (code.startsWith("PAPER_")) return "论文排版服务异常，请关闭 WPS 后重新打开。";
     return "本地服务异常，请关闭 WPS 后重新打开。";
   }
 

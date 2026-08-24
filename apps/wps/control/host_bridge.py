@@ -12,6 +12,9 @@ ALLOWED_COMMANDS = frozenset(
     {
         "preview",
         "apply",
+        "paper_preview",
+        "paper_apply",
+        "paper_clear_preview",
         "clear_preview",
         "health",
         "panel_ready",
@@ -123,6 +126,7 @@ class HostBridge:
         format_scope: Optional[Dict[str, Any]] = None,
         letterhead: Optional[Dict[str, Any]] = None,
         format_config: Optional[Dict[str, Any]] = None,
+        paper_template_id: Optional[str] = None,
     ) -> Dict[str, Any]:
         request = self._required_text(
             request_id, "WPS_REQUEST_ID_MISSING", maximum=160
@@ -135,7 +139,7 @@ class HostBridge:
         )
         if command_name not in ALLOWED_COMMANDS:
             raise HostBridgeError("WPS_REQUEST_COMMAND_INVALID")
-        if command_name == "apply":
+        if command_name in {"apply", "paper_apply"}:
             if not isinstance(authorization, dict):
                 raise HostBridgeError("WPS_APPLY_AUTHORIZATION_REQUIRED")
             if authorization.get("request_id") != request:
@@ -175,6 +179,15 @@ class HostBridge:
             if command_name not in {"preview", "apply"} or not isinstance(format_config, dict):
                 raise HostBridgeError("WPS_FORMAT_CONFIG_INVALID")
             resolved_format_config = deepcopy(format_config)
+        resolved_paper_template_id = None
+        if command_name in {"paper_preview", "paper_apply"}:
+            if not isinstance(paper_template_id, str):
+                raise HostBridgeError("PAPER_TEMPLATE_REQUIRED")
+            resolved_paper_template_id = paper_template_id.strip()
+            if not resolved_paper_template_id or len(resolved_paper_template_id) > 64:
+                raise HostBridgeError("PAPER_TEMPLATE_INVALID")
+        elif paper_template_id is not None:
+            raise HostBridgeError("PAPER_TEMPLATE_INVALID")
         with self._condition:
             self._require_open()
             self._require_generation(host_generation)
@@ -191,7 +204,7 @@ class HostBridge:
                 "command_sequence": self._command_sequence,
                 "host_generation": self._host_generation,
             }
-            if command_name == "apply":
+            if command_name in {"apply", "paper_apply"}:
                 self._command["authorization"] = {
                     "request_id": request,
                     "config_version": authorization["config_version"],
@@ -202,6 +215,8 @@ class HostBridge:
                 self._command["letterhead"] = resolved_letterhead
             if resolved_format_config is not None:
                 self._command["format_config"] = resolved_format_config
+            if resolved_paper_template_id is not None:
+                self._command["paper_template_id"] = resolved_paper_template_id
             self._command_delivered = False
             self._state_revision += 1
             self._condition.notify_all()

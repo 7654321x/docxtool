@@ -4,6 +4,7 @@
 <meta charset="utf-8">
 <title>DocxTool</title>
 <link rel="stylesheet" href="./reader/reader.css?v=3">
+<link rel="stylesheet" href="./paper/paper.css?v=1">
 <style>
   html,body{height:100%;max-width:100%;overflow:hidden}
   body{display:flex;flex-direction:column;width:100%;max-width:422px;font:14px/1.55 system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;color:#1c2b36;background:#edf3f0}
@@ -13,7 +14,7 @@
   main{flex:1 1 auto;min-height:0;overflow-y:auto;box-sizing:border-box;padding:0 12px 14px}.panel{border:1px solid #e2e9e5;border-radius:13px;padding:12px;margin:9px 0;background:#fff;box-shadow:0 2px 8px rgba(38,71,57,.055)}
   button{font:inherit;cursor:pointer;min-height:34px;padding:7px 10px;margin:3px;border:1px solid #cbd5d1;border-radius:8px;background:#fff;color:#24333d}button:hover{border-color:#4d9b7c;background:#f5faf7}button:active{transform:translateY(1px)}button:disabled{cursor:default;opacity:.5}button.primary{background:#247b63;color:#fff;border-color:#247b63}button.primary:hover{background:#1d6c55}.icon-button{display:grid;place-items:center;width:36px;height:36px;min-height:36px;padding:0;margin:0;border-radius:50%;background:#fff;border-color:#e0e8e3;color:#24333d;box-shadow:0 1px 5px rgba(38,71,57,.08)}
   .panel-title,.section-heading{display:flex;align-items:center;gap:8px;margin:0 0 10px;font-weight:760;font-size:16px}.section-heading .icon{color:#2e7f69}.icon{width:20px;height:20px;display:inline-block;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}.icon.small{width:16px;height:16px}
-  .mode-tabs{display:grid;grid-template-columns:1fr 1fr;gap:0;padding:0;overflow:hidden;background:#f5f7f6;border-color:#d6dfda}.mode-tabs button{display:flex;align-items:center;justify-content:center;gap:4px;margin:0;border:0;border-radius:9px;min-height:38px;background:transparent;font-size:16px}.mode-tabs button.primary{background:#247b63}
+  .mode-tabs{display:grid;grid-template-columns:1fr 1fr 1fr;gap:0;padding:0;overflow:hidden;background:#f5f7f6;border-color:#d6dfda}.mode-tabs button{display:flex;align-items:center;justify-content:center;gap:4px;margin:0;border:0;border-radius:9px;min-height:38px;background:transparent;font-size:16px}.mode-tabs button.primary{background:#247b63}
   .scope{display:grid;grid-template-columns:74px 1fr;gap:8px;align-items:center;margin-bottom:8px}.scope select,.scope input{box-sizing:border-box;width:100%;height:34px;border:1px solid #cbd5d1;border-radius:8px;padding:5px 8px;background:#fff;color:#24333d}.scope input:disabled{background:#f3f6f4;color:#8a9690}
   .format-actions{display:grid;grid-template-columns:1fr 1fr;gap:5px}.format-actions button{display:flex;align-items:center;justify-content:center;gap:3px;margin:0}.notification-list{white-space:pre-wrap;overflow-wrap:anywhere;color:#33453d;font-size:13px;line-height:1.65}.reader-tool-button-active{border-color:#247b63;background:#e8f4ee;color:#176448}.meta{font-size:12px;color:#718078}.error{color:#b42318}.warning{color:#996600}.rows{max-height:320px;overflow:auto}.row{padding:9px 0;border-top:1px solid #edf1ee;overflow-wrap:anywhere}.row:first-child{border-top:0}.recognition-meta{margin:-4px 0 8px}.recognition-row-main{display:flex;align-items:center;justify-content:space-between;gap:8px}.recognition-role{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.recognition-row-meta{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex:none;color:#3a9b68}.recognition-pill{display:inline-flex;align-items:center;justify-content:center;min-width:27px;height:22px;padding:0 7px;border-radius:99px;background:#e1f2e8;color:#338b5d;font-weight:700}.recognition-review{display:inline-flex;align-items:center;height:22px;padding:0 7px;border-radius:99px;background:#fff3dc;color:#a36a00;font-size:11px}.recognition-empty{padding:18px 4px;color:#84928b;text-align:center;font-size:12px}.modal-mask{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(18,39,31,.35)}.modal-mask[hidden]{display:none}.modal-card{box-sizing:border-box;width:min(360px,100%);max-height:calc(100vh - 28px);overflow:auto;border-radius:13px;background:#fff;padding:16px;box-shadow:0 14px 36px rgba(28,59,46,.2)}.modal-card h2{margin:0 0 12px;font-size:17px}.form-field{display:block;margin:10px 0}.form-field span{display:block;margin-bottom:4px;color:#33453d}.form-field input,.form-field select{box-sizing:border-box;width:100%;height:36px;border:1px solid #cbd5d1;border-radius:8px;padding:6px 9px;color:#24333d;background:#fff}.modal-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:14px}.modal-note{margin:5px 0 0;color:#718078;font-size:12px}
   @media(max-width:360px){header{padding-left:11px;padding-right:11px}.brand-title{font-size:18px}main{padding-left:8px;padding-right:8px}.panel{padding:10px;margin:7px 0}.panel-title,.section-heading{font-size:15px}.settings-grid{grid-template-columns:1fr}}
@@ -24,6 +25,7 @@
 <main id="content">
   <div class="panel mode-tabs" role="tablist" aria-label="功能模式">
     <button id="format_mode_tab" class="primary" role="tab" aria-selected="true"><svg class="icon small"><use href="./images/taskpane-icons.svg#format"></use></svg>排版</button>
+    <button id="paper_mode_tab" role="tab" aria-selected="false"><svg class="icon small"><use href="./images/taskpane-icons.svg#recognition"></use></svg>论文</button>
     <button id="reader_mode_tab" role="tab" aria-selected="false"><svg class="icon small"><use href="./images/taskpane-icons.svg#reader"></use></svg>阅读</button>
   </div>
   <section id="format_mode">
@@ -38,6 +40,15 @@
   <div id="notifications_panel" class="panel" hidden><h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#status"></use></svg>通知</h2><div id="notifications" class="notification-list" aria-live="polite"></div></div>
   <div class="panel"><h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#recognition"></use></svg>识别结果</h2><div id="summary" class="meta recognition-meta">尚未识别。</div><div id="rows" class="rows"></div></div>
   </div>
+  </section>
+  <section id="paper_mode" hidden>
+    <div class="panel">
+      <h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#recognition"></use></svg>论文排版</h2>
+      <div class="paper-template-row"><label for="paper_template">模板</label><select id="paper_template" aria-label="论文模板"></select></div>
+      <div class="paper-actions"><button id="paper_preview" class="primary">预览论文格式</button><button id="paper_apply" class="primary">应用论文格式</button><button id="paper_clear_preview">清除论文预览</button><button id="paper_refresh_templates">刷新模板</button></div>
+    </div>
+    <div class="panel"><h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#status"></use></svg>执行状态</h2><div id="paper_message" class="meta">请选择论文模板。</div><div id="paper_error" class="error"></div><div id="paper_warnings" class="warning"></div></div>
+    <div class="panel"><h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#recognition"></use></svg>结构摘要</h2><div id="paper_summary" class="meta paper-meta">尚未识别论文结构。</div><div id="paper_rows" class="paper-rows"></div></div>
   </section>
   <section id="reader_mode" hidden>
     <div id="reader_panel" class="panel" hidden>
@@ -81,7 +92,7 @@ fetch("./runtime/config", {cache:"no-store", credentials:"same-origin"}).then(fu
 }).then(function(config){
   window.DocxToolWpsConfig=Object.freeze(config);
   function load(source){return new Promise(function(resolve,reject){var script=document.createElement("script");script.src=source;script.onload=resolve;script.onerror=reject;document.body.appendChild(script);});}
-  return load("./js/user-error-messages.js?v=2").then(function(){if(!window.DocxToolUserErrors) throw new Error("WPS_USER_ERROR_MESSAGES_UNAVAILABLE");return load("./format-config.js?v=2");}).then(function(){return load("./reader/reader-client.js?v=2");}).then(function(){return load("./reader/reader-ui.js?v=8");}).then(function(){return load("./taskpane.js?v=28");});
+  return load("./js/user-error-messages.js?v=2").then(function(){if(!window.DocxToolUserErrors) throw new Error("WPS_USER_ERROR_MESSAGES_UNAVAILABLE");return load("./format-config.js?v=2");}).then(function(){return load("./paper/paper-client.js?v=1");}).then(function(){return load("./paper/paper-ui.js?v=1");}).then(function(){return load("./reader/reader-client.js?v=2");}).then(function(){return load("./reader/reader-ui.js?v=8");}).then(function(){return load("./taskpane.js?v=29");});
 }).catch(function(error){
   document.getElementById("status").textContent="错误";
   document.getElementById("message").textContent="本地服务异常，请关闭 WPS 后重新打开。";

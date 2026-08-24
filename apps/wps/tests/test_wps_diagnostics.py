@@ -566,7 +566,7 @@ def test_wps_request_context_and_preview_safety_contracts_are_present():
     ):
         assert obsolete not in host
         assert obsolete not in taskpane
-    assert host.index("range = await previewRange(document, item)") < host.index("comments.Add(range")
+    assert host.index("range = await previewRange(document, item)") < host.index("comment = comments.Add(")
 
 def test_wps_entry_registers_ribbon_bridges_before_loading_children():
     root = Path(__file__).resolve().parents[1]
