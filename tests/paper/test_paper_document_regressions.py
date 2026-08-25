@@ -14,6 +14,7 @@ from apps.paper.engine.classifier import classify_document
 from apps.paper.engine.config_loader import load_template_config
 from apps.paper.engine.docx_reader import read_docx
 from apps.paper.engine.layout_planner import plan_layout
+from apps.paper.engine.docx_writer import _page_number_rule
 from apps.paper.infra.logging_utils import log_event
 from apps.paper.templates import load_template
 
@@ -154,6 +155,19 @@ def test_xizheng_declares_complete_paper_flow() -> None:
         "参考文献_标题",
     ]
     assert all(step.break_action.value == "分节符_下一页" for step in layout.steps)
+
+
+def test_xizheng_continuation_page_rules_do_not_restart_numbering() -> None:
+    config = load_template("xizheng")
+
+    plans = {rule.start_node: _page_number_rule(rule.page_number_rule) for rule in config.flow_rules}
+
+    assert plans["中文摘要_标题"]["start"] == 1
+    assert plans["中文摘要_标题"]["continue_previous"] is False
+    assert plans["英文摘要_标题"]["continue_previous"] is True
+    assert plans["英文摘要_标题"]["start"] is None
+    assert plans["结论_标题"]["continue_previous"] is True
+    assert plans["参考文献_标题"]["continue_previous"] is True
 
 
 def test_template_loader_keeps_flow_rules_sorted(tmp_path: Path) -> None:

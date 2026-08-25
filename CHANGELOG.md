@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.8.6 - 2026-08-25
+
+- Fixed Xizheng continuation page-number rules so descriptive rules such as “续前节小写罗马” and “续前节阿拉伯” continue the preceding section instead of restarting numbering.
+
 ## 5.8.5 - 2026-08-25
 
 - Fixed paper documents whose top-level table-of-contents content controls were omitted or reordered during analysis.

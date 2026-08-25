@@ -1550,7 +1550,7 @@ def _page_number_rule(rule: str) -> dict[str, object]:
     if "不显示" in text:
         plan["show"] = False
         return plan
-    if text == "续前节" or "沿用" in text:
+    if text.startswith("续前节") or "沿用" in text:
         plan["continue_previous"] = True
     if "正文页码" in text:
         plan["format"] = "decimal"
