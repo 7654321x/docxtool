@@ -53,7 +53,7 @@
     WPS_PAPER_UI_UNAVAILABLE: "论文页面加载失败，请关闭 WPS 后重新打开。",
     PAPER_PREVIEW_FAILED: "论文格式预览失败，请检查文档后重试。",
     PAPER_APPLY_FAILED: "论文排版失败，原文未被修改，请稍后重试。",
-    PAPER_FIELDS_DEFERRED_TO_WPS: "目录等字段将在 WPS 重新打开文档后更新。",
+    PAPER_FIELDS_DEFERRED_TO_WPS: "目录等字段未自动更新，请在 WPS 中手动更新目录。",
     WPS_FORMAT_RECOVERY_REQUIRED: "文档恢复未完成，请关闭 WPS 后重新打开，并检查原文档是否正常。",
     WPS_LETTERHEAD_MARK_REQUIRED: "请输入发文机关标志。",
     WPS_LETTERHEAD_DOCUMENT_NUMBER_INVALID: "发文字号格式应为：机关代字〔四位年份〕顺序号号。",

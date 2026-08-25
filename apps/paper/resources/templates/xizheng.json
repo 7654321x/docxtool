@@ -19,7 +19,14 @@
     "page_number_alignment": "居中",
     "punctuation_fix_enabled": true
   },
-  "flow_rules": [],
+  "flow_rules": [
+    {"order": 10, "module": "目录", "start_node": "目录_总标题", "break_action": "分节符_下一页", "page_number_rule": "不显示"},
+    {"order": 20, "module": "摘要", "start_node": "中文摘要_标题", "break_action": "分节符_下一页", "page_number_rule": "起始1小写罗马"},
+    {"order": 30, "module": "英文摘要", "start_node": "英文摘要_标题", "break_action": "分节符_下一页", "page_number_rule": "续前节小写罗马"},
+    {"order": 40, "module": "正文", "start_node": "一级标题", "break_action": "分节符_下一页", "page_number_rule": "起始1阿拉伯"},
+    {"order": 50, "module": "结论", "start_node": "结论_标题", "break_action": "分节符_下一页", "page_number_rule": "续前节阿拉伯"},
+    {"order": 60, "module": "参考文献", "start_node": "参考文献_标题", "break_action": "分节符_下一页", "page_number_rule": "续前节阿拉伯"}
+  ],
   "heading_rules": [
     {"node": "一级标题", "type_id": "heading1", "level": 1, "pattern": "^第[一二三四五六七八九十百千万\\d]+[章节篇]\\s*", "preserve_numbering": true, "include_in_toc": true, "toc_level": 1},
     {"node": "二级标题", "type_id": "heading2", "level": 2, "pattern": "^[一二三四五六七八九十百千万]+[、.．]\\s*", "preserve_numbering": true, "include_in_toc": true, "toc_level": 2},

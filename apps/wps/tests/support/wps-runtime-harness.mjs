@@ -132,7 +132,17 @@ function makeComments({ failAddAt = 0, failMetadataAt = 0, failDeleteAt = 0 } = 
   };
 }
 
-function makeDocument(rawText, comments, paragraphSpecs = null, pageStarts = null) {
+function makeFieldCollection(updateResult = 0) {
+  return {
+    updateCalls: 0,
+    Update() {
+      this.updateCalls += 1;
+      return updateResult;
+    },
+  };
+}
+
+function makeDocument(rawText, comments, paragraphSpecs = null, pageStarts = null, fieldUpdateResult = 0) {
   const specs = paragraphSpecs || [{ text: rawText, start: 0, end: rawText.length + 1 }];
   const paragraphRanges = specs.map((spec) => {
     const range = makeParagraphRange(spec.text);
@@ -141,12 +151,22 @@ function makeDocument(rawText, comments, paragraphSpecs = null, pageStarts = nul
     return range;
   });
   const paragraphRange = paragraphRanges[0];
+  const mainFields = makeFieldCollection(fieldUpdateResult);
+  const headerFields = makeFieldCollection(fieldUpdateResult);
+  const footerFields = makeFieldCollection(fieldUpdateResult);
+  const headerFooter = (fields) => ({ Range: { Fields: fields } });
+  const section = {
+    Headers: { Item() { return headerFooter(headerFields); } },
+    Footers: { Item() { return headerFooter(footerFields); } },
+  };
   const document = {
     FullName: "C:\\fixtures\\sample.docx",
     Name: "sample.docx",
     Saved: true,
     Tables: { Count: 0 },
     Comments: comments,
+    Fields: mainFields,
+    Sections: { Count: 1, Item() { return section; } },
     Save() {
       this.Saved = true;
     },
@@ -193,11 +213,12 @@ function makeHostHarness({
   convertedRawText = "",
   paragraphSpecs = null,
   pageStarts = null,
+  fieldUpdateResult = 0,
 } = {}) {
   const { storage, values } = makeStorage();
   const comments = makeComments({ failAddAt, failMetadataAt, failDeleteAt });
   const { document, paragraphRange } = makeDocument(
-    rawText, comments, paragraphSpecs, pageStarts,
+    rawText, comments, paragraphSpecs, pageStarts, fieldUpdateResult,
   );
   const logs = [];
   const apiCalls = [];
@@ -277,6 +298,7 @@ function makeHostHarness({
           Shapes: document.Shapes,
           Sections: document.Sections,
           Comments: document.Comments,
+          Fields: document.Fields,
           Paragraphs: document.Paragraphs,
           ActiveWindow: {
             Activate() { activationCalls.push("window"); },
@@ -418,10 +440,11 @@ function makeHostHarness({
     } else if (path === "/v1/paper/prepare") {
       data = {
         operation_id: "paper-operation-test",
+        template_id: body.template_id || "xizheng",
         paragraph_count: 2,
         heading_count: 1,
         body_count: 1,
-        compatibility_warnings: [],
+        compatibility_warnings: ["PAPER_FIELDS_DEFERRED_TO_WPS"],
         log_file: "paper-document.log",
       };
     } else if (path === "/v1/health") {
@@ -841,6 +864,17 @@ function makeTaskpaneHarness(initialState, {
         active_profile_id: data.active_profile_id,
         active_profile: data.active_profile,
       } });
+    }
+    if (path === "/v1/paper/templates") {
+      return response({
+        ok: true,
+        data: {
+          templates: [
+            { template_id: "xizheng", name: "西政格式", version: "1.0" },
+            { template_id: "science_general", name: "理工类通用", version: "1.0" },
+          ],
+        },
+      });
     }
     if (path === "/v1/format/profiles/detail") {
       const data = formatProfileResponse();

@@ -1,5 +1,11 @@
 # Changelog
 
+## 5.8.5 - 2026-08-25
+
+- Fixed paper documents whose top-level table-of-contents content controls were omitted or reordered during analysis.
+- Preserved supported paper node types and added the initial Xizheng paper flow rules without changing the public-document recognition chain.
+- Updated paper field refresh handling in WPS, with a Chinese manual-update warning when the host cannot refresh fields, and strengthened recursive paper-log redaction.
+
 ## 5.8.4 - 2026-08-25
 
 - Added the independent `apps/paper/` thesis-formatting domain and WPS TaskPane / Control integration, with shared transaction and preview plumbing.

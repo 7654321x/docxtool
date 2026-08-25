@@ -135,9 +135,30 @@ def _iter_body_blocks(docx):
     body = docx.element.body
     for child in body.iterchildren():
         if child.tag == qn("w:p"):
-            yield Paragraph(child, docx)
+            yield Paragraph(child, docx), {}
         elif child.tag == qn("w:tbl"):
-            yield Table(child, docx)
+            yield Table(child, docx), {}
+        elif child.tag == qn("w:sdt"):
+            content = child.find(qn("w:sdtContent"))
+            if content is None:
+                continue
+            sdt_pr = child.find(qn("w:sdtPr"))
+            gallery_value = None
+            if sdt_pr is not None:
+                gallery_node = sdt_pr.find(f"./{qn('w:docPartObj')}/{qn('w:docPartGallery')}")
+                if gallery_node is not None:
+                    gallery_value = gallery_node.get(qn("w:val"))
+            container_kind = "toc" if str(gallery_value or "").casefold() == "table of contents" else "sdt"
+            for container_index, nested in enumerate(content.iterchildren()):
+                metadata = {
+                    "container_type": "sdt",
+                    "container_kind": container_kind,
+                    "container_block_index": container_index,
+                }
+                if nested.tag == qn("w:p"):
+                    yield Paragraph(nested, docx), metadata
+                elif nested.tag == qn("w:tbl"):
+                    yield Table(nested, docx), metadata
 
 
 def _footnote_texts(path: Path) -> dict[int, str]:
@@ -194,6 +215,14 @@ def _paragraph_text(paragraph: Paragraph, footnotes: dict[int, str] | None = Non
     return _normalize_footnote_markers("".join(parts).strip()), footnote_ids
 
 
+def _field_instructions(paragraph: Paragraph) -> str:
+    return " ".join(
+        str(value).strip()
+        for value in paragraph._p.xpath(".//w:instrText/text()")
+        if str(value).strip()
+    )
+
+
 def _is_blank_text(text: str) -> bool:
     return not text or not text.strip(" \t\n\r\x0b\x0c\xa0\u200b\u200c\u200d\u200e\u200f\u2060\u2061\u2062\u2063\u2064\u3000\ufeff")
 
@@ -225,6 +254,12 @@ def _infer_type(text: str, style_name: str = "", config: FormatConfig | None = N
     style = style_name.lower()
     if not clean:
         return "body"
+    if "toc 1" in style or "目录 1" in style:
+        return "toc1"
+    if "toc 2" in style or "目录 2" in style:
+        return "toc2"
+    if "toc 3" in style or "目录 3" in style:
+        return "toc3"
     section_key = _section_title_key(clean)
     if section_key in _REAL_CHINESE_ABSTRACT_TITLES:
         return "chinese_abstract"
@@ -366,8 +401,20 @@ def _refine_context_types(paragraphs: list[ParagraphData], config: FormatConfig 
         None,
     )
     if front_index is not None:
+        title_marked = False
         for paragraph in paragraphs[:front_index]:
-            paragraph.type_id = "cover"
+            if paragraph.type_id == "body" and not title_marked:
+                candidate = paragraph.text.strip()
+                if (
+                    len(candidate) >= 6
+                    and _CJK_RE.search(candidate)
+                    and not _COVER_FIELD_RE.search(candidate)
+                    and not _SCHOOL_NAME_RE.search(candidate)
+                ):
+                    paragraph.type_id = "title"
+                    title_marked = True
+            if paragraph.type_id not in {"title", "cover"}:
+                paragraph.type_id = "cover"
         paragraphs[:] = [
             paragraph
             for index, paragraph in enumerate(paragraphs)
@@ -443,18 +490,36 @@ def read_docx(path: str | Path, config: FormatConfig | None = None) -> DocumentD
     footnotes = _footnote_texts(source_path)
     paragraphs: list[ParagraphData] = []
 
-    for index, block in enumerate(_iter_body_blocks(docx), start=1):
+    for index, (block, container_meta) in enumerate(_iter_body_blocks(docx), start=1):
         if isinstance(block, Paragraph):
             text, footnote_ids = _paragraph_text(block, footnotes)
             has_assets = has_relationship_references(block._p)
             style_name = block.style.name if block.style is not None else ""
+            field_instructions = _field_instructions(block)
+            if container_meta.get("container_kind") == "toc":
+                normalized_text = _section_title_key(text)
+                if normalized_text in _REAL_TOC_TITLES:
+                    type_id = "toc"
+                else:
+                    type_id = _infer_type(text, style_name, config)
+                    if not type_id.startswith("toc"):
+                        type_id = "toc1"
+            else:
+                type_id = _infer_type(text, style_name, config)
+            if re.search(r"\bTOC\b", field_instructions, re.IGNORECASE):
+                type_id = "toc_field"
             meta = {
                 "raw_text": text,
                 "style_name": style_name,
                 "source_paragraph_index": index - 1,
                 "cover_original_xml": deepcopy(block._p),
                 "is_blank": _is_blank_text(text),
+                **container_meta,
             }
+            if field_instructions:
+                meta["field_instructions"] = field_instructions
+            if type_id == "toc_field":
+                meta["toc_field"] = True
             if has_assets:
                 meta["original_xml"] = deepcopy(block._p)
                 meta["block_type"] = "paragraph"
@@ -466,7 +531,7 @@ def read_docx(path: str | Path, config: FormatConfig | None = None) -> DocumentD
                 ParagraphData(
                     id=f"p{index}",
                     text=text,
-                    type_id=_infer_type(text, style_name, config),
+                    type_id=type_id,
                     meta=meta,
                 )
             )
@@ -487,7 +552,7 @@ def read_docx(path: str | Path, config: FormatConfig | None = None) -> DocumentD
                     id=f"tbl{index}",
                     text=text,
                     type_id="body",
-                    meta=meta,
+                    meta={**meta, **container_meta},
                 )
             )
 

@@ -544,8 +544,8 @@ apps/wps/tests/paper/
 - 已建立 `tests/paper/test_paper_service.py`，覆盖首期论文服务的模板、识别和输出主链；
 - 论文 WPS 测试目标目录固定为 `apps/wps/tests/paper/`，其路由、宿主批注、事务和
   TaskPane 用例应在正式开放论文功能前补齐；
-- 当前论文接入的 Python 定向测试、JavaScript 语法检查和已有 WPS Host/事务回归需
-  单独报告，不能由“论文页面可加载”推断真实 WPS 排版通过；
+- 当前论文接入的 Python 定向测试、JavaScript 语法检查、WPS Host/事务回归以及
+  真实 DOCX 的结构/完整性回归需单独报告，不能由“论文页面可加载”推断真实 WPS 排版通过；
 - Windows/WPS 实机操作、EXE 构建和真实论文 DOCX 的视觉/分页验收尚未由本文状态
   自动宣告通过，未执行时必须标记 `NOT_RUN`。
 
@@ -557,9 +557,9 @@ apps/wps/tests/paper/
 | --- | --- | --- |
 | 公共事实层 | 设计中 | 已明确接口和事实范围；尚未为了论文单独抽出公共服务接口 |
 | 论文识别链 | 首期骨架已落地 | 已有独立读取、分类、节点构造和来源段落索引；完整论文语义仍需真实样本回归 |
-| 论文规范化和 Renderer | 首期骨架已落地 | 已有 JSON 模板、规范化、布局规划和临时 DOCX 输出；字段更新和完整格式覆盖待验收 |
-| WPS 批注和事务 | 首期接入已落地 | 已接入独立批注标识、`paper_preview`、`paper_apply`、`paper_clear_preview` 和既有事务 |
-| TaskPane 页面 | 首期接入已落地 | 已加入论文页签和模板/预览/应用入口；论文专用 WPS 测试与实机验证待完成 |
+| 论文规范化和 Renderer | 首期骨架已落地 | 已有 JSON 模板、规范化、布局规划和临时 DOCX 输出；真实 WPS 字段刷新仍需宿主验收 |
+| WPS 批注和事务 | 首期接入已落地 | 已接入独立批注标识、`paper_preview`、`paper_apply`、`paper_clear_preview`、字段刷新尝试和既有事务 |
+| TaskPane 页面 | 首期接入已落地 | 已加入论文页签、模板/预览/应用入口和中文兼容性提示；实机验证待完成 |
 | 完整门禁 | 未完成 | WPS 完整脚本、EXE 构建和 REAL_WPS_SMOKE 需在对应 Windows 环境执行 |
 
 ### 阶段一：公共事实层

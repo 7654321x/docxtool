@@ -2254,6 +2254,69 @@
     return Array.isArray(prepared.compatibility_warnings) ? prepared.compatibility_warnings.length : 0;
   }
 
+  function updatePaperFields(document, requestContext) {
+    const details = contextDetails(requestContext);
+    const fieldCollections = [];
+    if (document && document.Fields && typeof document.Fields.Update === "function") {
+      fieldCollections.push(document.Fields);
+    }
+    const sections = document && document.Sections;
+    if (sections && typeof sections.Item === "function") {
+      const sectionCount = Number(sections.Count || 0);
+      for (let sectionIndex = 1; sectionIndex <= sectionCount; sectionIndex += 1) {
+        const section = sections.Item(sectionIndex);
+        for (const collectionName of ["Headers", "Footers"]) {
+          const collection = section && section[collectionName];
+          if (!collection || typeof collection.Item !== "function") continue;
+          for (const headerFooterIndex of [1, 2, 3]) {
+            const headerFooter = collection.Item(headerFooterIndex);
+            if (headerFooter && headerFooter.Exists === false) continue;
+            const range = headerFooter && headerFooter.Range;
+            const fields = range && range.Fields;
+            if (fields && typeof fields.Update === "function") fieldCollections.push(fields);
+          }
+        }
+      }
+    }
+    if (!fieldCollections.length) {
+      log("WARNING", "paper.fields.update.unsupported", "当前 WPS 不支持自动更新论文目录和页码字段", {
+        ...details,
+        error_code: "PAPER_FIELDS_UPDATE_UNSUPPORTED"
+      });
+      return false;
+    }
+    log("INFO", "paper.fields.update.start", "开始更新论文目录和页码字段", details);
+    try {
+      for (const fields of fieldCollections) {
+        const firstErrorIndex = Number(fields.Update());
+        if (!Number.isFinite(firstErrorIndex) || firstErrorIndex !== 0) {
+          throw new Error("PAPER_FIELDS_UPDATE_FAILED");
+        }
+      }
+      if (!document || typeof document.Save !== "function") {
+        throw new Error("PAPER_FIELDS_SAVE_UNSUPPORTED");
+      }
+      document.Save();
+      log("INFO", "paper.fields.update.completed", "论文目录和页码字段更新完成", details);
+      return true;
+    } catch (error) {
+      log("WARNING", "paper.fields.update.failed", "论文目录和页码字段未自动更新，请在 WPS 中手动更新目录", {
+        ...details,
+        error_code: "PAPER_FIELDS_UPDATE_FAILED",
+        error_type: error && error.name ? error.name : "Error"
+      });
+      return false;
+    }
+  }
+
+  function paperWarningsAfterFieldUpdate(prepared, fieldsUpdated) {
+    const warnings = Array.isArray(prepared.compatibility_warnings)
+      ? prepared.compatibility_warnings.slice()
+      : [];
+    if (!fieldsUpdated) return warnings;
+    return warnings.filter((warning) => warning !== "PAPER_FIELDS_DEFERRED_TO_WPS");
+  }
+
   async function runAddLetterhead(requestContext, documentContext) {
     const document = activeDocument();
     const sourcePath = documentContext.sourcePath;
@@ -2962,6 +3025,10 @@
         throw new Error("WPS_DOCUMENT_OPEN_FAILED");
       }
       await waitForActiveDocument(targetPath, requestContext, "paper_reopen");
+      stage = "paper_fields_update";
+      const fieldsUpdated = updatePaperFields(activeDocument(), requestContext);
+      const warnings = paperWarningsAfterFieldUpdate(prepared, fieldsUpdated);
+      prepared.compatibility_warnings = warnings;
       stage = "bridge_cleanup";
       cleanupFormatBridge(bridgeDocument, bridgePath, requestContext);
       bridgeDocument = null;
@@ -2971,9 +3038,6 @@
       operationId = "";
       committed = false;
       const documentIdentity = await currentDocumentPathHash();
-      const warnings = Array.isArray(prepared.compatibility_warnings)
-        ? prepared.compatibility_warnings
-        : [];
       writeState({
         status: "PASS",
         stage: "paper_apply_completed",

@@ -49,6 +49,24 @@ test("TaskPane omits paper_template_id when clearing paper preview", async () =>
 });
 
 
+test("TaskPane renders paper compatibility warnings in Chinese", async () => {
+  const harness = makeTaskpaneHarness({
+    host_ready: true,
+    status: "PASS",
+    stage: "paper_apply_completed",
+    compatibility_warnings: ["PAPER_FIELDS_DEFERRED_TO_WPS"],
+    updated_at: "1",
+  });
+  await prepareTaskpane(harness);
+
+  harness.click("paper_mode_tab");
+  await harness.flushAsync();
+
+  assert.match(harness.elements.get("paper_warnings").textContent, /目录等字段未自动更新/);
+  assert.doesNotMatch(harness.elements.get("paper_warnings").textContent, /PAPER_FIELDS/);
+});
+
+
 test("Host paper preview and apply use the paper service routes", async () => {
   const previewHarness = makeHostHarness();
   previewHarness.runtime.start();
@@ -83,6 +101,29 @@ test("Host paper preview and apply use the paper service routes", async () => {
     ["/v1/paper/prepare", "/v1/format/commit", "/v1/format/finalize"],
   );
   assert.ok(applyHarness.events().includes("paper.apply.completed"));
+  assert.ok(applyHarness.events().includes("paper.fields.update.completed"));
+  assert.equal(applyHarness.document.Fields.updateCalls, 1);
+  assert.equal(applyHarness.document.Sections.Item(1).Headers.Item(1).Range.Fields.updateCalls, 3);
+  assert.equal(applyHarness.document.Sections.Item(1).Footers.Item(1).Range.Fields.updateCalls, 3);
   assert.equal(applyHarness.runtime.getStateSnapshot().stage, "paper_apply_completed");
   assert.equal(applyHarness.runtime.getStateSnapshot().paper_result.template_id, "science_general");
+  assert.deepEqual(applyHarness.runtime.getStateSnapshot().compatibility_warnings, []);
+});
+
+
+test("Host keeps the paper field warning when WPS reports a field update error", async () => {
+  const harness = makeHostHarness({ fieldUpdateResult: 1 });
+  harness.runtime.start();
+  await harness.waitForBridgeReady();
+
+  const request = requestContext("paper_apply", "request-paper-fields-failed");
+  request.paper_template_id = "xizheng";
+  await harness.runtime.runCommand("paper_apply", request);
+
+  assert.equal(harness.runtime.getStateSnapshot().status, "PASS");
+  assert.deepEqual(
+    harness.runtime.getStateSnapshot().compatibility_warnings,
+    ["PAPER_FIELDS_DEFERRED_TO_WPS"],
+  );
+  assert.ok(harness.events().includes("paper.fields.update.failed"));
 });

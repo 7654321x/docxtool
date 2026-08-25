@@ -138,7 +138,7 @@ def normalize_chinese_punctuation(text: str) -> str:
 
 
 def _should_fix_paragraph(paragraph: ParagraphData, scope: frozenset[str], skip: frozenset[str]) -> bool:
-    if paragraph.type_id == "passthrough":
+    if paragraph.type_id == "passthrough" or paragraph.meta.get("render_passthrough"):
         return False
     node = paragraph.style.node if paragraph.style else TYPE_TO_NODE.get(paragraph.type_id, paragraph.type_id)
     if node in skip or paragraph.type_id in skip:

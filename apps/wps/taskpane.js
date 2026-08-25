@@ -980,7 +980,9 @@
   }
 
   function formatWarning(value) {
-    if (typeof value === "string") return value;
+    if (typeof value === "string") {
+      return value.startsWith("PAPER_") ? userErrors.messageForCode(value) : value;
+    }
     if (!value || typeof value !== "object") return String(value || "");
     return Object.entries(value).map(([key, item]) => `${key}=${String(item)}`).join("；");
   }

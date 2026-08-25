@@ -14,16 +14,61 @@ _CONTEXT: contextvars.ContextVar[dict[str, Any]] = contextvars.ContextVar(
     "docxtool_paper_log_context", default={}
 )
 _REDACTED_FIELDS = frozenset(
-    {"text_preview", "preview", "path", "input_path", "output_path", "config_path"}
+    {
+        "text_preview",
+        "preview",
+        "path",
+        "input_path",
+        "output_path",
+        "config_path",
+        "source_path",
+        "target_path",
+        "text",
+        "raw_text",
+        "source_text",
+        "original_text",
+        "title",
+        "label",
+        "number_prefix",
+        "document_name",
+        "file_name",
+        "log_file",
+    }
 )
+_DROPPED_FIELDS = frozenset({"traceback", "raw_xml", "document_text", "original_xml", "asset_source_part"})
+_DROP = object()
+
+
+def _safe_value(key: str, value: Any) -> Any:
+    normalized_key = str(key).lower()
+    if normalized_key in _DROPPED_FIELDS:
+        return _DROP
+    if normalized_key in _REDACTED_FIELDS or normalized_key.endswith("_path"):
+        return "[REDACTED]" if value else ""
+    if isinstance(value, dict):
+        safe: dict[Any, Any] = {}
+        for nested_key, nested_value in value.items():
+            nested_safe = _safe_value(str(nested_key), nested_value)
+            if nested_safe is not _DROP:
+                safe[nested_key] = nested_safe
+        return safe
+    if isinstance(value, (list, tuple)):
+        return [
+            nested_safe
+            for item in value
+            for nested_safe in [_safe_value(key, item)]
+            if nested_safe is not _DROP
+        ]
+    return value
 
 
 def _safe_fields(fields: dict[str, Any]) -> dict[str, Any]:
-    return {
-        key: "[REDACTED]" if key in _REDACTED_FIELDS else value
-        for key, value in fields.items()
-        if key not in {"traceback", "raw_xml", "document_text"}
-    }
+    safe_fields: dict[str, Any] = {}
+    for key, value in fields.items():
+        safe_value = _safe_value(str(key), value)
+        if safe_value is not _DROP:
+            safe_fields[key] = safe_value
+    return safe_fields
 
 
 @contextmanager

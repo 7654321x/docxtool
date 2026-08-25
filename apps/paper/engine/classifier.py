@@ -84,24 +84,26 @@ def _mark_pre_front_content_passthrough(doc: DocumentData) -> None:
         return
 
     pre_front = doc.paragraphs[:front_index]
-    if not all(paragraph.type_id == "cover" for paragraph in pre_front):
+    if not all(paragraph.type_id in {"cover", "title"} for paragraph in pre_front):
         return
 
     for index, paragraph in enumerate(pre_front):
-        previous_type = paragraph.type_id
-        paragraph.type_id = "passthrough"
         log_event(
             "classify.passthrough",
             paragraph_id=paragraph.id,
             text_preview=paragraph.text,
             paragraph_type=paragraph.type_id,
             rule_id="CLASSIFY_PREFRONT_PASSTHROUGH_001",
-            reason="pre-front content is preserved as original Word XML before abstract/catalog",
-            before={"type": previous_type},
-            after={"type": paragraph.type_id},
+            reason="pre-front content keeps its semantic type while rendering reuses original Word XML",
+            before={
+                "type": paragraph.type_id,
+                "renderPassthrough": bool(paragraph.meta.get("render_passthrough")),
+            },
+            after={"type": paragraph.type_id, "renderPassthrough": True},
             result="OK",
             context=_neighbor_preview(doc, index),
         )
+        paragraph.meta["render_passthrough"] = True
 
 
 def classify_document(doc: DocumentData, config: FormatConfig) -> DocumentData:

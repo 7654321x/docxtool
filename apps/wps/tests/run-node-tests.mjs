@@ -11,3 +11,4 @@ import "./reader-ui.test.mjs";
 import "./format-settings.test.mjs";
 import "./user-error-messages.test.mjs";
 import "./cross-end-contract.test.mjs";
+import "./paper/paper-integration.test.mjs";

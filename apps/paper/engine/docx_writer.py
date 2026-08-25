@@ -1121,7 +1121,7 @@ def _append_original_paragraph_xml(docx, paragraph) -> bool:
     original_xml = paragraph.meta.get("cover_original_xml")
     if paragraph.meta.get("asset_passthrough"):
         original_xml = paragraph.meta.get("original_xml")
-    elif paragraph.type_id != "passthrough":
+    elif not paragraph.meta.get("render_passthrough") and paragraph.type_id != "passthrough":
         return False
     if original_xml is None:
         return False
