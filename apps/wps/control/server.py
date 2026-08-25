@@ -39,9 +39,12 @@ from .reader_routes import (
 from .paper_routes import (
     PAPER_GET_ROUTES,
     PAPER_POST_ROUTES,
+    PAPER_PROFILE_POST_ROUTES,
     dispatch_paper_get,
     dispatch_paper_post,
+    resolve_paper_profile,
 )
+from apps.paper.profile_store import PaperProfileStore
 from .transport.protocol import (
     ControlClientDisconnected as _ControlClientDisconnected,
     client_disconnected as _client_disconnected,
@@ -71,6 +74,7 @@ BUSINESS_ROUTES = frozenset(
         "/v1/letterhead/inspect",
         "/v1/letterhead/prepare",
         "/v1/paper/analyze",
+        "/v1/paper/bind",
         "/v1/paper/prepare",
     }
 )
@@ -137,6 +141,7 @@ class WpsControlApplication:
         reader_service=None,
         paper_service=None,
         format_profile_store=None,
+        paper_profile_store=None,
     ) -> None:
         self.app_root = Path(app_root)
         self.session_token = session_token
@@ -147,6 +152,7 @@ class WpsControlApplication:
         self._reader_service = reader_service
         self._paper_service = paper_service
         self.format_profile_store = format_profile_store or FormatProfileStore()
+        self.paper_profile_store = paper_profile_store or PaperProfileStore()
         self._authorization_lock = threading.RLock()
         self._authorized_requests: Dict[str, Dict[str, Any]] = {}
         self._plans: "OrderedDict[str, RecognitionPlan]" = OrderedDict()
@@ -340,14 +346,37 @@ class WpsControlApplication:
             request_id=request_id,
         )
 
-    def dispatch_paper_get(self, path: str) -> Dict[str, Any]:
-        return dispatch_paper_get(path)
+    def dispatch_paper_get(
+        self, path: str, query: Optional[Dict[str, str]] = None
+    ) -> Dict[str, Any]:
+        return dispatch_paper_get(
+            path,
+            query,
+            profile_store=self.paper_profile_store,
+            owner_id=self._format_profile_owner(),
+        )
 
     def dispatch_paper_post(
         self, path: str, body: Dict[str, Any], *, request_id: str = ""
     ) -> Dict[str, Any]:
         return dispatch_paper_post(
-            self._get_paper_service(), path, body, request_id=request_id
+            self._get_paper_service(),
+            path,
+            body,
+            request_id=request_id,
+            profile_store=self.paper_profile_store,
+            owner_id=self._format_profile_owner(),
+        )
+
+    def dispatch_paper_profile_post(
+        self, path: str, body: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        return dispatch_paper_post(
+            self._get_paper_service(),
+            path,
+            body,
+            profile_store=self.paper_profile_store,
+            owner_id=self._format_profile_owner(),
         )
 
     def _get_reader_service(self):
@@ -778,12 +807,25 @@ class WpsControlApplication:
         if path == "/v1/paper/prepare":
             started_at = time.monotonic()
             template_id = str(body.get("template_id", "")).strip()
+            profile_id = str(body.get("paper_profile_id", "")).strip()
+            profile_revision = body.get("paper_profile_revision", 0)
+            profile_config = None
             try:
+                if profile_id:
+                    template_id, profile_config, profile_revision = resolve_paper_profile(
+                        self.paper_profile_store,
+                        self._format_profile_owner(),
+                        profile_id,
+                        profile_revision,
+                    )
                 self._claim_apply_authorization(request_id, command="paper_apply")
                 operation = self.transactions.prepare_paper(
                     str(body.get("source_path", "")),
                     template_id,
                     request_id=request_id,
+                    config=profile_config,
+                    profile_id=profile_id,
+                    profile_revision=profile_revision,
                 )
                 try:
                     self._bind_apply_operation(request_id, operation.operation_id)
@@ -815,6 +857,8 @@ class WpsControlApplication:
                 "operation_id": operation.operation_id,
                 "state": operation.state,
                 "template_id": template_id,
+                "paper_profile_id": profile_id or f"system:{template_id}",
+                "paper_profile_revision": profile_revision,
                 "paragraph_count": result.paragraph_count,
                 "heading_count": result.heading_count,
                 "body_count": result.body_count,
@@ -1396,7 +1440,7 @@ def create_server(
                         self._query().get("profile_id", "")
                     )
                 elif route_path in PAPER_GET_ROUTES:
-                    data = application.dispatch_paper_get(route_path)
+                    data = application.dispatch_paper_get(route_path, self._query())
                 else:
                     data = application.dispatch_reader_get(route_path, self._query())
                 self._json(200, {"ok": True, "data": data})
@@ -1440,6 +1484,7 @@ def create_server(
             is_bridge_route = route_path in BRIDGE_ROUTES
             is_reader_route = route_path in READER_POST_ROUTES
             is_format_profile_route = route_path in FORMAT_PROFILE_POST_ROUTES
+            is_paper_profile_route = route_path in PAPER_PROFILE_POST_ROUTES
             is_account_notification_route = route_path == ACCOUNT_NOTIFICATION_READ_ROUTE
             is_quiet_route = is_log_route or is_bridge_route
             if not is_quiet_route:
@@ -1476,6 +1521,8 @@ def create_server(
                     )
                 elif is_format_profile_route:
                     data = application.dispatch_format_profiles_post(route_path, body)
+                elif is_paper_profile_route:
+                    data = application.dispatch_paper_profile_post(route_path, body)
                 elif is_account_notification_route:
                     data = application.acknowledge_notifications(body)
                 elif route_path in BUSINESS_ROUTES:

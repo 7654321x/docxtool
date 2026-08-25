@@ -9,6 +9,9 @@
   }
   const TASKPANE_KEY = "docxtool_wps_taskpane_id_v1";
   const TASKPANE_VERSION_KEY = "docxtool_wps_taskpane_version_v1";
+  const PAPER_TEMPLATE_KEY = "docxtool_wps_paper_template_id_v1";
+  const PAPER_PROFILE_KEY = "docxtool_wps_paper_profile_id_v1";
+  const PAPER_PROFILE_REVISION_KEY = "docxtool_wps_paper_profile_revision_v1";
   const paneInstanceId = `pane-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 9)}`;
   let lastStatus = "";
   let currentState = {};
@@ -42,6 +45,8 @@
   let paperTemplatesLoaded = false;
   let paperTemplatesLoading = null;
   let currentPaperTemplateId = "";
+  let currentPaperProfileId = "";
+  let currentPaperProfileRevision = 0;
   let defaultFormatConfig = null;
   let currentFormatConfig = null;
   let formatConfigVersion = "";
@@ -78,7 +83,7 @@
     "window_screen_top", "window_screen_x", "window_screen_y", "window_top_is_self", "book_id_short", "config_version", "style_count",
     "revision", "dialog_width", "dialog_height", "modal", "is_child_window", "need_raise", "duration_ms",
     "profile_count", "profile_id_short", "legacy_imported", "notification_count",
-    "pending_notification_count", "acknowledged_count"
+    "pending_notification_count", "acknowledged_count", "template_id", "template_version", "template_count"
   ]);
 
   function node(id) {
@@ -418,6 +423,63 @@
     return new URL("format-settings.html?v=3", window.location.href).href;
   }
 
+  function paperFormatSettingsDialogSize() {
+    const screenInfo = window.screen || {};
+    const availableWidth = Number(screenInfo.availWidth) || 1366;
+    const availableHeight = Number(screenInfo.availHeight) || 768;
+    const width = Math.min(Math.max(Math.round(availableWidth * 0.72), 780), 1040, Math.max(520, availableWidth - 48));
+    const height = Math.min(Math.max(Math.round(availableHeight * 0.84), 620), 860, Math.max(460, availableHeight - 48));
+    return { width, height };
+  }
+
+  function paperFormatSettingsDialogUrl(templateId) {
+    const url = new URL("paper/paper-format-settings.html?v=3", window.location.href);
+    url.searchParams.set("template_id", templateId);
+    return url.href;
+  }
+
+  function readSavedPaperTemplateId() {
+    try {
+      const value = storage().getItem(PAPER_TEMPLATE_KEY);
+      return typeof value === "string" ? value.trim() : "";
+    } catch (_error) {
+      return "";
+    }
+  }
+
+  function savePaperTemplateId(templateId) {
+    try {
+      storage().setItem(PAPER_TEMPLATE_KEY, templateId);
+    } catch (error) {
+      log("WARNING", "paper.template.selection.persist.failed", "论文模板选择未能保存到本机", {
+        error_code: stableErrorCode(error, "WPS_PAPER_TEMPLATE_STORAGE_FAILED"),
+        error_type: error && error.name ? error.name : "Error",
+      });
+    }
+  }
+
+  function readSavedPaperProfile() {
+    try {
+      const profileId = String(storage().getItem(PAPER_PROFILE_KEY) || "").trim();
+      const revision = Number(storage().getItem(PAPER_PROFILE_REVISION_KEY) || 0);
+      return { profileId, revision: Number.isInteger(revision) && revision >= 0 ? revision : 0 };
+    } catch (_error) {
+      return { profileId: "", revision: 0 };
+    }
+  }
+
+  function savePaperProfile(profileId, revision) {
+    try {
+      storage().setItem(PAPER_PROFILE_KEY, profileId);
+      storage().setItem(PAPER_PROFILE_REVISION_KEY, String(revision));
+    } catch (error) {
+      log("WARNING", "paper.profile.selection.persist.failed", "论文模板配置选择未能保存到本机", {
+        error_code: stableErrorCode(error, "WPS_PAPER_PROFILE_STORAGE_FAILED"),
+        error_type: error && error.name ? error.name : "Error",
+      });
+    }
+  }
+
   function clearLegacyFormatStorage() {
     const store = storage();
     store.setItem(formatContract.CURRENT_KEY, "");
@@ -490,6 +552,49 @@
       is_child_window: true,
       need_raise: true,
       duration_ms: Date.now() - startedAt
+    });
+  }
+
+  async function openPaperFormatSettings() {
+    const startedAt = Date.now();
+    const templateId = await ensurePaperTemplates();
+    if (!app || typeof app.ShowDialog !== "function") throw new Error("WPS_PAPER_SETTINGS_SHOW_DIALOG_UNAVAILABLE");
+    const size = paperFormatSettingsDialogSize();
+    log("INFO", "paper.settings.dialog.open.start", "开始打开论文格式设置窗口", {
+      template_id: templateId,
+      dialog_width: size.width,
+      dialog_height: size.height,
+      modal: true,
+      is_child_window: true,
+      need_raise: true,
+    });
+    app.ShowDialog(
+      paperFormatSettingsDialogUrl(templateId),
+      "论文格式设置",
+      size.width,
+      size.height,
+      true,
+      false,
+      true,
+      "",
+      10000,
+      true,
+      false,
+      true,
+    );
+    const savedTemplateId = readSavedPaperTemplateId();
+    if (savedTemplateId && paperTemplates.some((item) => item.template_id === savedTemplateId)) {
+      currentPaperTemplateId = savedTemplateId;
+      node("paper_template").value = savedTemplateId;
+    }
+    log("INFO", "paper.settings.dialog.opened", "论文格式设置窗口已打开", {
+      template_id: currentPaperTemplateId,
+      dialog_width: size.width,
+      dialog_height: size.height,
+      modal: true,
+      is_child_window: true,
+      need_raise: true,
+      duration_ms: Date.now() - startedAt,
     });
   }
 
@@ -642,7 +747,7 @@
   }
 
   function setBusinessButtonsDisabled(disabled) {
-    ["preview", "apply", "format_settings", "add_letterhead", "clear_preview", "health", "paper_preview", "paper_apply", "paper_clear_preview", "paper_refresh_templates"].forEach((id) => { node(id).disabled = Boolean(disabled); });
+    ["preview", "apply", "format_settings", "add_letterhead", "clear_preview", "health", "paper_preview", "paper_apply", "paper_clear_preview", "paper_refresh_templates", "paper_format_settings"].forEach((id) => { node(id).disabled = Boolean(disabled); });
     if (!disabled && !accountApplyAvailable) node("apply").disabled = true;
     if (!disabled && !accountApplyAvailable) node("paper_apply").disabled = true;
   }
@@ -668,7 +773,7 @@
       const result = await bridgeApi("/v1/paper/templates", null, "", "GET");
       paperTemplates = paperClient().normalizeTemplates(result && result.templates);
       const select = node("paper_template");
-      const previous = currentPaperTemplateId;
+      const previous = currentPaperTemplateId || readSavedPaperTemplateId();
       select.replaceChildren();
       paperTemplates.forEach((template) => {
         const option = document.createElement("option");
@@ -680,6 +785,7 @@
         ? previous
         : paperTemplates[0].template_id;
       select.value = currentPaperTemplateId;
+      savePaperTemplateId(currentPaperTemplateId);
       paperTemplatesLoaded = true;
       node("paper_message").textContent = `已加载 ${paperTemplates.length} 个论文模板。`;
       log("INFO", "paper.templates.loaded", "论文模板列表已加载", {
@@ -705,6 +811,11 @@
     if (!paperTemplatesLoaded) await refreshPaperTemplates();
     const selected = node("paper_template").value;
     currentPaperTemplateId = paperClient().validateTemplateId(selected || currentPaperTemplateId);
+    savePaperTemplateId(currentPaperTemplateId);
+    const savedProfile = readSavedPaperProfile();
+    currentPaperProfileId = savedProfile.profileId || `system:${currentPaperTemplateId}`;
+    currentPaperProfileRevision = savedProfile.profileId ? savedProfile.revision : 0;
+    savePaperProfile(currentPaperProfileId, currentPaperProfileRevision);
     return currentPaperTemplateId;
   }
 
@@ -829,6 +940,8 @@
     }
     if (commandName === "paper_preview" || commandName === "paper_apply") {
       requestBody.paper_template_id = paperTemplateId;
+      requestBody.paper_profile_id = currentPaperProfileId;
+      requestBody.paper_profile_revision = currentPaperProfileRevision;
     }
     log("INFO", "taskpane.bridge.command.submit.start", "开始向通信桥提交命令", {
       request_id: requestId, command: commandName, pane_instance_id: paneInstanceId,
@@ -1477,6 +1590,27 @@
   node("paper_refresh_templates").addEventListener("click", () => {
     paperTemplatesLoaded = false;
     void refreshPaperTemplates().catch(() => {});
+  });
+  node("paper_template").addEventListener("change", () => {
+    try {
+      currentPaperTemplateId = paperClient().validateTemplateId(node("paper_template").value);
+      savePaperTemplateId(currentPaperTemplateId);
+      currentPaperProfileId = `system:${currentPaperTemplateId}`;
+      currentPaperProfileRevision = 0;
+      savePaperProfile(currentPaperProfileId, currentPaperProfileRevision);
+    } catch (error) {
+      node("paper_error").textContent = displayError(stableErrorCode(error, "PAPER_TEMPLATE_INVALID"));
+    }
+  });
+  node("paper_format_settings").addEventListener("click", () => {
+    void openPaperFormatSettings().catch((error) => {
+      const code = stableErrorCode(error, "WPS_PAPER_SETTINGS_OPEN_FAILED");
+      node("paper_error").textContent = displayError(code);
+      log("ERROR", "paper.settings.dialog.open.failed", "论文格式设置打开失败", {
+        error_code: code,
+        error_type: error && error.name ? error.name : "Error",
+      });
+    });
   });
   node("add_letterhead").addEventListener("click", openLetterheadForm);
   node("format_settings").addEventListener("click", () => {

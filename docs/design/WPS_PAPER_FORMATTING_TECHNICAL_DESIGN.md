@@ -33,12 +33,13 @@ DOCX
 
 - 只处理当前活动 DOCX 文档；
 - 内置 JSON 论文模板；
+- 支持从内置模板复制并保存账号隔离的本地自定义模板；
 - 预览自动添加论文审阅批注并展示结构摘要；
 - 应用时使用现有原子替换事务；
 - `.doc`、`.wps` 一期提示用户先另存为 DOCX；
 - 不新增短周期轮询，状态复用现有 Bridge 长请求。
 
-### 2.1 当前落地状态（2026-08-24）
+### 2.1 当前落地状态（2026-08-25）
 
 本文同时作为首期实现的边界记录。当前代码已经完成“论文业务独立、WPS 适配复用”
 这条主链，但不代表论文格式覆盖和真实 WPS 验收已经全部完成。
@@ -48,9 +49,9 @@ DOCX
 | 能力 | 当前 owner | 状态 |
 | --- | --- | --- |
 | 论文读取、识别、结构节点、模板加载、规范化和 DOCX 输出 | `apps/paper/` | 已建立首期骨架 |
-| 论文模板 | `apps/paper/resources/templates/*.json` | 已提供西政和理工类通用模板资源及 Schema |
+| 论文模板 | `apps/paper/resources/templates/*.json` 与 `apps/paper/profile_store.py` | 已提供内置模板、统一校验和账号隔离的本地自定义 profile |
 | 论文业务入口 | `apps/paper/service.py` | 已提供 `PaperService.analyze()` 和 `PaperService.format()` |
-| 本地 Control 路由 | `apps/wps/control/paper_routes.py` 与 `apps/wps/control/server.py` | 已接入模板查询、分析和准备排版请求 |
+| 本地 Control 路由 | `apps/wps/control/paper_routes.py` 与 `apps/wps/control/server.py` | 已接入模板查询、分析、宿主绑定和准备排版请求 |
 | 论文授权命令 | `apps/wps/account_runtime.py` | 已将 `paper_apply` 与公文 `apply` 区分记录，并复用账号、设备和会话校验 |
 | 文档事务 | `apps/wps/control/document_transaction.py` | 已复用临时文件、原子替换、commit、finalize、rollback 和 journal |
 | WPS 宿主命令 | `apps/wps/host-runtime.js` | 已接入 `paper_preview`、`paper_apply`、`paper_clear_preview` |
@@ -68,6 +69,8 @@ DOCX
   Windows/WPS 真实操作和 EXE 打包门禁仍需补齐或执行。
 - 模板字段更新、目录刷新和真实 WPS 页面显示仍属于宿主兼容性验证，当前通过
   `PAPER_FIELDS_DEFERRED_TO_WPS` 明确标记，不把字段更新伪装成 Python Engine 已完成。
+- 论文格式设置已升级为三段式可编辑模板页；Windows/WPS 真实操作和设置页宿主回归
+  仍需在目标环境执行。
 
 首期实现的依赖方向固定为：
 
@@ -102,7 +105,8 @@ src/docxtool/  ───────> 公共、已确认无业务语义的 DOCX 
 - 不启动 textmatrix 的 `8888` 服务。
 - 不迁移 textmatrix 的上传队列、SQLite 任务中心、历史下载和独立网页。
 - 不在 WPS JavaScript 中实现论文识别或排版算法。
-- 不在第一期支持在线模板编辑、用户上传模板、旧格式自动转换或远程论文任务。
+- 不支持用户上传模板、远程模板管理、旧格式自动转换或远程论文任务；本地自定义模板
+  编辑属于论文格式设置的一期范围。
 - 不删除或替换当前工作树中的其他未提交修改。
 
 ## 4. 总体架构
@@ -253,6 +257,11 @@ PaperStructureIssue
 - 父子关系；
 - 是否可生成预览批注。
 
+论文结语使用独立的 `conclusion` 节点，不与论文题目混用；目录条目保留来源中的
+`toc1`—`toc4` 级别并通过节点 `level` 传递到 WPS。目录节点仍然是目录事实，
+不转换为正文标题节点。为避免目录页产生大量重复批注，WPS 预览只在目录总标题处
+生成一条角色为“目录”的批注；各级目录条目不单独生成批注。
+
 模型要求：
 
 - 每个输入元素只能进入一个叶节点；
@@ -274,8 +283,8 @@ apps/paper/resources/templates/
 └── paper-template.schema.json
 ```
 
-论文模板由 `apps/paper/` 自己发现、校验和加载；WPS 页面只读取模板元数据，不直接
-读取模板文件。若未来公文和论文共享某个真正通用的模板校验工具，再将该工具抽到
+论文模板由 `apps/paper/` 自己发现、校验和加载；WPS 页面通过本地 Control 读取模板元数据
+和经过校验的可编辑配置，不直接读取模板文件。若未来公文和论文共享某个真正通用的模板校验工具，再将该工具抽到
 `src/docxtool/`，不把论文模板资源移动到公共 Core。
 
 首期模板：
@@ -297,7 +306,51 @@ apps/paper/resources/templates/
 
 WPS 运行时不加载 Excel，不增加 `openpyxl` 运行依赖。Excel 只作为模板初始转换来源。
 
-### 5.2 论文规范化与渲染
+### 5.2 WPS 论文格式设置计划
+
+论文格式设置参考现有公文格式设置的模板管理和规则表交互，但继续使用论文自己的
+配置模型。当前只读的“模板详情”页面需要升级为可保存的论文模板编辑器；系统模板
+保持只读，用户从系统模板复制并创建账号隔离的自定义模板。预览和正式应用必须读取
+同一份活动模板及 revision。
+
+同一个设置窗口只保留三个区域：
+
+1. **模板管理**：模板选择、模板名称、新建模板和删除模板；底部统一提供恢复默认、
+   取消和保存模板。系统模板不可重命名、覆盖或删除。
+2. **页面设置**：纸张规格、页面方向、上下左右页边距、默认行距、默认段前段后、
+   中文字体、数字字体、字母字体、公式字体、页眉页脚距离、页码字体字号与位置、
+   页眉文字与奇偶页设置。
+3. **正文设置**：目录、摘要、标题、正文、结论/附录/后记、参考文献、图表与公式
+   全部放在同一张规则表中；按模块分组展示，但每一行只能表示一个具体格式类型。
+
+正文规则表固定使用以下列：
+
+```text
+模块｜类型｜字体｜字号｜加粗｜对齐｜首行缩进｜行距｜段前｜段后｜编号格式｜大纲级别
+```
+
+类型至少覆盖：
+
+- 目录：目录总标题、目录一级标题、目录二级标题、目录三级标题；
+- 摘要：中文摘要标题、中文摘要正文、中文关键词、英文摘要标题、英文摘要正文、
+  英文关键词；
+- 标题：论文题目、一级标题、二级标题、三级标题、四级标题；
+- 正文：正文段落、引用段落；
+- 结论/附录/后记：结论标题与正文、附录标题与正文、致谢标题与正文、后记标题与正文；
+- 参考文献：参考文献标题、参考文献条目、参考文献分类标题；
+- 图表与公式：图片标题、图片图注、表格标题、表格表头、表格内容、表格表注、公式、
+  脚注和尾注。
+
+首期明确不提供批量修改、行选择复选框、右侧批量编辑面板和自动分页设置，也不开放
+标题识别正则、识别类型、模块顺序、分页符或分节符编辑。现有分页和分节规则继续由
+模板内部固定维护，避免格式设置误改论文结构。
+
+自定义论文模板由 `apps/paper/` 拥有校验、序列化和本机持久化规则；`apps/wps/` 只提供
+账号身份、本地 Control 路由和设置页面。论文模板不得写入公文 `format_profiles.db`，
+应使用独立、按 `user_id` 隔离的本机存储，并保留模板 revision、当前活动模板和系统
+模板来源。保存前必须复用论文模板的唯一校验入口，不能由 WPS 页面拼接未校验 JSON。
+
+### 5.3 论文规范化与渲染
 
 论文规范化独立处理：
 
@@ -342,11 +395,11 @@ textmatrix 的 Word COM 字段更新逻辑不直接移植。论文输出设置�
 
 ```python
 PaperPreviewItem(
-    paragraph_index=12,
+    source_paragraph_index=12,
     type_id="heading1",
     role_name="一级标题",
     confidence=0.96,
-    host_paragraph_index=12,
+    host_paragraph_index=15,
     host_raw_start_utf16=0,
     host_raw_end_utf16=18,
     host_paragraph_raw_sha256="...",
@@ -354,6 +407,19 @@ PaperPreviewItem(
     preview_eligible=True,
 )
 ```
+
+`source_paragraph_index` 是论文 DOCX 的物理段落锚点，`host_paragraph_index` 必须由
+SDK 的 `bind_physical_paragraphs()` 根据当前 `HostSnapshot` 计算，不能直接把源索引当作
+WPS 段落下标。论文预览通过本地 Control 的 `POST /v1/paper/bind` 获取这份无正文的
+绑定结果；只有 `matched_unique` 或 `matched_review` 且宿主段落哈希、故事类型和表格归属
+复核通过的范围，才允许进入批注写入。绑定失败保留未定位统计，不使用直接序号 fallback。
+绑定接口使用 DOCX 读取阶段保存的原始 `raw_text` 计算来源文本，避免标题编号等
+识别规范化操作改变绑定依据；表格块没有可编辑的物理段落锚点，明确排除在绑定输入之外。
+
+预览批注按可安全定位的非空论文节点逐段生成，普通正文节点也包含在预览范围内。
+目录作为例外，只在目录总标题处生成一条“目录”批注，目录条目不逐条批注。未知节点、
+表格中无法安全定位的段落和空范围不生成批注，并保留未定位统计。正文批注只显示角色
+和置信度，不写入正文内容；已有的原文哈希、范围复核、批量写入、清理和回滚机制不变。
 
 ### 6.2 批注生命周期
 
@@ -395,12 +461,23 @@ PaperPreviewItem(
 
 ```text
 GET  /v1/paper/templates
+GET  /v1/paper/profiles
+GET  /v1/paper/profiles/active
+GET  /v1/paper/profiles/detail
 POST /v1/paper/analyze
+POST /v1/paper/bind
 POST /v1/paper/prepare
+POST /v1/paper/profiles/create
+POST /v1/paper/profiles/update
+POST /v1/paper/profiles/delete
+POST /v1/paper/profiles/select
 ```
 
-模板接口只返回模板元数据。分析接口返回结构摘要、节点统计、问题码和模板版本，
-不返回或记录完整正文。
+模板列表接口只返回模板元数据；profile 详情接口在本地 Control 鉴权后返回经过论文模块
+校验的可编辑配置。论文 profile 接口负责账号隔离的模板列表、详情、活动模板和
+增删改选；系统模板不可更新或删除。分析接口返回结构摘要、节点统计、问题码、模板版本
+和 profile revision；绑定接口只返回物理源段落与当前 WPS 宿主段落之间的状态、索引、
+证据码和警告。以上接口均不返回或记录完整正文。
 
 ### 7.2 HostBridge 命令
 
@@ -421,7 +498,8 @@ paper_clear_preview
 
 `paper_apply`：
 
-- 必须携带 `template_id`；
+- 必须携带 `template_id`，并在使用自定义模板时携带 `paper_profile_id` 和
+  `paper_profile_revision`；
 - 必须经过现有账号授权；
 - 生成临时论文 DOCX；
 - 复用现有提交、重新打开、完成和回滚流程。

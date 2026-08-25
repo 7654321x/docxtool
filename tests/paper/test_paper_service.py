@@ -6,7 +6,7 @@ from docx import Document
 
 from apps.paper import PaperNodeKind, PaperService
 from apps.paper.core.models import DocumentData, ParagraphData
-from apps.paper.templates import list_templates
+from apps.paper.templates import list_templates, template_details
 
 
 def _make_paper(path: Path) -> None:
@@ -75,3 +75,51 @@ def test_unknown_paragraph_types_remain_visible_as_unknown() -> None:
     assert nodes[0].kind is PaperNodeKind.UNKNOWN
     assert nodes[0].confidence == 0.0
     assert "PAPER_UNKNOWN_CONTENT_PRESENT" in warnings
+
+
+def test_conclusion_is_not_projected_to_paper_title() -> None:
+    document = DocumentData(
+        paragraphs=[ParagraphData(id="p1", text="结语", type_id="conclusion")]
+    )
+
+    nodes = PaperService._build_nodes(document)
+
+    assert nodes[0].kind is PaperNodeKind.CONCLUSION
+    assert nodes[0].kind is not PaperNodeKind.TITLE
+
+
+def test_table_node_does_not_get_a_fallback_host_binding_anchor() -> None:
+    document = DocumentData(
+        paragraphs=[
+            ParagraphData(
+                id="tbl1",
+                text="表格内容",
+                type_id="table_body",
+                meta={"block_type": "table", "source_paragraph_index": None},
+            ),
+            ParagraphData(
+                id="p2",
+                text="普通正文",
+                type_id="body",
+                meta={"source_paragraph_index": 2},
+            ),
+        ]
+    )
+
+    nodes = PaperService._build_nodes(document)
+
+    assert nodes[0].paragraph_index == 0
+    assert nodes[0].source_paragraph_index is None
+    assert nodes[1].source_paragraph_index == 2
+
+
+def test_xizheng_template_details_expose_the_authoritative_paper_settings() -> None:
+    details = template_details("xizheng")
+
+    assert details["global_settings"]["page_size"] == "A4"
+    assert details["global_settings"]["margin_top"] == "2.54cm"
+    assert details["global_settings"]["header"]["even_odd"] is True
+    assert details["style_rules"]["正文_段落"]["properties"]["font_size"] == "小四"
+    assert details["style_rules"]["参考文献_条目"]["extra"]["hanging_indent"] == "22.1磅"
+    assert any(rule["start_node"] == "一级标题" for rule in details["flow_rules"])
+    assert details["heading_rules"][2]["toc_level"] == 3

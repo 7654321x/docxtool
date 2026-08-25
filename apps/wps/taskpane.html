@@ -45,7 +45,7 @@
     <div class="panel">
       <h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#recognition"></use></svg>论文排版</h2>
       <div class="paper-template-row"><label for="paper_template">模板</label><select id="paper_template" aria-label="论文模板"></select></div>
-      <div class="paper-actions"><button id="paper_preview" class="primary">预览论文格式</button><button id="paper_apply" class="primary">应用论文格式</button><button id="paper_clear_preview">清除论文预览</button><button id="paper_refresh_templates">刷新模板</button></div>
+      <div class="paper-actions"><button id="paper_preview" class="primary">预览论文格式</button><button id="paper_apply" class="primary">应用论文格式</button><button id="paper_format_settings">论文格式设置</button><button id="paper_clear_preview">清除论文预览</button><button id="paper_refresh_templates">刷新模板</button></div>
     </div>
     <div class="panel"><h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#status"></use></svg>执行状态</h2><div id="paper_message" class="meta">请选择论文模板。</div><div id="paper_error" class="error"></div><div id="paper_warnings" class="warning"></div></div>
     <div class="panel"><h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#recognition"></use></svg>结构摘要</h2><div id="paper_summary" class="meta paper-meta">尚未识别论文结构。</div><div id="paper_rows" class="paper-rows"></div></div>
@@ -92,7 +92,7 @@ fetch("./runtime/config", {cache:"no-store", credentials:"same-origin"}).then(fu
 }).then(function(config){
   window.DocxToolWpsConfig=Object.freeze(config);
   function load(source){return new Promise(function(resolve,reject){var script=document.createElement("script");script.src=source;script.onload=resolve;script.onerror=reject;document.body.appendChild(script);});}
-  return load("./js/user-error-messages.js?v=2").then(function(){if(!window.DocxToolUserErrors) throw new Error("WPS_USER_ERROR_MESSAGES_UNAVAILABLE");return load("./format-config.js?v=2");}).then(function(){return load("./paper/paper-client.js?v=1");}).then(function(){return load("./paper/paper-ui.js?v=1");}).then(function(){return load("./reader/reader-client.js?v=2");}).then(function(){return load("./reader/reader-ui.js?v=8");}).then(function(){return load("./taskpane.js?v=29");});
+  return load("./js/user-error-messages.js?v=2").then(function(){if(!window.DocxToolUserErrors) throw new Error("WPS_USER_ERROR_MESSAGES_UNAVAILABLE");return load("./format-config.js?v=2");}).then(function(){return load("./paper/paper-client.js?v=1");}).then(function(){return load("./paper/paper-ui.js?v=1");}).then(function(){return load("./reader/reader-client.js?v=2");}).then(function(){return load("./reader/reader-ui.js?v=8");}).then(function(){return load("./taskpane.js?v=30");});
 }).catch(function(error){
   document.getElementById("status").textContent="错误";
   document.getElementById("message").textContent="本地服务异常，请关闭 WPS 后重新打开。";

@@ -12,3 +12,4 @@ import "./format-settings.test.mjs";
 import "./user-error-messages.test.mjs";
 import "./cross-end-contract.test.mjs";
 import "./paper/paper-integration.test.mjs";
+import "./paper/paper-format-settings.test.mjs";

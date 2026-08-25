@@ -18,6 +18,7 @@ from .docx_assets import has_relationship_references
 
 _REF_RE = re.compile(r"^[\[(［【]\s*\d+\s*[\])］】]")
 _TOC_RE = re.compile(r"\.{4,}\s*\d+$")
+_TOC_LEVEL_TYPES = {"toc1", "toc2", "toc3", "toc4"}
 _H1_RE = re.compile(r"^第[一二三四五六七八九十百\d]+[章节篇]\s*")
 _H2_RE = re.compile(r"^[一二三四五六七八九十]+[、.．]\s*")
 _H3_RE = re.compile(r"^（[一二三四五六七八九十]+）")
@@ -51,6 +52,7 @@ _REAL_TOC_TITLES = {"\u76ee\u5f55", "\u76ee\u3000\u5f55"}
 _REAL_REFERENCE_TITLES = {"\u53c2\u8003\u6587\u732e"}
 _REAL_CONCLUSION_TITLES = {"\u7ed3\u8bba", "\u7ed3\u8bed"}
 _REAL_ACKNOWLEDGMENT_TITLES = {"\u81f4\u8c22"}
+_REAL_AFTERWORD_TITLES = {"\u540e\u8bb0"}
 _SECTION_TITLE_NOISE_RE = re.compile(r"[\s\u3000:：;；,，.。、\[\]【】（）()《》<>\"'“”‘’\-—_]+")
 _ENGLISH_ABSTRACT_BODY_RE = re.compile(r"^\s*abstract\s*[:：]\s*\S+", re.IGNORECASE)
 _ASCII_LETTER_RE = re.compile(r"[A-Za-z]")
@@ -260,6 +262,8 @@ def _infer_type(text: str, style_name: str = "", config: FormatConfig | None = N
         return "toc2"
     if "toc 3" in style or "目录 3" in style:
         return "toc3"
+    if "toc 4" in style or "目录 4" in style:
+        return "toc4"
     section_key = _section_title_key(clean)
     if section_key in _REAL_CHINESE_ABSTRACT_TITLES:
         return "chinese_abstract"
@@ -273,6 +277,8 @@ def _infer_type(text: str, style_name: str = "", config: FormatConfig | None = N
         return "conclusion"
     if section_key in _REAL_ACKNOWLEDGMENT_TITLES:
         return "acknowledgments"
+    if section_key in _REAL_AFTERWORD_TITLES:
+        return "afterword"
     if section_key.startswith("\u5173\u952e\u8bcd") or section_key.startswith("\u4e2d\u6587\u5173\u952e\u8bcd"):
         return "chinese_abstract_key"
     if section_key.startswith(("keywords", "keyword")):
@@ -300,6 +306,8 @@ def _infer_type(text: str, style_name: str = "", config: FormatConfig | None = N
         return "conclusion"
     if clean == "致谢":
         return "acknowledgments"
+    if clean == "后记":
+        return "afterword"
     if clean.startswith("关键词"):
         return "chinese_abstract_key"
     if clean.startswith("Keywords"):
@@ -402,6 +410,7 @@ def _refine_context_types(paragraphs: list[ParagraphData], config: FormatConfig 
     )
     if front_index is not None:
         title_marked = False
+        school_marked = False
         for paragraph in paragraphs[:front_index]:
             if paragraph.type_id == "body" and not title_marked:
                 candidate = paragraph.text.strip()
@@ -413,6 +422,15 @@ def _refine_context_types(paragraphs: list[ParagraphData], config: FormatConfig 
                 ):
                     paragraph.type_id = "title"
                     title_marked = True
+                    paragraph.meta["style_node"] = "论文题目"
+            if paragraph.type_id == "title":
+                paragraph.meta["style_node"] = "论文题目"
+            elif paragraph.type_id == "cover":
+                if not school_marked and _SCHOOL_NAME_RE.search(paragraph.text):
+                    paragraph.meta["style_node"] = "学校名称"
+                    school_marked = True
+                else:
+                    paragraph.meta["style_node"] = "封面字段"
             if paragraph.type_id not in {"title", "cover"}:
                 paragraph.type_id = "cover"
         paragraphs[:] = [
@@ -426,13 +444,17 @@ def _refine_context_types(paragraphs: list[ParagraphData], config: FormatConfig 
     in_toc = False
     for paragraph in paragraphs:
         text = paragraph.text.strip()
+        if paragraph.type_id in _TOC_LEVEL_TYPES:
+            paragraph.meta["toc_level"] = int(paragraph.type_id[-1])
         if text in {"目录", "目  录", "目　录"}:
             paragraph.type_id = "toc"
             in_toc = True
             continue
         if in_toc:
             if _TOC_RE.search(text) or re.search(r"\t\d+\s*$", text):
-                paragraph.type_id = "toc1"
+                if paragraph.type_id not in _TOC_LEVEL_TYPES:
+                    paragraph.type_id = "toc1"
+                paragraph.meta["toc_level"] = int(paragraph.type_id[-1])
                 continue
             in_toc = False
 
@@ -451,7 +473,7 @@ def _refine_context_types(paragraphs: list[ParagraphData], config: FormatConfig 
         if paragraph.type_id == "english_abstract_key":
             section = None
             continue
-        if paragraph.type_id in {"toc", "heading1", "references", "conclusion", "acknowledgments"}:
+        if paragraph.type_id in {"toc", "heading1", "references", "conclusion", "acknowledgments", "afterword"}:
             section = None
             continue
         if section == "chinese_abstract" and paragraph.type_id in {"body", "cover"} and text:
@@ -472,6 +494,9 @@ def _refine_context_types(paragraphs: list[ParagraphData], config: FormatConfig 
             continue
         if paragraph.type_id == "acknowledgments":
             propagation = "acknowledgments_body"
+            continue
+        if paragraph.type_id == "afterword":
+            propagation = "afterword_body"
             continue
         if propagation == "references_entry" and paragraph.type_id in _REFERENCE_ENTRY_TYPES and paragraph.text.strip():
             paragraph.type_id = "references_entry"

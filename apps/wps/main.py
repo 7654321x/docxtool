@@ -83,6 +83,8 @@ def verify_files() -> None:
         "js/bootstrap-log.js", "js/bootstrap-complete.js", "js/ribbon.js", "js/user-error-messages.js", "images/taskpane.svg", "host-runtime.js",
         "taskpane.html", "taskpane.js", "format-config.js", "format-settings.html", "format-settings.js", "format-settings.css", "client-config.json",
         "reader/reader-client.js", "reader/reader-ui.js", "reader/reader.css",
+        "paper/paper-client.js", "paper/paper-ui.js", "paper/paper.css",
+        "paper/paper-format-settings.html", "paper/paper-format-settings.js",
         "images/check.svg", "images/eye.svg", "images/eye-off.svg", "images/taskpane-icons.svg",
         "images/login-window.png", "images/user.svg",
     ]

@@ -437,6 +437,26 @@ function makeHostHarness({
         warning_codes: [],
         nodes: [{ kind: "heading", paragraph_index: 0, level: 1, confidence: 0.95 }],
       };
+    } else if (path === "/v1/paper/bind") {
+      const snapshotParagraphs = body.host_snapshot && Array.isArray(body.host_snapshot.paragraphs)
+        ? body.host_snapshot.paragraphs
+        : [];
+      data = {
+        source_paragraph_count: snapshotParagraphs.length,
+        matched_count: snapshotParagraphs.length,
+        unresolved_count: 0,
+        physical_paragraphs: snapshotParagraphs.map((paragraph) => ({
+          source_physical_paragraph_index: paragraph.host_paragraph_index,
+          host_paragraph_id: paragraph.host_paragraph_id,
+          host_paragraph_index: paragraph.host_paragraph_index,
+          status: "matched_unique",
+          score: 100,
+          candidate_host_paragraph_ids: [paragraph.host_paragraph_id],
+          candidate_host_paragraph_indexes: [paragraph.host_paragraph_index],
+          evidence: ["PHYSICAL_RAW_TEXT_MATCH"],
+          warnings: [],
+        })),
+      };
     } else if (path === "/v1/paper/prepare") {
       data = {
         operation_id: "paper-operation-test",
@@ -723,7 +743,7 @@ function makeTaskpaneHarness(initialState, {
   const ids = [
     "preview", "apply", "format_settings", "add_letterhead", "clear_preview", "health",
     "format_mode", "paper_mode", "reader_mode", "format_mode_tab", "paper_mode_tab", "reader_mode_tab",
-    "paper_preview", "paper_apply", "paper_clear_preview", "paper_refresh_templates", "paper_template",
+    "paper_preview", "paper_apply", "paper_format_settings", "paper_clear_preview", "paper_refresh_templates", "paper_template",
     "paper_message", "paper_error", "paper_warnings", "paper_summary", "paper_rows",
     "format_main_panel",
     "format_scope_mode", "format_page_spec",

@@ -7,7 +7,7 @@ from ..infra.logging_utils import log_event
 
 
 TOC_TYPES = {"toc", "toc_abstract", "toc1", "toc2", "toc3", "toc4", "toc_entry", "toc_field"}
-TOC_SOURCE_TAIL_TYPES = {"references", "acknowledgments", "conclusion"}
+TOC_SOURCE_TAIL_TYPES = {"references", "acknowledgments", "afterword", "conclusion", "appendix"}
 TOC_INSERT_BEFORE_TYPES = {
     "heading1",
     "heading2",

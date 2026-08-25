@@ -46,12 +46,14 @@ _TYPE_TO_KIND = {
     "table_header": PaperNodeKind.TABLE,
     "table_body": PaperNodeKind.TABLE,
     "equation": PaperNodeKind.EQUATION,
-    "conclusion": PaperNodeKind.TITLE,
+    "conclusion": PaperNodeKind.CONCLUSION,
     "conclusion_body": PaperNodeKind.BODY,
     "references": PaperNodeKind.REFERENCES,
     "references_entry": PaperNodeKind.REFERENCES,
     "acknowledgments": PaperNodeKind.ACKNOWLEDGMENTS,
     "acknowledgments_body": PaperNodeKind.ACKNOWLEDGMENTS,
+    "afterword": PaperNodeKind.AFTERWORD,
+    "afterword_body": PaperNodeKind.AFTERWORD,
     "appendix": PaperNodeKind.APPENDIX,
     "appendix_body": PaperNodeKind.APPENDIX,
     "signature": PaperNodeKind.BODY,
@@ -61,12 +63,59 @@ _TYPE_TO_KIND = {
 }
 
 
+def _toc_level_for_paragraph(type_id: str, meta: dict[str, object]) -> int | None:
+    configured = meta.get("toc_level")
+    if isinstance(configured, int) and 1 <= configured <= 4:
+        return configured
+    if type_id in {"toc1", "toc2", "toc3", "toc4"}:
+        return int(type_id[-1])
+    return None
+
+
 class PaperService:
     """Own paper recognition and rendering without importing WPS or web code."""
 
-    def analyze(self, source_path: str | Path, template_id: str) -> PaperAnalysis:
+    def source_physical_paragraphs(
+        self, source_path: str | Path
+    ) -> tuple[tuple[int, str], ...]:
+        """Return source paragraph anchors for a host-neutral binding pass.
+
+        The index is the physical body-block index used by the paper reader,
+        not a WPS paragraph index.  Table blocks are intentionally excluded;
+        the host binder only aligns ordinary document paragraphs and must not
+        turn a table's fallback node index into an editable paragraph range.
+        """
         source = self._require_docx(source_path)
-        config = load_template(template_id)
+        try:
+            document = read_docx(source)
+        except PaperError:
+            raise
+        except Exception as exc:
+            raise PaperDocumentError("PAPER_IMPORT_FAILED") from exc
+        result: list[tuple[int, str]] = []
+        for paragraph in document.paragraphs:
+            source_index = paragraph.meta.get("source_paragraph_index")
+            if (
+                isinstance(source_index, bool)
+                or not isinstance(source_index, int)
+                or paragraph.meta.get("block_type") == "table"
+            ):
+                continue
+            raw_text = paragraph.meta.get("raw_text")
+            if not isinstance(raw_text, str):
+                raw_text = paragraph.text
+            result.append((source_index, raw_text))
+        return tuple(result)
+
+    def analyze(
+        self,
+        source_path: str | Path,
+        template_id: str,
+        *,
+        config: FormatConfig | None = None,
+    ) -> PaperAnalysis:
+        source = self._require_docx(source_path)
+        config = config or load_template(template_id)
         with bind_log_context(stage="paper_recognition", template_id=template_id):
             document = self._read_and_classify(source, config)
             nodes = self._build_nodes(document)
@@ -92,12 +141,14 @@ class PaperService:
         source_path: str | Path,
         output_path: str | Path,
         template_id: str,
+        *,
+        config: FormatConfig | None = None,
     ):
         source = self._require_docx(source_path)
         target = Path(output_path).expanduser().resolve()
         if target.suffix.lower() != ".docx" or target == source:
             raise PaperDocumentError("PAPER_OUTPUT_INVALID")
-        config = load_template(template_id)
+        config = config or load_template(template_id)
         with bind_log_context(stage="paper_pipeline", template_id=template_id):
             document = self._read_and_classify(source, config)
             with log_stage("normalization", engine="PaperNormalizer", module="PaperService", event="paper.normalize"):
@@ -170,12 +221,14 @@ class PaperService:
                 node_id = f"paper-node-{index}"
                 heading_stack.append((level, node_id))
             else:
-                level = None
+                level = _toc_level_for_paragraph(type_id, paragraph.meta) if kind is PaperNodeKind.TOC else None
                 parent_id = heading_stack[-1][1] if heading_stack else None
                 node_id = f"paper-node-{index}"
-            source_index = paragraph.meta.get("source_paragraph_index", index)
-            if not isinstance(source_index, int):
-                source_index = index
+            source_metadata = paragraph.meta.get("source_paragraph_index")
+            source_index = source_metadata if isinstance(source_metadata, int) else index
+            source_paragraph_index = (
+                source_index if paragraph.meta.get("block_type") != "table" else None
+            )
             if kind is PaperNodeKind.UNKNOWN:
                 confidence = 0.0
             elif kind is PaperNodeKind.BODY:
@@ -192,6 +245,7 @@ class PaperService:
                     evidence=(f"type:{type_id}",),
                     label=paragraph.text.strip(),
                     parent_id=parent_id,
+                    source_paragraph_index=source_paragraph_index,
                 )
             )
         return nodes

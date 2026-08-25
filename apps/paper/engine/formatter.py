@@ -7,6 +7,8 @@ from ..infra.logging_utils import bind_log_context, log_event
 
 
 TYPE_TO_NODE = {
+    "cover": "封面字段",
+    "title": "论文题目",
     "body": "正文_段落",
     "heading1": "一级标题",
     "heading2": "二级标题",
@@ -25,6 +27,7 @@ TYPE_TO_NODE = {
     "toc1": "目录_一级标题",
     "toc2": "目录_二级标题",
     "toc3": "目录_三级标题",
+    "toc4": "目录_三级标题",
     "toc_entry": "目录_参考文献",
     "toc_field": "目录_总标题",
     "conclusion": "结论_标题",
@@ -33,8 +36,11 @@ TYPE_TO_NODE = {
     "references_entry": "参考文献_条目",
     "acknowledgments": "致谢_标题",
     "acknowledgments_body": "致谢_正文",
+    "afterword": "后记_标题",
+    "afterword_body": "后记_正文",
     "appendix": "附录_标题",
     "appendix_body": "附录_内容",
+    "appendix_subheading": "附录_子附录标题",
     "figure": "图片_标题",
     "figure_caption": "图片_图注",
     "table": "表格_标题",
@@ -85,6 +91,9 @@ def _to_chinese_numeral(n: int) -> str:
 
 
 def _resolve_rule(paragraph: ParagraphData, config: FormatConfig) -> StyleRule | None:
+    explicit_node = paragraph.meta.get("style_node")
+    if isinstance(explicit_node, str) and explicit_node in config.style_rules:
+        return _resolve_style_rule(explicit_node, config)
     if paragraph.type_id in config.style_rules:
         return _resolve_style_rule(paragraph.type_id, config)
     node = TYPE_TO_NODE.get(paragraph.type_id)

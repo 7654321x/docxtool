@@ -14,8 +14,9 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH, WD_LINE_SPACING, WD_TAB_ALIGNMENT
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Cm, Pt
+from docx.text.paragraph import Paragraph as DocxParagraph
 
-from .docx_assets import copy_element_with_relationships
+from .docx_assets import copy_element_with_relationships, strip_comment_markers
 from .footnotes import FootnoteManager, add_runs_with_footnotes, footnote_ids_in_text
 from ..core.models import BreakAction, DocumentData, FormatConfig, LayoutPlan
 from ..infra.logging_utils import bind_log_context, log_event
@@ -387,6 +388,25 @@ def _number(value) -> float | None:
     return float(match.group(0)) if match else None
 
 
+def _spacing_points(value) -> float | None:
+    """Return an explicit point spacing value, preserving line-based defaults."""
+    amount = _number(value)
+    if amount is None or amount == 0:
+        return None
+    text = str(value).lower()
+    if any(unit in text for unit in ("磅", "pt", "point")):
+        return amount
+    return None
+
+
+def _spacing_length(value, *, char_pt: float = 12):
+    """Return a physical spacing length when a template uses cm or pt units."""
+    text = str(value or "").lower()
+    if not any(unit in text for unit in ("cm", "厘米", "公分", "磅", "pt", "point")):
+        return None
+    return _length(value, char_pt=char_pt)
+
+
 def _font_size_pt(value) -> float | None:
     if value is None:
         return None
@@ -430,28 +450,35 @@ def _char_count(value, *, default_unit: str = "pt") -> float | None:
     return None
 
 
-def _reference_indent_chars(paragraph) -> tuple[float, float]:
+def _set_reference_indent_element(ind, paragraph, *, char_pt: float) -> None:
     properties = paragraph.style.properties if paragraph.style else {}
     extra = paragraph.style.extra if paragraph.style else {}
     before_value = properties.get("text_indent_before") or properties.get("left_indent")
+    hanging_value = extra.get("hanging_indent")
     before_chars = _char_count(before_value, default_unit="字符")
-    hanging_chars = _char_count(extra.get("hanging_indent"), default_unit="字符")
-    return (
-        0.0 if before_chars is None else before_chars,
-        2.5 if hanging_chars is None else hanging_chars,
-    )
+    hanging_chars = _char_count(hanging_value, default_unit="字符")
+    before_length = None if before_chars is not None else _length(before_value, char_pt=char_pt, default_unit="字符")
+    hanging_length = None if hanging_chars is not None else _length(hanging_value, char_pt=char_pt, default_unit="字符")
 
+    if before_chars is not None:
+        ind.set(qn("w:leftChars"), str(int(round(before_chars * 100))))
+        ind.set(qn("w:left"), str(max(0, int(round(before_chars * char_pt * 20)))))
+    elif before_length is not None:
+        ind.set(qn("w:left"), str(max(0, int(round(before_length.twips)))))
+        _clear_indent_attrs(ind, "w:leftChars")
+    else:
+        ind.set(qn("w:leftChars"), "0")
+        ind.set(qn("w:left"), "0")
 
-def _set_reference_indent_element(ind, paragraph, *, char_pt: float) -> None:
-    before_chars, hanging_chars = _reference_indent_chars(paragraph)
-    left = str(int(round(before_chars * 100)))
-    left_twips = str(max(0, int(round(before_chars * char_pt * 20))))
-    hanging = str(int(round(hanging_chars * 100)))
-    hanging_twips = str(max(0, int(round(hanging_chars * char_pt * 20))))
-    ind.set(qn("w:leftChars"), left)
-    ind.set(qn("w:left"), left_twips)
-    ind.set(qn("w:hangingChars"), hanging)
-    ind.set(qn("w:hanging"), hanging_twips)
+    if hanging_chars is not None:
+        ind.set(qn("w:hangingChars"), str(int(round(hanging_chars * 100))))
+        ind.set(qn("w:hanging"), str(max(0, int(round(hanging_chars * char_pt * 20)))))
+    elif hanging_length is not None:
+        ind.set(qn("w:hanging"), str(max(0, int(round(hanging_length.twips)))))
+        _clear_indent_attrs(ind, "w:hangingChars")
+    else:
+        ind.set(qn("w:hangingChars"), "250")
+        ind.set(qn("w:hanging"), str(max(0, int(round(2.5 * char_pt * 20)))))
     _clear_indent_attrs(ind, "w:firstLine", "w:firstLineChars")
 
 
@@ -582,14 +609,38 @@ def _set_paragraph_spacing_lines(para, before_lines=None, after_lines=None) -> N
     if spacing is None:
         spacing = OxmlElement("w:spacing")
         _insert_ordered(pPr, spacing, PPR_ORDER)
-    for attr in ("w:before", "w:after", "w:beforeAutospacing", "w:afterAutospacing"):
-        key = qn(attr)
-        if key in spacing.attrib:
-            del spacing.attrib[key]
     if before_lines is not None:
+        for attr in ("w:before", "w:beforeAutospacing"):
+            key = qn(attr)
+            if key in spacing.attrib:
+                del spacing.attrib[key]
         spacing.set(qn("w:beforeLines"), str(max(0, int(round(before_lines * 100)))))
     if after_lines is not None:
+        for attr in ("w:after", "w:afterAutospacing"):
+            key = qn(attr)
+            if key in spacing.attrib:
+                del spacing.attrib[key]
         spacing.set(qn("w:afterLines"), str(max(0, int(round(after_lines * 100)))))
+
+
+def _set_paragraph_spacing_points(para, before_points=None, after_points=None) -> None:
+    """Set explicit point spacing without overwriting the other paragraph side."""
+    if before_points is None and after_points is None:
+        return
+    p_pr = para._p.get_or_add_pPr()
+    spacing = _ensure_spacing_element(p_pr)
+    if before_points is not None:
+        for attr in ("w:beforeLines", "w:beforeAutospacing"):
+            key = qn(attr)
+            if key in spacing.attrib:
+                del spacing.attrib[key]
+        spacing.set(qn("w:before"), str(max(0, int(round(before_points * 20)))))
+    if after_points is not None:
+        for attr in ("w:afterLines", "w:afterAutospacing"):
+            key = qn(attr)
+            if key in spacing.attrib:
+                del spacing.attrib[key]
+        spacing.set(qn("w:after"), str(max(0, int(round(after_points * 20)))))
 
 
 def _ensure_spacing_element(parent) -> OxmlElement:
@@ -880,23 +931,58 @@ def apply_paragraph_format(para, paragraph) -> None:
 
     _apply_line_spacing(para, properties.get("line_spacing"))
 
-    # 段前 / 段后间距 —— 全部以「行」为单位
-    before_lines = _number(properties.get("space_before"))
-    after_lines = _number(properties.get("space_after"))
-    if before_lines is None:
+    # 段前 / 段后默认按「行」处理；模板明确写“磅”时保留点值语义。
+    before_value = properties.get("space_before")
+    after_value = properties.get("space_after")
+    before_points = _spacing_points(before_value)
+    after_points = _spacing_points(after_value)
+    before_length = _spacing_length(before_value)
+    after_length = _spacing_length(after_value)
+    if before_length is not None:
+        before_points = None
+    if after_length is not None:
+        after_points = None
+    before_lines = None if before_points is not None else _number(before_value)
+    after_lines = None if after_points is not None else _number(after_value)
+    if before_length is not None:
+        before_lines = None
+    if after_length is not None:
+        after_lines = None
+    if before_lines is None and before_points is None:
         before_lines = 0
-    if after_lines is None:
+    if after_lines is None and after_points is None:
         after_lines = 0
-    _set_paragraph_spacing_lines(para, before_lines, after_lines)
+    if before_length is None and after_length is None:
+        _set_paragraph_spacing_lines(para, before_lines, after_lines)
+        _set_paragraph_spacing_points(para, before_points, after_points)
+    else:
+        if before_length is not None:
+            para.paragraph_format.space_before = before_length
+        else:
+            _set_paragraph_spacing_lines(para, before_lines, None)
+            _set_paragraph_spacing_points(para, before_points, None)
+        if after_length is not None:
+            para.paragraph_format.space_after = after_length
+        else:
+            _set_paragraph_spacing_lines(para, None, after_lines)
+            _set_paragraph_spacing_points(para, None, after_points)
 
     # 上方留空 / 下方留空 —— 同样是「行」
-    blank_before = _number(properties.get("blank_before"))
-    blank_after = _number(properties.get("blank_after"))
-    if blank_before is not None or blank_after is not None:
+    blank_before_value = properties.get("blank_before")
+    blank_after_value = properties.get("blank_after")
+    blank_before_length = _spacing_length(blank_before_value)
+    blank_after_length = _spacing_length(blank_after_value)
+    blank_before = _number(blank_before_value)
+    blank_after = _number(blank_after_value)
+    if blank_before_length is not None:
+        para.paragraph_format.space_before = blank_before_length
+    if blank_after_length is not None:
+        para.paragraph_format.space_after = blank_after_length
+    if (blank_before is not None and blank_before_length is None) or (blank_after is not None and blank_after_length is None):
         _set_paragraph_spacing_lines(
             para,
-            blank_before if blank_before is not None else before_lines,
-            blank_after if blank_after is not None else after_lines,
+            blank_before if blank_before is not None and blank_before_length is None else before_lines,
+            blank_after if blank_after is not None and blank_after_length is None else after_lines,
         )
 
     char_pt = _font_size_pt(properties.get("font_size")) or 12
@@ -1060,7 +1146,12 @@ def _is_blank_page_break_paragraph(element) -> bool:
     return True
 
 
-def _apply_layout_after_existing_break(docx: DocxDocument, step, config: FormatConfig) -> bool:
+def _apply_layout_after_existing_break(
+    docx: DocxDocument,
+    step,
+    config: FormatConfig,
+    header_context: dict[str, str],
+) -> bool:
     if step.break_action == BreakAction.NONE:
         return False
 
@@ -1100,6 +1191,7 @@ def _apply_layout_after_existing_break(docx: DocxDocument, step, config: FormatC
             section = docx.add_section(WD_SECTION_START.CONTINUOUS)
         _apply_section_settings(section, config)
         _apply_page_number_rule(section, step.page_number_rule, config)
+        _apply_header_rule(docx, section, step.header_rule, config, header_context)
         log_event(
             "apply_break_action",
             rule_id=_rule_id("WRITE_BREAK_ACTION", step.start_node),
@@ -1117,7 +1209,7 @@ def _apply_layout_after_existing_break(docx: DocxDocument, step, config: FormatC
     return False
 
 
-def _append_original_paragraph_xml(docx, paragraph) -> bool:
+def _append_original_paragraph_xml(docx, paragraph, config: FormatConfig) -> bool:
     original_xml = paragraph.meta.get("cover_original_xml")
     if paragraph.meta.get("asset_passthrough"):
         original_xml = paragraph.meta.get("original_xml")
@@ -1131,6 +1223,12 @@ def _append_original_paragraph_xml(docx, paragraph) -> bool:
         target_part=docx.part,
         strip_section_breaks=True,
     )
+    if paragraph.meta.get("render_passthrough") and not paragraph.meta.get("asset_passthrough"):
+        styled = DocxParagraph(copied_xml, docx)
+        apply_paragraph_format(styled, paragraph)
+        for run in styled.runs:
+            apply_run_fonts(run, paragraph, config)
+    comment_marker_count = strip_comment_markers(copied_xml)
     if (
         _is_blank_page_break_paragraph(copied_xml)
         and _is_blank_page_break_paragraph(_last_body_content_element(docx))
@@ -1156,7 +1254,7 @@ def _append_original_paragraph_xml(docx, paragraph) -> bool:
         rule_id="WRITE_PASSTHROUGH_PARAGRAPH",
         reason="reuse original paragraph XML without rebuilding formatting",
         before={"hasOriginalXml": True},
-        after={"xmlCopied": True},
+        after={"xmlCopied": True, "commentMarkersStripped": comment_marker_count},
         result="OK",
     )
     return True
@@ -1183,6 +1281,7 @@ def _handle_table_passthrough(docx, paragraph) -> bool:
         source_part=paragraph.meta.get("asset_source_part"),
         target_part=docx.part,
     )
+    comment_marker_count = strip_comment_markers(copied_xml)
     _append_body_element(docx, copied_xml)
     log_event(
         "table.passthrough",
@@ -1192,7 +1291,7 @@ def _handle_table_passthrough(docx, paragraph) -> bool:
         rule_id="WRITE_TABLE_PASSTHROUGH",
         reason="reuse original table XML to preserve merged cells and layout",
         before={"tag": tag},
-        after={"xmlCopied": True},
+        after={"xmlCopied": True, "commentMarkersStripped": comment_marker_count},
         result="OK",
     )
     return True
@@ -1252,6 +1351,106 @@ def _add_page_number_footer(section, config: FormatConfig) -> None:
     run._r.append(begin)
     run._r.append(instr)
     run._r.append(end)
+
+
+def _header_context(doc: DocumentData) -> dict[str, str]:
+    """Resolve only the safe, template-defined values used by paper headers."""
+    title = ""
+    school = ""
+    for paragraph in doc.paragraphs:
+        text = str(paragraph.text or "").strip()
+        if not text:
+            continue
+        if not title and paragraph.type_id == "title":
+            title = text
+        if not school and paragraph.type_id == "cover":
+            school = text
+        if title and school:
+            break
+    return {"title": title, "school": school}
+
+
+def _resolve_header_text(value: object, context: dict[str, str]) -> str:
+    text = str(value or "")
+    for key, replacement in context.items():
+        text = text.replace("{" + key + "}", replacement)
+    return text.strip()
+
+
+def _apply_header_run_style(run, config: FormatConfig) -> None:
+    settings = config.global_settings
+    font_name = settings.header_font or settings.western_font or "宋体"
+    font_size = _font_size_pt(settings.header_font_size) or 9
+    r_pr = run._element.get_or_add_rPr()
+    r_fonts = OxmlElement("w:rFonts")
+    for attr in ("w:ascii", "w:hAnsi", "w:eastAsia", "w:cs"):
+        r_fonts.set(qn(attr), str(font_name))
+    _set_unique_ordered(r_pr, qn("w:rFonts"), r_fonts, RPR_ORDER)
+    size_value = str(int(round(font_size * 2)))
+    size = OxmlElement("w:sz")
+    size.set(qn("w:val"), size_value)
+    _set_unique_ordered(r_pr, qn("w:sz"), size, RPR_ORDER)
+    size_cs = OxmlElement("w:szCs")
+    size_cs.set(qn("w:val"), size_value)
+    _set_unique_ordered(r_pr, qn("w:szCs"), size_cs, RPR_ORDER)
+    _sort_known_children(r_pr, RPR_ORDER)
+
+
+def _write_header_part(part, text: str, alignment: str, config: FormatConfig) -> None:
+    part.is_linked_to_previous = False
+    paragraph = part.paragraphs[0] if part.paragraphs else part.add_paragraph()
+    _clear_paragraph(paragraph)
+    paragraph.alignment = ALIGN_MAP.get(alignment, WD_ALIGN_PARAGRAPH.LEFT)
+    if text:
+        run = paragraph.add_run(text)
+        _apply_header_run_style(run, config)
+
+
+def _apply_header_rule(
+    docx: DocxDocument,
+    section,
+    rule: str,
+    config: FormatConfig,
+    context: dict[str, str],
+) -> None:
+    settings = config.global_settings
+    if not settings.header_enabled or not rule or "不" in rule:
+        return
+
+    document_settings = docx.settings._element
+    if settings.header_even_odd:
+        even_odd = OxmlElement("w:evenAndOddHeaders")
+        _set_unique_ordered(document_settings, qn("w:evenAndOddHeaders"), even_odd, SETTINGS_ORDER)
+    section.header.is_linked_to_previous = False
+    _write_header_part(
+        section.header,
+        _resolve_header_text(settings.header_odd_text, context),
+        settings.header_odd_alignment,
+        config,
+    )
+    if settings.header_even_odd:
+        _write_header_part(
+            section.even_page_header,
+            _resolve_header_text(settings.header_even_text, context),
+            settings.header_even_alignment,
+            config,
+        )
+    if settings.header_first_page:
+        section.different_first_page_header_footer = False
+    else:
+        section.different_first_page_header_footer = True
+        _write_header_part(section.first_page_header, "", settings.header_odd_alignment, config)
+    _sort_known_children(document_settings, SETTINGS_ORDER)
+    log_event(
+        "apply_header_rule",
+        rule=rule,
+        rule_id="WRITE_HEADER_RULE",
+        reason="apply configured odd/even paper header at the body section boundary",
+        header_enabled=settings.header_enabled,
+        even_odd=settings.header_even_odd,
+        first_page=settings.header_first_page,
+        result="OK",
+    )
 
 
 def _field_instr_text(value: str):
@@ -1477,7 +1676,21 @@ def apply_template_toc_styles(path: str | Path, config_or_path: FormatConfig | s
     return docx_path
 
 
-def _add_word_toc_field(docx: DocxDocument, config: FormatConfig, max_depth: int = 3) -> None:
+def _word_toc_max_depth(config: FormatConfig) -> int:
+    """Use the template's actual outline contract for the generated Word TOC."""
+    levels: list[int] = []
+    for rule in config.heading_rules:
+        if not rule.include_in_toc:
+            continue
+        level = rule.toc_level if rule.toc_level is not None else rule.level
+        if isinstance(level, int) and level > 0:
+            levels.append(level)
+    return max(levels, default=3)
+
+
+def _add_word_toc_field(docx: DocxDocument, config: FormatConfig, max_depth: int | None = None) -> None:
+    if max_depth is None:
+        max_depth = _word_toc_max_depth(config)
     apply_template_toc_styles_to_document(docx, config)
     paragraph = docx.add_paragraph()
 
@@ -1637,14 +1850,25 @@ def _apply_page_number_rule(section, rule: str, config: FormatConfig) -> None:
     _apply_page_number_rule_to_section(section, rule, config)
 
 
-def _apply_layout_step_to_current_context(docx: DocxDocument, step, config: FormatConfig) -> None:
+def _apply_layout_step_to_current_context(
+    docx: DocxDocument,
+    step,
+    config: FormatConfig,
+    header_context: dict[str, str],
+) -> None:
     """Apply a layout step's section-level settings to the active section."""
     section = docx.sections[-1]
     _apply_section_settings(section, config)
     _apply_page_number_rule_to_section(section, step.page_number_rule, config)
+    _apply_header_rule(docx, section, step.header_rule, config, header_context)
 
 
-def _apply_break_action(docx: DocxDocument, step, config: FormatConfig) -> None:
+def _apply_break_action(
+    docx: DocxDocument,
+    step,
+    config: FormatConfig,
+    header_context: dict[str, str],
+) -> None:
     """Execute a layout step's break action on the document."""
     before = {"paragraphCount": len(docx.paragraphs), "sectionCount": len(docx.sections)}
     if step.break_action == BreakAction.NONE:
@@ -1705,7 +1929,7 @@ def _apply_break_action(docx: DocxDocument, step, config: FormatConfig) -> None:
     # If none exist yet the default section already covers it, but it still
     # needs the configured page-number rule for front matter such as abstracts.
     if len(docx.paragraphs) == 0:
-        _apply_layout_step_to_current_context(docx, step, config)
+        _apply_layout_step_to_current_context(docx, step, config, header_context)
         log_event(
             "apply_break_action",
             rule_id=_rule_id("WRITE_BREAK_ACTION", step.start_node),
@@ -1723,6 +1947,7 @@ def _apply_break_action(docx: DocxDocument, step, config: FormatConfig) -> None:
     new_section = docx.add_section(start_type)
     _apply_section_settings(new_section, config)
     _apply_page_number_rule_to_section(new_section, step.page_number_rule, config)
+    _apply_header_rule(docx, new_section, step.header_rule, config, header_context)
     log_event(
         "apply_break_action",
         rule_id=_rule_id("WRITE_BREAK_ACTION", step.start_node),
@@ -1803,6 +2028,7 @@ def write_docx(
         docx = DocxDocument()
         _normalize_document_paragraph_defaults(docx)
         _apply_section_settings(docx.sections[0], config)
+        header_context = _header_context(doc)
         footnote_manager = FootnoteManager(config.style_rules.get("脚注"))
         triggered: set[str] = set()
         reference_num_id: str | None = None
@@ -1829,8 +2055,8 @@ def write_docx(
                 for step in layout.steps:
                     if step.start_node == node and node not in triggered:
                         triggered.add(node)
-                        if not _apply_layout_after_existing_break(docx, step, config):
-                            _apply_break_action(docx, step, config)
+                        if not _apply_layout_after_existing_break(docx, step, config, header_context):
+                            _apply_break_action(docx, step, config, header_context)
                         did_layout_break = True
                         break
 
@@ -1857,7 +2083,7 @@ def write_docx(
                     result="OK",
                 )
 
-            if _append_original_paragraph_xml(docx, paragraph):
+            if _append_original_paragraph_xml(docx, paragraph, config):
                 continue
 
             if _handle_table_passthrough(docx, paragraph):

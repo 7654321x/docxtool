@@ -88,6 +88,7 @@ SAFE_WPS_LOG_FIELDS = frozenset(
         "bridge_ready", "command_sequence",
         "book_id_short", "chapter_count", "encoding", "size_bytes",
         "preview_confirmed_count", "preview_eligible_count", "preview_review_count",
+        "body_node_count", "body_bound_count", "body_unresolved_count", "node_count",
         "conversion_state", "inline_shape_count", "mismatch_count", "section_count",
         "shape_count", "source_format", "target_format", "target_state", "wpsjs_version",
         "document_number_length", "mark_length", "replaceable", "separator_style",

@@ -743,13 +743,16 @@ class DocumentTransactionManager:
         operation_id: str,
         template_id: str,
         request_id: str,
+        config=None,
+        profile_id: str = "",
+        profile_revision: int = 0,
     ) -> FormatResult:
         from apps.paper import PaperService
 
         with document_log_context(
             source, self.log_dir, operation_id, request_id
         ) as log_path:
-            result = PaperService().format(source, temporary, template_id)
+            result = PaperService().format(source, temporary, template_id, config=config)
         warnings = result.get("warnings", [])
         if not isinstance(warnings, list):
             warnings = []
@@ -765,6 +768,8 @@ class DocumentTransactionManager:
             export_stats={
                 "compatibility_warnings": [str(item) for item in warnings],
                 "paper_template_id": template_id,
+                "paper_profile_id": profile_id or f"system:{template_id}",
+                "paper_profile_revision": profile_revision,
             },
         )
 
@@ -1088,6 +1093,9 @@ class DocumentTransactionManager:
         template_id: str,
         *,
         request_id: str = "",
+        config=None,
+        profile_id: str = "",
+        profile_revision: int = 0,
     ) -> FormatOperation:
         if not isinstance(template_id, str) or not template_id.strip():
             raise DocumentTransactionError("PAPER_TEMPLATE_REQUIRED")
@@ -1099,6 +1107,9 @@ class DocumentTransactionManager:
                 operation_id,
                 template_id.strip(),
                 request_id,
+                config,
+                profile_id,
+                profile_revision,
             )
 
         return self._prepare_document(

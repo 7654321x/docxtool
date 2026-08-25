@@ -11,6 +11,7 @@ from typing import Any
 class PaperNodeKind(str, Enum):
     COVER = "cover"
     TITLE = "title"
+    CONCLUSION = "conclusion"
     ABSTRACT = "abstract"
     ABSTRACT_KEYWORDS = "abstract_keywords"
     ENGLISH_ABSTRACT = "english_abstract"
@@ -23,6 +24,7 @@ class PaperNodeKind(str, Enum):
     EQUATION = "equation"
     REFERENCES = "references"
     ACKNOWLEDGMENTS = "acknowledgments"
+    AFTERWORD = "afterword"
     APPENDIX = "appendix"
     UNKNOWN = "unknown"
 
@@ -46,6 +48,7 @@ class PaperNode:
     evidence: tuple[str, ...] = ()
     label: str = ""
     parent_id: str | None = None
+    source_paragraph_index: int | None = None
 
 
 @dataclass(frozen=True)

@@ -549,6 +549,25 @@ def test_wps_log_accepts_style_profile_diagnostic():
     assert sanitize_wps_log_fields({"style_profile": "wps_docxtool"}) == {
         "style_profile": "wps_docxtool"
     }
+
+
+def test_wps_log_accepts_paper_body_binding_diagnostics():
+    assert sanitize_wps_log_fields(
+        {
+            "node_count": 130,
+            "body_node_count": 110,
+            "body_bound_count": 108,
+            "body_unresolved_count": 2,
+            "raw_text": "正文不应进入日志",
+        }
+    ) == {
+        "node_count": 130,
+        "body_node_count": 110,
+        "body_bound_count": 108,
+        "body_unresolved_count": 2,
+    }
+
+
 def test_wps_log_accepts_taskpane_scroll_diagnostics():
     fields = sanitize_wps_log_fields(
         {

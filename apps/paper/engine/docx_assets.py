@@ -10,6 +10,20 @@ def has_relationship_references(element) -> bool:
     return bool(_relationship_attributes(element, include_section_references=False))
 
 
+def strip_comment_markers(element) -> int:
+    """Remove comment anchors that cannot be preserved by a rebuilt package."""
+    marker_names = {"commentRangeStart", "commentRangeEnd", "commentReference"}
+    markers = [
+        (parent, child)
+        for parent in element.iter()
+        for child in list(parent)
+        if _local_name(child) in marker_names
+    ]
+    for parent, child in markers:
+        parent.remove(child)
+    return len(markers)
+
+
 def copy_element_with_relationships(element, *, source_part, target_part, strip_section_breaks: bool = False):
     copied = deepcopy(element)
     if strip_section_breaks:

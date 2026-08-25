@@ -6,7 +6,7 @@ from ..core.models import DocumentData, FormatConfig
 from ..infra.logging_utils import bind_log_context, log_event, preview_text
 
 
-REFERENCE_STOP_TYPES = {"acknowledgments", "appendix", "heading1", "conclusion"}
+REFERENCE_STOP_TYPES = {"acknowledgments", "afterword", "appendix", "heading1", "conclusion"}
 REFERENCE_ENTRY_TYPES = {"body", "heading4", "references_entry"}
 FRONT_START_TYPES = {"chinese_abstract", "english_abstract", "toc"}
 FRONT_START_RE = re.compile(r"^(摘\s*要|Abstract|目\s*录|目录)$", re.IGNORECASE)

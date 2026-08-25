@@ -31,6 +31,9 @@ class GlobalSettings:
     margin_bottom: str = "2.5cm"
     margin_left: str = "2.8cm"
     margin_right: str = "2.6cm"
+    default_line_spacing: str = "1.5"
+    default_space_before: str = "0磅"
+    default_space_after: str = "0磅"
     western_font: str = "Times New Roman"
     digit_font: str = "Times New Roman"
     formula_font: str = "Cambria Math"
@@ -39,6 +42,15 @@ class GlobalSettings:
     page_number_font: str = "Times New Roman"
     page_number_font_size: str = "小五"
     page_number_alignment: str = "居中"
+    header_enabled: bool = False
+    header_odd_text: str = ""
+    header_even_text: str = ""
+    header_font: str = "宋体"
+    header_font_size: str = "小五"
+    header_odd_alignment: str = "右对齐"
+    header_even_alignment: str = "左对齐"
+    header_first_page: bool = False
+    header_even_odd: bool = True
     western_font_exceptions: frozenset[str] = frozenset()
     punctuation_fix_enabled: bool = False
     punctuation_fix_scope_nodes: frozenset[str] = frozenset()
@@ -52,6 +64,7 @@ class FlowRule:
     start_node: str
     break_action: BreakAction
     page_number_rule: str
+    header_rule: str = ""
 
 
 @dataclass(frozen=True)
@@ -110,6 +123,7 @@ class LayoutStep:
     start_node: str
     break_action: BreakAction
     page_number_rule: str
+    header_rule: str = ""
 
 
 @dataclass(frozen=True)

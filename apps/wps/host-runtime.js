@@ -10,7 +10,7 @@
   }
   const TASKPANE_KEY = "docxtool_wps_taskpane_id_v1";
   const TASKPANE_VERSION_KEY = "docxtool_wps_taskpane_version_v1";
-  const TASKPANE_PAGE_VERSION = "29";
+  const TASKPANE_PAGE_VERSION = "30";
   const TASKPANE_DEFAULT_WIDTH = 422;
   const PREVIEW_KEY_PREFIX = "docxtool_wps_preview_v2:";
   const PAPER_PREVIEW_KEY_PREFIX = "docxtool_wps_paper_preview_v1:";
@@ -35,7 +35,7 @@
   let logTransportFailureReported = false;
   let logTransportUnavailableReported = false;
   const SAFE_DETAIL_FIELDS = new Set([
-    "application_available", "applied_count", "applied_total", "batch_index", "binding_status", "block_count", "bootstrap_id",
+    "application_available", "applied_count", "applied_total", "batch_index", "binding_status", "block_count", "bootstrap_id", "node_count",
     "block_index", "blocks", "busy", "command", "compatibility_warnings", "confirmed_count",
     "config_present", "control_port", "control_url_present", "docxtool_version", "duration_ms", "error_code", "error_type", "flushed_count",
     "headings", "host_instance_id_short", "host_paragraph_index", "http_status", "interval_ms", "method",
@@ -48,7 +48,8 @@
     "deleted_count", "document_id_short", "event_sequence", "log_file", "pending_present", "slot_occupied",
     "callbacks_registered", "state", "host_ready", "cleared_count", "cause_event",
     "primary_error_code", "previous_status", "current_status", "preview_confirmed_count",
-    "preview_eligible_count", "preview_review_count", "warning_code",
+    "preview_eligible_count", "preview_review_count", "body_node_count", "body_bound_count",
+    "body_unresolved_count", "warning_code",
     "conversion_state", "inline_shape_count", "mismatch_count", "section_count",
     "shape_count", "source_format", "target_format", "target_state",
     "bridge_ready", "command_sequence", "generation_changed", "host_generation",
@@ -1893,6 +1894,7 @@
     const names = {
       cover: "封面信息",
       title: "论文题目",
+      conclusion: "结语",
       abstract: "中文摘要",
       abstract_keywords: "中文关键词",
       english_abstract: "英文摘要",
@@ -1904,6 +1906,7 @@
       equation: "公式",
       references: "参考文献",
       acknowledgments: "致谢",
+      afterword: "后记",
       appendix: "附录",
       body: "正文",
       unknown: "未分类内容"
@@ -1914,29 +1917,80 @@
     return names[node && node.kind] || "未分类内容";
   }
 
-  async function bindPaperAnalysis(analysis, hostSnapshot, requestContext) {
+  async function bindPaperAnalysis(analysis, hostSnapshot, paperBinding, requestContext) {
     const paragraphs = new Map(
       (hostSnapshot.paragraphs || []).map((item) => [item.host_paragraph_index, item])
     );
+    if (!paperBinding || !Array.isArray(paperBinding.physical_paragraphs)) {
+      throw new Error("PAPER_BINDING_RESPONSE_INVALID");
+    }
+    const physicalBindings = new Map();
+    for (const binding of paperBinding.physical_paragraphs) {
+      const sourceIndex = binding && binding.source_physical_paragraph_index;
+      if (!Number.isInteger(sourceIndex) || physicalBindings.has(sourceIndex)) {
+        throw new Error("PAPER_BINDING_RESPONSE_INVALID");
+      }
+      physicalBindings.set(sourceIndex, binding);
+    }
     const nodes = Array.isArray(analysis && analysis.nodes) ? analysis.nodes : [];
     const items = [];
     let unresolved = 0;
+    let bodyNodeCount = 0;
+    let bodyBoundCount = 0;
+    let bodyUnresolvedCount = 0;
+    let firstTocIndex = -1;
+    let tocTitleIndex = -1;
     for (let index = 0; index < nodes.length; index += 1) {
       const node = nodes[index] || {};
-      if (["body", "unknown"].includes(node.kind)) continue;
-      const paragraphIndex = Number(node.paragraph_index);
-      const hostParagraph = Number.isInteger(paragraphIndex) ? paragraphs.get(paragraphIndex) : null;
-      if (!hostParagraph || hostParagraph.is_in_table || typeof hostParagraph.raw_text !== "string" || !hostParagraph.raw_text) {
+      if (node.kind !== "toc") continue;
+      if (firstTocIndex < 0) firstTocIndex = index;
+      if (tocTitleIndex < 0 && !Number.isInteger(node.level)) tocTitleIndex = index;
+    }
+    const tocPreviewIndex = tocTitleIndex >= 0 ? tocTitleIndex : firstTocIndex;
+    for (let index = 0; index < nodes.length; index += 1) {
+      const node = nodes[index] || {};
+      if (node.kind === "unknown") continue;
+      if (node.kind === "toc" && index !== tocPreviewIndex) continue;
+      if (node.kind === "table") {
         unresolved += 1;
+        continue;
+      }
+      const isBody = node.kind === "body";
+      if (isBody) bodyNodeCount += 1;
+      const hasSourceIndex = Object.prototype.hasOwnProperty.call(node, "source_paragraph_index");
+      const rawSourceIndex = hasSourceIndex ? node.source_paragraph_index : node.paragraph_index;
+      const sourceParagraphIndex = Number.isInteger(rawSourceIndex) && rawSourceIndex >= 0
+        ? rawSourceIndex : null;
+      const sourceBinding = Number.isInteger(sourceParagraphIndex)
+        ? physicalBindings.get(sourceParagraphIndex)
+        : null;
+      const hostParagraphIndex = sourceBinding && Number.isInteger(sourceBinding.host_paragraph_index)
+        ? sourceBinding.host_paragraph_index
+        : null;
+      const hostParagraph = Number.isInteger(hostParagraphIndex)
+        ? paragraphs.get(hostParagraphIndex)
+        : null;
+      const bindingStatus = sourceBinding && String(sourceBinding.status || "");
+      const matched = bindingStatus === "matched_unique" || bindingStatus === "matched_review";
+      if (!matched || !hostParagraph
+          || (sourceBinding.host_paragraph_id
+            && sourceBinding.host_paragraph_id !== hostParagraph.host_paragraph_id)
+          || hostParagraph.story_type !== "main"
+          || hostParagraph.is_in_table || typeof hostParagraph.raw_text !== "string"
+          || !hostParagraph.raw_text.trim()) {
+        unresolved += 1;
+        if (isBody) bodyUnresolvedCount += 1;
         continue;
       }
       const raw = hostParagraph.raw_text;
       const rawHash = await sha256(raw);
+      const publicBindingStatus = bindingStatus === "matched_review" ? "review" : "confirmed";
       items.push({
         domain: "paper",
         block_index: index,
-        paragraph_index: paragraphIndex,
-        host_paragraph_index: paragraphIndex,
+        paragraph_index: hostParagraphIndex,
+        source_paragraph_index: sourceParagraphIndex,
+        host_paragraph_index: hostParagraphIndex,
         host_raw_start_utf16: 0,
         host_raw_end_utf16: raw.length,
         host_paragraph_raw_sha256: rawHash,
@@ -1944,19 +1998,30 @@
         type_id: `paper_${String(node.kind || "unknown")}`,
         role_name: paperRoleName(node),
         confidence: Number(node.confidence || 0),
-        binding_status: "confirmed",
-        recommended_action: "verify_host_range",
-        review_level: Number(node.confidence || 0) < 0.85 ? "review" : "confirmed",
+        binding_status: publicBindingStatus,
+        recommended_action: publicBindingStatus === "review" ? "preview_only" : "verify_host_range",
+        review_level: publicBindingStatus === "review" || Number(node.confidence || 0) < 0.85
+          ? "review" : "confirmed",
         preview_eligible: true
       });
+      if (isBody) bodyBoundCount += 1;
     }
     log("INFO", "paper.preview.binding.completed", "论文识别结果已绑定到 WPS 文档范围", {
       ...contextDetails(requestContext),
       node_count: nodes.length,
       preview_eligible_count: items.length,
-      unresolved_count: unresolved
+      unresolved_count: unresolved,
+      body_node_count: bodyNodeCount,
+      body_bound_count: bodyBoundCount,
+      body_unresolved_count: bodyUnresolvedCount
     });
-    return { items, unresolved };
+    return {
+      items,
+      unresolved,
+      body_node_count: bodyNodeCount,
+      body_bound_count: bodyBoundCount,
+      body_unresolved_count: bodyUnresolvedCount
+    };
   }
 
   async function runPaperPreview(requestContext, documentContext) {
@@ -1969,14 +2034,27 @@
       stage = "paper_recognition";
       const analysis = await api(
         "/v1/paper/analyze",
-        { source_path: sourcePath, template_id: requestContext.paper_template_id },
+        {
+          source_path: sourcePath,
+          template_id: requestContext.paper_template_id,
+          paper_profile_id: requestContext.paper_profile_id,
+          paper_profile_revision: requestContext.paper_profile_revision,
+        },
         undefined,
         requestContext
       );
       writeState({ status: "RUNNING", stage: "paper_host_snapshot", message: "论文识别完成，正在验证当前文档位置…" });
       stage = "paper_host_snapshot";
       const hostSnapshot = await buildHostSnapshot(requestContext);
-      const binding = await bindPaperAnalysis(analysis, hostSnapshot, requestContext);
+      writeState({ status: "RUNNING", stage: "paper_binding", message: "正在验证论文识别结果与当前文档位置…" });
+      stage = "paper_binding";
+      const paperBinding = await api(
+        "/v1/paper/bind",
+        { source_path: sourcePath, host_snapshot: hostSnapshot },
+        undefined,
+        requestContext
+      );
+      const binding = await bindPaperAnalysis(analysis, hostSnapshot, paperBinding, requestContext);
       stage = "paper_comments";
       const applied = await applyPreviewComments(
         binding.items,
@@ -1991,7 +2069,9 @@
         heading_count: Number(analysis.heading_count || 0),
         node_count: Array.isArray(analysis.nodes) ? analysis.nodes.length : 0,
         warning_codes: Array.isArray(analysis.warning_codes) ? analysis.warning_codes : [],
-        unresolved_count: binding.unresolved
+        unresolved_count: binding.unresolved,
+        paper_profile_id: String(analysis.paper_profile_id || requestContext.paper_profile_id || ""),
+        paper_profile_revision: Number(analysis.paper_profile_revision || requestContext.paper_profile_revision || 0),
       };
       const paperRows = binding.items.map((item) => ({
         role_name: item.role_name,
@@ -3001,7 +3081,9 @@
         "/v1/paper/prepare",
         {
           source_path: sourcePath,
-          template_id: requestContext.paper_template_id
+          template_id: requestContext.paper_template_id,
+          paper_profile_id: requestContext.paper_profile_id,
+          paper_profile_revision: requestContext.paper_profile_revision,
         },
         undefined,
         requestContext
@@ -3302,6 +3384,8 @@
       format_scope: command.format_scope || null,
       format_config: command.format_config || null,
       paper_template_id: command.paper_template_id || "",
+      paper_profile_id: command.paper_profile_id || "",
+      paper_profile_revision: Number.isInteger(command.paper_profile_revision) ? command.paper_profile_revision : 0,
       letterhead: command.letterhead || null
     });
     lastRequestId = command.request_id;

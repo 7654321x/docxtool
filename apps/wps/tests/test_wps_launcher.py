@@ -38,6 +38,11 @@ def test_verify_files_requires_new_bootstrap_files(monkeypatch, tmp_path):
         "reader/reader-client.js",
         "reader/reader-ui.js",
         "reader/reader.css",
+        "paper/paper-client.js",
+        "paper/paper-ui.js",
+        "paper/paper.css",
+        "paper/paper-format-settings.html",
+        "paper/paper-format-settings.js",
         "account_store.py",
         "account_runtime.py",
         "format_profile_store.py",
@@ -88,7 +93,7 @@ def test_taskpane_scrolls_content_without_moving_header():
     assert 'load("./reader/reader-ui.js?v=8")' in source
     assert 'load("./format-config.js?v=2")' in source
     assert 'load("./js/user-error-messages.js?v=2")' in source
-    assert 'load("./taskpane.js?v=29")' in source
+    assert 'load("./taskpane.js?v=30")' in source
 
 def test_taskpane_format_settings_opens_the_central_dialog():
     root = Path(__file__).resolve().parents[1]

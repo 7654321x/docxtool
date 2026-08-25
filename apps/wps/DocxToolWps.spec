@@ -59,6 +59,10 @@ for directory in ("js", "images", "reader"):
         if source.is_file():
             destination = str(source.relative_to(wps_root).parent)
             datas.append((str(source), destination))
+for source in (wps_root / "paper").rglob("*"):
+    if source.is_file():
+        destination = str(source.relative_to(wps_root).parent)
+        datas.append((str(source), destination))
 datas.append((str(client_config), "."))
 
 a = Analysis(

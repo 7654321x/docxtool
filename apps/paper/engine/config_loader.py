@@ -32,6 +32,9 @@ def _as_dict(value: Any, code: str) -> dict[str, Any]:
 
 def _global_settings(raw: Any) -> GlobalSettings:
     values = _as_dict(raw, "PAPER_TEMPLATE_GLOBAL_SETTINGS_INVALID")
+    header = values.get("header", {})
+    if not isinstance(header, dict):
+        raise PaperTemplateError("PAPER_TEMPLATE_GLOBAL_SETTINGS_INVALID")
     exceptions = values.get("western_font_exceptions", [])
     if not isinstance(exceptions, list) or not all(isinstance(item, str) for item in exceptions):
         raise PaperTemplateError("PAPER_TEMPLATE_GLOBAL_SETTINGS_INVALID")
@@ -42,6 +45,9 @@ def _global_settings(raw: Any) -> GlobalSettings:
         margin_bottom=str(values.get("margin_bottom", "2.5cm")),
         margin_left=str(values.get("margin_left", "2.8cm")),
         margin_right=str(values.get("margin_right", "2.6cm")),
+        default_line_spacing=str(values.get("default_line_spacing", "1.5")),
+        default_space_before=str(values.get("default_space_before", "0磅")),
+        default_space_after=str(values.get("default_space_after", "0磅")),
         western_font=str(values.get("western_font", "Times New Roman")),
         digit_font=str(values.get("digit_font", "Times New Roman")),
         formula_font=str(values.get("formula_font", "Cambria Math")),
@@ -50,6 +56,21 @@ def _global_settings(raw: Any) -> GlobalSettings:
         page_number_font=str(values.get("page_number_font", "Times New Roman")),
         page_number_font_size=str(values.get("page_number_font_size", "小五")),
         page_number_alignment=str(values.get("page_number_alignment", "居中")),
+        header_enabled=bool(header.get("enabled", values.get("header_enabled", False))),
+        header_odd_text=str(header.get("odd_text", values.get("header_odd_text", ""))),
+        header_even_text=str(header.get("even_text", values.get("header_even_text", ""))),
+        header_font=str(header.get("font", values.get("header_font", "宋体"))),
+        header_font_size=str(header.get("font_size", values.get("header_font_size", "小五"))),
+        header_odd_alignment=str(
+            header.get("odd_alignment", values.get("header_odd_alignment", "右对齐"))
+        ),
+        header_even_alignment=str(
+            header.get("even_alignment", values.get("header_even_alignment", "左对齐"))
+        ),
+        header_first_page=bool(
+            header.get("first_page", values.get("header_first_page", False))
+        ),
+        header_even_odd=bool(header.get("even_odd", values.get("header_even_odd", True))),
         western_font_exceptions=frozenset(exceptions),
         punctuation_fix_enabled=bool(values.get("punctuation_fix_enabled", True)),
         punctuation_fix_scope_nodes=frozenset(values.get("punctuation_fix_scope_nodes", [])),
@@ -75,6 +96,7 @@ def _flow_rules(raw: Any) -> list[FlowRule]:
                 start_node=_required_text(value.get("start_node"), "PAPER_TEMPLATE_FLOW_RULE_INVALID"),
                 break_action=action,
                 page_number_rule=str(value.get("page_number_rule", "")),
+                header_rule=str(value.get("header_rule", "")),
             )
         )
     return sorted(rules, key=lambda item: item.order)
@@ -128,12 +150,22 @@ def _heading_rules(raw: Any) -> list[HeadingRule]:
     return result
 
 
-def load_template_config(path: str | Path) -> FormatConfig:
-    source = Path(path).resolve()
-    try:
-        raw = json.loads(source.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise PaperTemplateError("PAPER_TEMPLATE_READ_FAILED") from exc
+def load_template_config_from_mapping(
+    raw: dict[str, Any], *, source_path: str | Path = "<paper-profile>"
+) -> FormatConfig:
+    """Validate one paper profile through the same loader as built-in JSON.
+
+    Profile editors may change formatting values, but they must not bypass the
+    template parser or introduce a second interpretation of the paper config.
+    ``source_path`` is diagnostic metadata only and is never returned to WPS.
+    """
+    # Mapping-backed profiles are validated in memory and do not have a real
+    # source file.  Keep a stable, platform-safe diagnostic path instead of
+    # resolving the angle-bracket sentinel on Windows, where ``<`` and ``>``
+    # are invalid path characters.
+    source = Path(source_path)
+    if str(source_path) == "<paper-profile>":
+        source = Path("paper-profile.json")
     root = _as_dict(raw, "PAPER_TEMPLATE_INVALID")
     config = FormatConfig(
         name=_required_text(root.get("name"), "PAPER_TEMPLATE_NAME_REQUIRED"),
@@ -152,3 +184,15 @@ def load_template_config(path: str | Path) -> FormatConfig:
         heading_rule_count=len(config.heading_rules),
     )
     return config
+
+
+def load_template_config(path: str | Path) -> FormatConfig:
+    source = Path(path).resolve()
+    try:
+        raw = json.loads(source.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PaperTemplateError("PAPER_TEMPLATE_READ_FAILED") from exc
+    return load_template_config_from_mapping(raw, source_path=source)
+
+
+__all__ = ["load_template_config", "load_template_config_from_mapping"]

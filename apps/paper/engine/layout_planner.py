@@ -12,6 +12,7 @@ def plan_layout(doc: DocumentData, config: FormatConfig) -> LayoutPlan:
             start_node=rule.start_node,
             break_action=rule.break_action,
             page_number_rule=rule.page_number_rule,
+            header_rule=rule.header_rule,
         )
         for rule in config.flow_rules
     ]
@@ -23,6 +24,7 @@ def plan_layout(doc: DocumentData, config: FormatConfig) -> LayoutPlan:
             start_node=step.start_node,
             break_action=step.break_action.value,
             page_number_rule=step.page_number_rule,
+            header_rule=step.header_rule,
         )
     log_event("plan_layout.done", layout_steps=len(plan.steps))
     return plan
