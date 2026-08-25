@@ -416,6 +416,20 @@ def _font_size_pt(value) -> float | None:
     return _number(value)
 
 
+def _line_spacing_spec(value) -> tuple[float, bool] | None:
+    """Return ``(amount, is_multiple)`` using the template's explicit unit."""
+
+    amount = _number(value)
+    if amount is None:
+        return None
+    text = str(value or "").lower()
+    point_value = any(unit in text for unit in ("磅", "pt", "point"))
+    multiple_value = any(unit in text for unit in ("倍", "行", "line")) or (
+        not point_value and amount < 5
+    )
+    return amount, multiple_value
+
+
 def _length(value, *, char_pt: float = 12, default_unit: str = "pt"):
     amount = _number(value)
     if amount is None:
@@ -683,12 +697,15 @@ def _normalize_document_paragraph_defaults(docx: DocxDocument) -> None:
 
 
 def _page_dimensions(page_size: str, orientation: str):
+    if str(page_size).strip().upper() != "A4":
+        raise ValueError("PAPER_PAGE_SIZE_UNSUPPORTED")
     width, height = Cm(21), Cm(29.7)
-    if str(page_size).upper() != "A4":
-        width, height = Cm(21), Cm(29.7)
-    if "横" in str(orientation).lower() or str(orientation).lower() == "landscape":
+    orientation_value = str(orientation).strip().lower()
+    if orientation_value in {"横向", "landscape"}:
         return height, width, WD_ORIENT.LANDSCAPE
-    return width, height, WD_ORIENT.PORTRAIT
+    if orientation_value in {"纵向", "portrait"}:
+        return width, height, WD_ORIENT.PORTRAIT
+    raise ValueError("PAPER_ORIENTATION_UNSUPPORTED")
 
 
 def _section_snapshot(section) -> dict[str, object]:
@@ -910,10 +927,11 @@ def apply_run_fonts(run, paragraph, config: FormatConfig) -> None:
 
 
 def _apply_line_spacing(para, value) -> None:
-    amount = _number(value)
-    if amount is None:
+    spec = _line_spacing_spec(value)
+    if spec is None:
         return
-    if amount < 5:
+    amount, multiple_value = spec
+    if multiple_value:
         para.paragraph_format.line_spacing_rule = WD_LINE_SPACING.MULTIPLE
         para.paragraph_format.line_spacing = amount
     else:
@@ -1363,7 +1381,7 @@ def _header_context(doc: DocumentData) -> dict[str, str]:
             continue
         if not title and paragraph.type_id == "title":
             title = text
-        if not school and paragraph.type_id == "cover":
+        if not school and paragraph.meta.get("style_node") == "学校名称":
             school = text
         if title and school:
             break
@@ -1489,10 +1507,11 @@ def _style_element(styles_el, style_id: str, name: str):
 def _style_spacing_from_rule(properties: dict) -> OxmlElement | None:
     spacing = OxmlElement("w:spacing")
     changed = False
-    line_spacing = _number(properties.get("line_spacing"))
-    if line_spacing is not None:
+    line_spacing_spec = _line_spacing_spec(properties.get("line_spacing"))
+    if line_spacing_spec is not None:
+        line_spacing, multiple_value = line_spacing_spec
         changed = True
-        if line_spacing < 5:
+        if multiple_value:
             spacing.set(qn("w:line"), str(max(0, int(round(line_spacing * 240)))))
             spacing.set(qn("w:lineRule"), "auto")
         else:

@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.8.7 - 2026-08-26
+
+- Tightened paper profile editing to preserve system-template structure and reject invalid or immutable settings.
+- Refined paper formatting settings, header school-name binding, profile selection semantics, and DOCX output regressions.
+
 ## 5.8.6 - 2026-08-25
 
 - Fixed Xizheng continuation page-number rules so descriptive rules such as “续前节小写罗马” and “续前节阿拉伯” continue the preceding section instead of restarting numbering.

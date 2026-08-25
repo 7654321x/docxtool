@@ -433,7 +433,7 @@
   }
 
   function paperFormatSettingsDialogUrl(templateId) {
-    const url = new URL("paper/paper-format-settings.html?v=3", window.location.href);
+    const url = new URL("paper/paper-format-settings.html?v=4", window.location.href);
     url.searchParams.set("template_id", templateId);
     return url.href;
   }

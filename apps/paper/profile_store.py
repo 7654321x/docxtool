@@ -9,7 +9,9 @@ settings page.
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import deepcopy
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -27,6 +29,185 @@ from .templates import list_templates, template_mapping
 MAX_PROFILE_NAME_CHARS = 80
 MAX_PROFILE_CONFIG_BYTES = 256 * 1024
 DEFAULT_SYSTEM_TEMPLATE_ID = "xizheng"
+
+
+# A custom profile is a formatting overlay on one shipped template.  These
+# names are intentionally finite: flow/recognition/pagination contracts stay
+# owned by the system template and cannot be introduced by a client payload.
+_EDITABLE_GLOBAL_SETTINGS = frozenset(
+    {
+        "page_size",
+        "orientation",
+        "margin_top",
+        "margin_bottom",
+        "margin_left",
+        "margin_right",
+        "western_font",
+        "digit_font",
+        "formula_font",
+        "header_distance",
+        "footer_distance",
+        "page_number_font",
+        "page_number_font_size",
+        "page_number_alignment",
+    }
+)
+_EDITABLE_HEADER_SETTINGS = frozenset(
+    {
+        "enabled",
+        "odd_text",
+        "even_text",
+        "font",
+        "font_size",
+        "odd_alignment",
+        "even_alignment",
+        "first_page",
+        "even_odd",
+    }
+)
+_EDITABLE_STYLE_PROPERTIES = frozenset(
+    {
+        "font",
+        "font_size",
+        "bold",
+        "alignment",
+        "first_line_indent",
+        "left_indent",
+        "line_spacing",
+        "space_before",
+        "space_after",
+        "blank_before",
+        "blank_after",
+        "numbering_format",
+        "numbering_type",
+        "outline_level",
+        "leader",
+    }
+)
+_EDITABLE_STYLE_EXTRA = frozenset({"hanging_indent"})
+_VALID_ALIGNMENTS = frozenset({"左对齐", "右对齐", "居中", "两端对齐"})
+_VALID_ORIENTATIONS = frozenset({"纵向", "横向"})
+_VALID_NUMBERING_TYPES = frozenset({"中文", "阿拉伯"})
+_VALID_LEADERS = frozenset({"点线", "空格"})
+_VALID_FONT_SIZES = frozenset(
+    {
+        "初号",
+        "小初",
+        "一号",
+        "小一",
+        "二号",
+        "小二",
+        "三号",
+        "小三",
+        "四号",
+        "小四",
+        "五号",
+        "小五",
+        "六号",
+        "小六",
+        "七号",
+        "八号",
+    }
+)
+_NUMBER_RE = re.compile(r"^-?(?:\d+\.?\d*|\.\d+)$")
+_LENGTH_RE = re.compile(
+    r"^-?(?:\d+\.?\d*|\.\d+)\s*(?:字符|字元|char(?:acter)?|磅|pt|point|cm|厘米|公分|行|line)$",
+    re.IGNORECASE,
+)
+_UNIT_RE = re.compile(
+    r"^-?(?:\d+\.?\d*|\.\d+)\s*(?:磅|pt|point|cm|厘米|公分)$",
+    re.IGNORECASE,
+)
+_LINE_SPACING_RE = re.compile(
+    r"^-?(?:\d+\.?\d*|\.\d+)\s*(?:倍|行|line|磅|pt|point)$",
+    re.IGNORECASE,
+)
+
+
+def _finite_number(value: object, *, minimum: float = 0.0, maximum: float = 100.0) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        amount = float(value)
+    elif isinstance(value, str) and _NUMBER_RE.fullmatch(value.strip()):
+        amount = float(value.strip())
+    else:
+        return False
+    return math.isfinite(amount) and minimum <= amount <= maximum
+
+
+def _valid_length(value: object, *, minimum: float = 0.0, maximum: float = 100.0) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        amount = float(value)
+        return math.isfinite(amount) and minimum <= amount <= maximum
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not _LENGTH_RE.fullmatch(text):
+        return False
+    amount_match = re.match(r"^-?(?:\d+\.?\d*|\.\d+)", text)
+    assert amount_match is not None
+    amount = float(amount_match.group(0))
+    return math.isfinite(amount) and minimum <= amount <= maximum
+
+
+def _validate_editable_value(key: str, value: object) -> None:
+    valid = True
+    if key == "page_size":
+        valid = value == "A4"
+    elif key == "orientation":
+        valid = value in _VALID_ORIENTATIONS
+    elif key in {"alignment", "page_number_alignment", "odd_alignment", "even_alignment"}:
+        valid = value in _VALID_ALIGNMENTS
+    elif key in {"font", "western_font", "digit_font", "formula_font"}:
+        valid = isinstance(value, str) and bool(value.strip()) and len(value.strip()) <= 120
+    elif key == "font_size" or key in {"page_number_font_size", "header_font_size"}:
+        valid = value in _VALID_FONT_SIZES or _finite_number(value, minimum=1.0, maximum=100.0) or (
+            isinstance(value, str)
+            and _UNIT_RE.fullmatch(value.strip()) is not None
+            and _valid_length(value, minimum=1.0, maximum=100.0)
+        )
+    elif key == "line_spacing":
+        valid = _finite_number(value, minimum=0.1, maximum=100.0)
+        if not valid and isinstance(value, str):
+            match = _LINE_SPACING_RE.fullmatch(value.strip())
+            if match is not None:
+                amount = float(re.match(r"^-?(?:\d+\.?\d*|\.\d+)", value.strip()).group(0))
+                valid = math.isfinite(amount) and 0.1 <= amount <= 100.0
+    elif key in {
+        "margin_top",
+        "margin_bottom",
+        "margin_left",
+        "margin_right",
+        "header_distance",
+        "footer_distance",
+        "first_line_indent",
+        "left_indent",
+        "space_before",
+        "space_after",
+        "blank_before",
+        "blank_after",
+        "hanging_indent",
+    }:
+        valid = _valid_length(value)
+    elif key == "outline_level":
+        valid = value is None or (
+            isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 8
+        )
+    elif key == "bold" or key in {"enabled", "first_page", "even_odd"}:
+        valid = isinstance(value, bool)
+    elif key == "numbering_type":
+        valid = value in _VALID_NUMBERING_TYPES
+    elif key == "leader":
+        valid = value in _VALID_LEADERS
+    elif key == "numbering_format":
+        valid = isinstance(value, str) and len(value) <= 80
+    elif key in {"odd_text", "even_text"}:
+        valid = isinstance(value, str) and len(value) <= 200
+    if not valid:
+        raise _reject_config()
 
 
 class PaperProfileError(PaperTemplateError):
@@ -63,20 +244,106 @@ def _template_id(config: dict) -> str:
     return value.strip()
 
 
+def _reject_config() -> PaperProfileError:
+    """Return one stable error for malformed or immutable config changes."""
+
+    return PaperProfileError("PAPER_PROFILE_CONFIG_INVALID")
+
+
+def _assert_same_keys(value: object, baseline: object) -> None:
+    if not isinstance(value, dict) or not isinstance(baseline, dict):
+        raise _reject_config()
+    if set(value) != set(baseline):
+        raise _reject_config()
+
+
+def _merge_editable_config(config: dict, baseline: dict) -> dict:
+    """Validate an overlay and return the canonical template-based mapping."""
+
+    _assert_same_keys(config, baseline)
+    if config.get("template_id") != baseline.get("template_id"):
+        raise _reject_config()
+    for key in ("name", "version", "flow_rules", "heading_rules"):
+        if config.get(key) != baseline.get(key):
+            raise _reject_config()
+
+    merged = deepcopy(baseline)
+    incoming_global = config["global_settings"]
+    baseline_global = baseline["global_settings"]
+    _assert_same_keys(incoming_global, baseline_global)
+    for key, expected in baseline_global.items():
+        actual = incoming_global[key]
+        if key not in _EDITABLE_GLOBAL_SETTINGS and key != "header":
+            if actual != expected:
+                raise _reject_config()
+        elif key in _EDITABLE_GLOBAL_SETTINGS:
+            _validate_editable_value(key, actual)
+            merged["global_settings"][key] = deepcopy(actual)
+
+    baseline_header = baseline_global.get("header")
+    if baseline_header is not None:
+        incoming_header = incoming_global.get("header")
+        _assert_same_keys(incoming_header, baseline_header)
+        for key, expected in baseline_header.items():
+            actual = incoming_header[key]
+            if key not in _EDITABLE_HEADER_SETTINGS and actual != expected:
+                raise _reject_config()
+            if key in _EDITABLE_HEADER_SETTINGS:
+                _validate_editable_value(key, actual)
+                merged["global_settings"]["header"][key] = deepcopy(actual)
+
+    incoming_styles = config["style_rules"]
+    baseline_styles = baseline["style_rules"]
+    _assert_same_keys(incoming_styles, baseline_styles)
+    for node, baseline_rule in baseline_styles.items():
+        incoming_rule = incoming_styles[node]
+        _assert_same_keys(incoming_rule, baseline_rule)
+        for key, expected in baseline_rule.items():
+            if key not in {"properties", "extra"} and incoming_rule[key] != expected:
+                raise _reject_config()
+
+        baseline_properties = baseline_rule.get("properties", {})
+        incoming_properties = incoming_rule.get("properties", {})
+        _assert_same_keys(incoming_properties, baseline_properties)
+        for key, expected in baseline_properties.items():
+            actual = incoming_properties[key]
+            if key not in _EDITABLE_STYLE_PROPERTIES and actual != expected:
+                raise _reject_config()
+            if key in _EDITABLE_STYLE_PROPERTIES:
+                _validate_editable_value(key, actual)
+                merged["style_rules"][node]["properties"][key] = deepcopy(actual)
+
+        baseline_extra = baseline_rule.get("extra", {})
+        incoming_extra = incoming_rule.get("extra", {})
+        _assert_same_keys(incoming_extra, baseline_extra)
+        for key, expected in baseline_extra.items():
+            actual = incoming_extra[key]
+            if key not in _EDITABLE_STYLE_EXTRA and actual != expected:
+                raise _reject_config()
+            if key in _EDITABLE_STYLE_EXTRA:
+                _validate_editable_value(key, actual)
+                merged["style_rules"][node]["extra"][key] = deepcopy(actual)
+    return merged
+
+
 def _validated_config(config: object) -> tuple[str, str]:
     if not isinstance(config, dict):
         raise PaperProfileError("PAPER_PROFILE_CONFIG_INVALID")
     template_id = _template_id(config)
     try:
-        # This also verifies that the template id remains one of the shipped
-        # templates without allowing arbitrary paths or user code.
-        template_mapping(template_id)
+        # The shipped template is the sole authority for recognition, flow,
+        # pagination, and style-node structure.  Only the explicit formatting
+        # overlay is copied from the client payload.
+        baseline = template_mapping(template_id)
+        canonical = _merge_editable_config(config, baseline)
         parsed = load_template_config_from_mapping(
-            config, source_path="<paper-profile>"
+            canonical, source_path="<paper-profile>"
         )
-    except PaperTemplateError as exc:
+    except (PaperTemplateError, PaperProfileError) as exc:
+        if isinstance(exc, PaperProfileError):
+            raise
         raise PaperProfileError("PAPER_PROFILE_CONFIG_INVALID") from exc
-    payload = json.dumps(config, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+    payload = json.dumps(canonical, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
     if len(payload.encode("utf-8")) > MAX_PROFILE_CONFIG_BYTES:
         raise PaperProfileError("PAPER_PROFILE_CONFIG_INVALID")
     return payload, parsed.version
@@ -167,22 +434,27 @@ class PaperProfileStore:
         except (TypeError, json.JSONDecodeError) as exc:
             raise PaperProfileError("PAPER_PROFILE_DATABASE_FAILED") from exc
         try:
-            load_template_config_from_mapping(config, source_path="<paper-profile>")
-        except PaperTemplateError as exc:
+            payload, _version = _validated_config(config)
+            if config.get("template_id") != row["template_id"]:
+                raise _reject_config()
+            if json.loads(payload) != config:
+                raise _reject_config()
+        except (PaperTemplateError, PaperProfileError) as exc:
             raise PaperProfileError("PAPER_PROFILE_DATABASE_FAILED") from exc
         return config
 
     def _custom_profile(self, row: sqlite3.Row, *, include_config: bool) -> dict:
+        config = self._row_config(row)
         result = {
             "profile_id": row["profile_id"],
             "name": row["name"],
             "is_system": False,
             "template_id": row["template_id"],
-            "version": str(self._row_config(row).get("version", "")),
+            "version": str(config.get("version", "")),
             "revision": int(row["revision"]),
         }
         if include_config:
-            result["format_config"] = self._row_config(row)
+            result["format_config"] = config
         return result
 
     @staticmethod
@@ -208,11 +480,10 @@ class PaperProfileStore:
         self, conn: sqlite3.Connection, owner: str, state: sqlite3.Row
     ) -> dict:
         active_id = str(state["active_profile_id"] or "")
-        try:
-            active = self._profile_with_connection(conn, owner, active_id)
-        except PaperProfileError:
-            active_id = f"system:{DEFAULT_SYSTEM_TEMPLATE_ID}"
-            active = self._system_profile(DEFAULT_SYSTEM_TEMPLATE_ID)
+        # An invalid active profile is a storage/configuration error.  Do not
+        # silently switch templates because that would hide a tampered
+        # template contract or make a failed profile appear valid.
+        active = self._profile_with_connection(conn, owner, active_id)
         rows = conn.execute(
             "SELECT * FROM paper_profiles WHERE owner_user_id=? ORDER BY updated_at DESC, name_key ASC",
             (owner,),
@@ -288,6 +559,8 @@ class PaperProfileStore:
         now = self._now_int()
         with self._lock, self._connection() as conn, conn:
             row = self._owned_row(conn, owner, profile_id)
+            if _template_id(config) != str(row["template_id"]):
+                raise _reject_config()
             current = int(row["revision"])
             if expected_revision is not None and current != expected_revision:
                 raise PaperProfileError("PAPER_PROFILE_REVISION_CONFLICT")
