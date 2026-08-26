@@ -7,7 +7,7 @@ from typing import Any
 from apps.paper import PaperError, PaperService
 from apps.paper.engine.config_loader import load_template_config_from_mapping
 from apps.paper.profile_store import PaperProfileStore
-from apps.paper.templates import list_templates, template_details
+from apps.paper.templates import DEFAULT_PAPER_TEMPLATE_ID, list_templates, template_details
 from docxtool.sdk.binding import bind_physical_paragraphs
 
 
@@ -40,7 +40,10 @@ def dispatch_paper_get(
     owner_id: str = "",
 ) -> dict[str, Any]:
     if path == "/v1/paper/templates":
-        return {"templates": list_templates()}
+        return {
+            "default_template_id": DEFAULT_PAPER_TEMPLATE_ID,
+            "templates": list_templates(),
+        }
     if path == "/v1/paper/template":
         template_id = (query or {}).get("template_id", "")
         if not isinstance(template_id, str) or not template_id.strip():

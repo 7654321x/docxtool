@@ -146,10 +146,10 @@ def test_custom_profile_format_value_reaches_output_ooxml(tmp_path: Path) -> Non
 
 @pytest.mark.parametrize(
     ("key", "value"),
-    [("page_size", "B5"), ("orientation", "斜向"), ("margin_top", "2字符")],
+    [("page_size", "B5"), ("orientation", "斜向"), ("margin_top", "2字符"), ("margin_top", 2)],
 )
 def test_invalid_page_settings_fail_before_silent_engine_downgrade(
-    tmp_path: Path, key: str, value: str
+    tmp_path: Path, key: str, value: object
 ) -> None:
     source = tmp_path / "invalid-page-input.docx"
     target = tmp_path / "invalid-page-output.docx"

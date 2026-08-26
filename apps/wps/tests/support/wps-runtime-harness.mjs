@@ -706,6 +706,12 @@ function makeTaskpaneHarness(initialState, {
   notificationAckFailure = "",
   invalidJsonPath = "",
   stateWaitFailure = "",
+  paperTemplates = [
+    { template_id: "xizheng", name: "西政格式规范", version: "1.0" },
+    { template_id: "science_general", name: "理工类通用", version: "1.0" },
+  ],
+  paperDefaultTemplateId = "xizheng",
+  availableScreen = { width: 1920, height: 1080, availWidth: 1920, availHeight: 1040 },
   nowMs = Date.now(),
   account = {
     signed_in: true,
@@ -889,10 +895,8 @@ function makeTaskpaneHarness(initialState, {
       return response({
         ok: true,
         data: {
-          templates: [
-            { template_id: "xizheng", name: "西政格式", version: "1.0" },
-            { template_id: "science_general", name: "理工类通用", version: "1.0" },
-          ],
+          default_template_id: paperDefaultTemplateId,
+          templates: paperTemplates,
         },
       });
     }
@@ -1013,10 +1017,10 @@ function makeTaskpaneHarness(initialState, {
     screenLeft: 80,
     screenTop: 120,
     screen: {
-      width: 1920,
-      height: 1080,
-      availWidth: 1920,
-      availHeight: 1040,
+      width: availableScreen.width,
+      height: availableScreen.height,
+      availWidth: availableScreen.availWidth,
+      availHeight: availableScreen.availHeight,
       availLeft: 0,
       availTop: 0,
     },

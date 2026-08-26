@@ -93,7 +93,8 @@ def test_taskpane_scrolls_content_without_moving_header():
     assert 'load("./reader/reader-ui.js?v=8")' in source
     assert 'load("./format-config.js?v=2")' in source
     assert 'load("./js/user-error-messages.js?v=2")' in source
-    assert 'load("./taskpane.js?v=30")' in source
+    assert 'load("./paper/paper-client.js?v=2")' in source
+    assert 'load("./taskpane.js?v=32")' in source
 
 def test_taskpane_format_settings_opens_the_central_dialog():
     root = Path(__file__).resolve().parents[1]

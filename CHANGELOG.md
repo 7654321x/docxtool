@@ -1,5 +1,9 @@
 # Changelog
 
+## 5.8.9 - 2026-08-26
+
+- Consolidated thesis header, footer, and page-number controls into the page-settings editor, with grouped responsive layout and refreshed WPS static resources.
+
 ## 5.8.8 - 2026-08-26
 
 - Reworked the paper format editor into a category-based style-node table with explicit per-node overrides.

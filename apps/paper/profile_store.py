@@ -23,14 +23,11 @@ from typing import Iterator
 
 from .engine.config_loader import load_template_config_from_mapping
 from .errors import PaperTemplateError
-from .templates import list_templates, template_mapping
+from .templates import DEFAULT_PAPER_TEMPLATE_ID, list_templates, template_mapping
 
 
 MAX_PROFILE_NAME_CHARS = 80
 MAX_PROFILE_CONFIG_BYTES = 256 * 1024
-DEFAULT_SYSTEM_TEMPLATE_ID = "xizheng"
-
-
 # A custom profile is a formatting overlay on one shipped template.  These
 # names are intentionally finite: flow/recognition/pagination contracts stay
 # owned by the system template and cannot be introduced by a client payload.
@@ -168,7 +165,9 @@ def _valid_unit_length(
 
 
 def _valid_physical_length(value: object, *, minimum: float = 0.0, maximum: float = 100.0) -> bool:
-    return _valid_unit_length(value, _PHYSICAL_LENGTH_RE, minimum=minimum, maximum=maximum)
+    return isinstance(value, str) and _valid_unit_length(
+        value, _PHYSICAL_LENGTH_RE, minimum=minimum, maximum=maximum
+    )
 
 
 def _valid_paragraph_indent(value: object) -> bool:
@@ -475,7 +474,7 @@ class PaperProfileStore:
         now = self._now_int()
         conn.execute(
             "INSERT INTO paper_profile_state(owner_user_id, active_profile_id, updated_at) VALUES (?, ?, ?)",
-            (owner, f"system:{DEFAULT_SYSTEM_TEMPLATE_ID}", now),
+            (owner, f"system:{DEFAULT_PAPER_TEMPLATE_ID}", now),
         )
         return conn.execute(
             "SELECT * FROM paper_profile_state WHERE owner_user_id=?", (owner,)
@@ -641,7 +640,7 @@ class PaperProfileStore:
             state = self._ensure_state(conn, owner)
             active_id = str(state["active_profile_id"] or "")
             if active_id == profile_id:
-                active_id = f"system:{DEFAULT_SYSTEM_TEMPLATE_ID}"
+                active_id = f"system:{DEFAULT_PAPER_TEMPLATE_ID}"
                 conn.execute(
                     "UPDATE paper_profile_state SET active_profile_id=?, updated_at=? WHERE owner_user_id=?",
                     (active_id, now, owner),

@@ -40,7 +40,7 @@ function makeHarness(options = {}) {
     "paper_settings_save_apply",
     "paper_settings_cancel", "paper_page_settings", "paper_profile_lock",
     "paper_template_meta", "paper_profile_activate", "paper_section_nav", "paper_editor_panel",
-    "paper_editor_title", "paper_editor_note", "paper_editor_lock", "paper_header_settings",
+    "paper_editor_title", "paper_editor_note", "paper_editor_lock",
     "paper_style_table",
   ];
   const elements = new Map(ids.map((id) => [id, element(id)]));
@@ -146,6 +146,14 @@ test("paper settings lists real nodes, shows inherited values, and writes per-no
       margin_bottom: "2.5cm",
       margin_left: "3cm",
       margin_right: "3cm",
+      western_font: "Times New Roman",
+      digit_font: "Times New Roman",
+      formula_font: "Cambria Math",
+      header_distance: "1.5cm",
+      footer_distance: "1.5cm",
+      page_number_font: "Times New Roman",
+      page_number_font_size: "五号",
+      page_number_alignment: "居中",
       header: { enabled: true, odd_text: "{title}", even_text: "{school}", font: "宋体", font_size: "小五", odd_alignment: "右对齐", even_alignment: "左对齐", first_page: false, even_odd: true },
     },
     style_rules: {
@@ -171,6 +179,12 @@ test("paper settings lists real nodes, shows inherited values, and writes per-no
   assert.doesNotMatch(html, /default_line_spacing|default_space_before|default_space_after|目录_四级标题/);
 
   const nav = harness.elements.get("paper_section_nav");
+  assert.equal(nav.children.some((button) => button.textContent === "页眉页脚"), false);
+  assert.match(harness.elements.get("paper_editor_note").textContent, /页眉、页脚和页码/);
+  assert.deepEqual(
+    harness.elements.get("paper_page_settings").children.map((group) => group.dataset.group),
+    ["layout", "fonts", "header", "footer"],
+  );
   const body = nav.children.find((button) => button.textContent === "正文与标题");
   assert.ok(body);
   body.listeners.get("click")();
@@ -179,16 +193,19 @@ test("paper settings lists real nodes, shows inherited values, and writes per-no
   const head = table.children[0].children[0];
   const bodyRows = table.children[1].children;
   assert.deepEqual(bodyRows.map((row) => row.children[0].textContent), ["正文_段落", "引用段落"]);
+  const fontIndex = head.children.findIndex((cell) => cell.textContent === "字体");
   const fontSizeIndex = head.children.findIndex((cell) => cell.textContent === "字号");
   const quotation = bodyRows.find((row) => row.children[0].textContent === "引用段落");
-  const unitWrapper = quotation.children[fontSizeIndex].children[0];
-  const amount = unitWrapper.children[0];
-  assert.equal(amount.value, "12");
-  amount.value = "10.5";
-  amount.listeners.get("input")();
+  const font = quotation.children[fontIndex].children[0];
+  const fontSize = quotation.children[fontSizeIndex].children[0];
+  assert.equal(font.tagName, "SELECT");
+  assert.equal(fontSize.tagName, "SELECT");
+  assert.equal(fontSize.value, "小四");
+  fontSize.value = "五号";
+  fontSize.listeners.get("change")();
 
   const collected = harness.context.window.DocxToolPaperSettingsDialog.collectConfig();
-  assert.equal(collected.style_rules["引用段落"].properties.font_size, "10.5磅");
+  assert.equal(collected.style_rules["引用段落"].properties.font_size, "五号");
   assert.equal(Object.hasOwn(collected.style_rules["引用段落"], "extra"), false);
 });
 

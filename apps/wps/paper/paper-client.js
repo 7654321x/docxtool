@@ -23,7 +23,16 @@
     });
   }
 
+  function defaultTemplateId(value, templates) {
+    const templateId = validateTemplateId(value);
+    if (!Array.isArray(templates) || !templates.some((item) => item.template_id === templateId)) {
+      throw new Error("PAPER_TEMPLATE_RESPONSE_INVALID");
+    }
+    return templateId;
+  }
+
   global.DocxToolPaperClient = Object.freeze({
+    defaultTemplateId,
     normalizeTemplates,
     validateTemplateId,
   });

@@ -151,6 +151,7 @@ def test_paper_profile_does_not_silently_recover_a_tampered_stored_contract(
         (("global_settings", "page_size"), "B5"),
         (("global_settings", "orientation"), "斜向"),
         (("global_settings", "page_number_font"), ""),
+        (("global_settings", "margin_top"), 2),
         (("global_settings", "margin_top"), "2字符"),
         (("global_settings", "margin_bottom"), "2行"),
         (("style_rules", "正文_段落", "properties", "alignment"), "分散对齐"),

@@ -12,8 +12,46 @@ async function prepareTaskpane(harness) {
 }
 
 
+test("TaskPane scales the paper settings dialog within available screen bounds", async () => {
+  const results = [];
+  for (const screen of [
+    { width: 1366, height: 768, availWidth: 1366, availHeight: 768 },
+    { width: 1920, height: 1080, availWidth: 1920, availHeight: 1080 },
+    { width: 2560, height: 1440, availWidth: 2560, availHeight: 1440 },
+  ]) {
+    const harness = makeTaskpaneHarness(
+      { host_ready: true, status: "READY", updated_at: "1" },
+      { availableScreen: screen },
+    );
+    await prepareTaskpane(harness);
+    harness.click("paper_mode_tab");
+    await harness.flushAsync();
+    harness.click("paper_format_settings");
+    await harness.flushAsync();
+
+    const [, , width, height] = harness.dialogCalls[0];
+    assert.ok(width <= screen.availWidth - 48);
+    assert.ok(height <= screen.availHeight - 48);
+    results.push({ width, height });
+  }
+  assert.ok(results[1].width > results[0].width);
+  assert.ok(results[2].width > results[1].width);
+  assert.ok(results[1].height > results[0].height);
+  assert.ok(results[2].height > results[1].height);
+});
+
+
 test("TaskPane loads paper templates and forwards the selected template for preview", async () => {
-  const harness = makeTaskpaneHarness({ host_ready: true, status: "READY", updated_at: "1" });
+  const harness = makeTaskpaneHarness(
+    { host_ready: true, status: "READY", updated_at: "1" },
+    {
+      paperTemplates: [
+        { template_id: "science_general", name: "理工类通用", version: "1.0" },
+        { template_id: "xizheng", name: "西政格式规范", version: "1.0" },
+      ],
+      paperDefaultTemplateId: "xizheng",
+    },
+  );
   await prepareTaskpane(harness);
 
   harness.click("paper_mode_tab");
@@ -31,6 +69,22 @@ test("TaskPane loads paper templates and forwards the selected template for prev
   const request = harness.commandRequests.find((item) => item.command === "paper_preview");
   assert.ok(request);
   assert.equal(request.paper_template_id, "xizheng");
+
+  const remembered = makeTaskpaneHarness(
+    { host_ready: true, status: "READY", updated_at: "1" },
+    {
+      paperTemplates: [
+        { template_id: "science_general", name: "理工类通用", version: "1.0" },
+        { template_id: "xizheng", name: "西政格式规范", version: "1.0" },
+      ],
+      paperDefaultTemplateId: "xizheng",
+    },
+  );
+  remembered.storage.setItem("docxtool_wps_paper_template_id_v1", "science_general");
+  await prepareTaskpane(remembered);
+  remembered.click("paper_mode_tab");
+  await remembered.flushAsync();
+  assert.equal(remembered.elements.get("paper_template").value, "science_general");
 });
 
 
@@ -59,7 +113,7 @@ test("TaskPane opens the independent paper format settings dialog", async () => 
   await harness.flushAsync();
 
   assert.equal(harness.dialogCalls.length, 1);
-  assert.match(harness.dialogCalls[0][0], /paper\/paper-format-settings\.html\?v=5&template_id=xizheng/);
+  assert.match(harness.dialogCalls[0][0], /paper\/paper-format-settings\.html\?v=7&template_id=xizheng/);
   assert.equal(harness.dialogCalls[0][1], "论文格式设置");
 });
 

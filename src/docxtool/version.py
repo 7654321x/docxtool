@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from importlib import metadata
 
-_SOURCE_VERSION = "5.8.8"
+_SOURCE_VERSION = "5.8.9"
 
 
 def package_version() -> str:

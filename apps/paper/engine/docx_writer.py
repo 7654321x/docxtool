@@ -466,8 +466,6 @@ def _physical_length(value):
         return Cm(amount)
     if any(unit in text for unit in ("磅", "pt", "point")):
         return Pt(amount)
-    if isinstance(value, (int, float)) or re.fullmatch(r"-?(?:\d+\.?\d*|\.\d+)", text):
-        return Pt(amount)
     raise PaperTemplateError("PAPER_TEMPLATE_PHYSICAL_LENGTH_INVALID")
 
 

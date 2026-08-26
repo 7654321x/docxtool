@@ -10,7 +10,7 @@
   }
   const TASKPANE_KEY = "docxtool_wps_taskpane_id_v1";
   const TASKPANE_VERSION_KEY = "docxtool_wps_taskpane_version_v1";
-  const TASKPANE_PAGE_VERSION = "30";
+  const TASKPANE_PAGE_VERSION = "32";
   const TASKPANE_DEFAULT_WIDTH = 422;
   const PREVIEW_KEY_PREFIX = "docxtool_wps_preview_v2:";
   const PAPER_PREVIEW_KEY_PREFIX = "docxtool_wps_paper_preview_v1:";

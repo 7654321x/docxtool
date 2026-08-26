@@ -8,14 +8,21 @@
     revision: "docxtool_wps_paper_profile_revision_v1",
   };
   const ALIGNMENTS = ["左对齐", "居中", "右对齐", "两端对齐"];
-  const FONT_SIZE_PT = {
-    初号: 42, 小初: 36, 一号: 26, 小一: 24, 二号: 22, 小二: 18,
-    三号: 16, 小三: 15, 四号: 14, 小四: 12, 五号: 10.5, 小五: 9,
-    六号: 7.5, 小六: 6.5, 七号: 5.5, 八号: 5,
-  };
+  const FONT_OPTIONS = Object.freeze([
+    "宋体", "黑体", "仿宋", "楷体", "Times New Roman", "Cambria Math", "Arial", "Calibri",
+  ]);
+  const FONT_SIZE_OPTIONS = Object.freeze([
+    "初号", "小初", "一号", "小一", "二号", "小二", "三号", "小三",
+    "四号", "小四", "五号", "小五", "六号", "小六", "七号", "八号",
+  ]);
+  const OUTLINE_LEVEL_OPTIONS = Object.freeze([
+    { value: "", label: "无（正文）" },
+    { value: 0, label: "1级" }, { value: 1, label: "2级" }, { value: 2, label: "3级" },
+    { value: 3, label: "4级" }, { value: 4, label: "5级" }, { value: 5, label: "6级" },
+    { value: 6, label: "7级" }, { value: 7, label: "8级" }, { value: 8, label: "9级" },
+  ]);
   const SECTION_DEFS = [
-    { id: "page", label: "页面设置", kind: "page", note: "当前模板实际提供的纸张、页边距和字体设置。" },
-    { id: "header", label: "页眉页脚", kind: "header", note: "当前模板实际提供的页眉、页脚和页码设置。" },
+    { id: "page", label: "页面设置", kind: "page", note: "纸张、页边距、全局字体，以及页眉、页脚和页码设置。" },
     { id: "cover", label: "封面", modules: ["封面"] },
     { id: "abstract", label: "摘要", modules: ["摘要"] },
     { id: "toc", label: "目录", modules: ["目录"] },
@@ -33,15 +40,15 @@
     { key: "margin_bottom", label: "下边距", kind: "physical_length" },
     { key: "margin_left", label: "左边距", kind: "physical_length" },
     { key: "margin_right", label: "右边距", kind: "physical_length" },
-    { key: "western_font", label: "西文字体", kind: "text" },
-    { key: "digit_font", label: "数字字体", kind: "text" },
-    { key: "formula_font", label: "公式字体", kind: "text" },
+    { key: "western_font", label: "西文字体", kind: "font" },
+    { key: "digit_font", label: "数字字体", kind: "font" },
+    { key: "formula_font", label: "公式字体", kind: "font" },
   ];
   const HEADER_FIELDS = [
     { path: "header.enabled", label: "启用页眉", kind: "checkbox" },
-    { path: "header.odd_text", label: "奇数页页眉", kind: "text" },
-    { path: "header.even_text", label: "偶数页页眉", kind: "text" },
-    { path: "header.font", label: "页眉字体", kind: "text" },
+    { path: "header.odd_text", label: "奇数页页眉", kind: "text", wide: true },
+    { path: "header.even_text", label: "偶数页页眉", kind: "text", wide: true },
+    { path: "header.font", label: "页眉字体", kind: "font" },
     { path: "header.font_size", label: "页眉字号", kind: "font_size" },
     { path: "header.odd_alignment", label: "奇数页对齐", kind: "alignment" },
     { path: "header.even_alignment", label: "偶数页对齐", kind: "alignment" },
@@ -49,12 +56,12 @@
     { path: "header.even_odd", label: "区分奇偶页", kind: "checkbox" },
     { path: "header_distance", label: "页眉距离", kind: "physical_length" },
     { path: "footer_distance", label: "页脚距离", kind: "physical_length" },
-    { path: "page_number_font", label: "页码字体", kind: "text" },
+    { path: "page_number_font", label: "页码字体", kind: "font" },
     { path: "page_number_font_size", label: "页码字号", kind: "font_size" },
     { path: "page_number_alignment", label: "页码位置", kind: "alignment" },
   ];
   const PROPERTY_DEFS = [
-    { key: "font", label: "字体", kind: "text" },
+    { key: "font", label: "字体", kind: "font" },
     { key: "font_size", label: "字号", kind: "font_size" },
     { key: "bold", label: "加粗", kind: "checkbox" },
     { key: "alignment", label: "对齐", kind: "alignment" },
@@ -217,9 +224,6 @@
   }
 
   function unitParts(value, kind) {
-    if (kind === "font_size" && typeof value === "string" && own(FONT_SIZE_PT, value)) {
-      return { amount: String(FONT_SIZE_PT[value]), unit: "磅" };
-    }
     if (typeof value === "number") return { amount: String(value), unit: kind === "line_spacing" ? "倍" : "磅" };
     const raw = String(value == null ? "" : value).trim();
     const match = raw.match(/^(-?(?:\d+\.?\d*|\.\d+))\s*(字符|字元|磅|pt|point|cm|厘米|公分|行|line|倍)?$/i);
@@ -242,10 +246,19 @@
   function makeSelect(options, current, onChange, includeEmpty) {
     const select = document.createElement("select");
     if (includeEmpty) select.appendChild(option("", "无"));
-    options.forEach((value) => select.appendChild(option(value)));
+    options.forEach((entry) => {
+      const value = entry && typeof entry === "object" ? entry.value : entry;
+      const label = entry && typeof entry === "object" ? entry.label : entry;
+      select.appendChild(option(value, label));
+    });
     select.value = current == null ? "" : String(current);
     select.addEventListener("change", () => onChange(select.value));
     return select;
+  }
+
+  function optionsWithCurrent(options, current) {
+    const value = String(current == null ? "" : current).trim();
+    return value && !options.includes(value) ? [...options, value] : options;
   }
 
   function makeUnitControl(kind, current, onChange) {
@@ -263,7 +276,6 @@
       paragraph_spacing: ["行", "磅"],
       blank_spacing: ["cm", "行"],
       line_spacing: ["倍", "磅"],
-      font_size: ["磅"],
     }[kind];
     const select = makeSelect(units, parts.unit, () => onChange(unitValue(input.value, select.value, kind)));
     input.addEventListener("input", () => onChange(unitValue(input.value, select.value, kind)));
@@ -279,12 +291,14 @@
       input.addEventListener("change", () => onChange(input.checked));
       return input;
     }
+    if (definition.kind === "font") return makeSelect(optionsWithCurrent(FONT_OPTIONS, current), current, onChange, false);
+    if (definition.kind === "font_size") return makeSelect(optionsWithCurrent(FONT_SIZE_OPTIONS, current), current, onChange, false);
     if (definition.kind === "alignment") return makeSelect(ALIGNMENTS, current, onChange, false);
     if (definition.kind === "outline") {
-      return makeSelect([0, 1, 2, 3, 4, 5, 6, 7, 8], current, (value) => onChange(value === "" ? null : Number(value)), true);
+      return makeSelect(OUTLINE_LEVEL_OPTIONS, current, (value) => onChange(value === "" ? null : Number(value)), false);
     }
     if (definition.kind === "select") return makeSelect(definition.options || [], current, onChange, false);
-    if (["physical_length", "paragraph_indent", "paragraph_spacing", "blank_spacing", "font_size", "line_spacing"].includes(definition.kind)) return makeUnitControl(definition.kind, current, onChange);
+    if (["physical_length", "paragraph_indent", "paragraph_spacing", "blank_spacing", "line_spacing"].includes(definition.kind)) return makeUnitControl(definition.kind, current, onChange);
     const input = document.createElement("input");
     input.type = "text";
     input.value = String(current == null ? "" : current);
@@ -313,7 +327,7 @@
   }
 
   function showOnly(target) {
-    ["paper_page_settings", "paper_header_settings", "paper_style_table"].forEach((id) => {
+    ["paper_page_settings", "paper_style_table"].forEach((id) => {
       const value = optionalNode(id);
       if (value && value.style) value.style.display = value === target ? "" : "none";
     });
@@ -321,27 +335,74 @@
 
   function renderGlobalField(container, definition, path) {
     const resolved = existingPath(draftConfig.global_settings, path);
-    if (!resolved.exists) return;
-    container.appendChild(propertyField(definition, resolved.value, (value) => {
+    if (!resolved.exists) return null;
+    const field = propertyField(definition, resolved.value, (value) => {
       setExistingPath(draftConfig.global_settings, path, value);
-    }));
+    });
+    if (definition.wide) field.className += " paper-field--wide";
+    container.appendChild(field);
+    return field;
+  }
+
+  function renderSettingsGroup(container, group) {
+    const card = document.createElement("section");
+    card.className = "paper-settings-group " + group.className;
+    card.dataset.group = group.id;
+    const heading = document.createElement("div");
+    heading.className = "paper-settings-group-heading";
+    const title = document.createElement("h4");
+    title.textContent = group.title;
+    const note = document.createElement("p");
+    note.textContent = group.note;
+    heading.append(title, note);
+    const fields = document.createElement("div");
+    fields.className = "paper-settings-grid";
+    group.fields.forEach((definition) => renderGlobalField(fields, definition, definition.path || definition.key));
+    if (!fields.children.length) return false;
+    card.append(heading, fields);
+    container.appendChild(card);
+    return true;
   }
 
   function renderPageSettings() {
     const container = optionalNode("paper_page_settings");
     if (!container) return;
     container.replaceChildren();
-    PAGE_FIELDS.forEach((definition) => renderGlobalField(container, definition, definition.key));
+    const pageFields = PAGE_FIELDS.slice(0, 6);
+    const fontFields = PAGE_FIELDS.slice(6);
+    const headerFields = HEADER_FIELDS.slice(0, 10);
+    const footerFields = HEADER_FIELDS.slice(10);
+    [
+      {
+        id: "layout",
+        title: "页面版式",
+        note: "纸张方向与页边距。",
+        className: "paper-settings-group--layout",
+        fields: pageFields,
+      },
+      {
+        id: "fonts",
+        title: "全局字体",
+        note: "西文、数字和公式的默认字体。",
+        className: "paper-settings-group--fonts",
+        fields: fontFields,
+      },
+      {
+        id: "header",
+        title: "页眉设置",
+        note: "页眉内容、显示范围与排版方式。",
+        className: "paper-settings-group--header",
+        fields: headerFields,
+      },
+      {
+        id: "footer",
+        title: "页脚与页码",
+        note: "页脚距离和页码样式。",
+        className: "paper-settings-group--footer",
+        fields: footerFields,
+      },
+    ].forEach((group) => renderSettingsGroup(container, group));
     if (!container.children.length) container.appendChild(emptyMessage("当前模板未定义页面设置。"));
-    showOnly(container);
-  }
-
-  function renderHeaderSettings() {
-    const container = optionalNode("paper_header_settings");
-    if (!container) return;
-    container.replaceChildren();
-    HEADER_FIELDS.forEach((definition) => renderGlobalField(container, definition, definition.path));
-    if (!container.children.length) container.appendChild(emptyMessage("当前模板未定义页眉页脚设置。"));
     showOnly(container);
   }
 
@@ -406,10 +467,12 @@
     const head = document.createElement("thead");
     const headRow = document.createElement("tr");
     const nodeHead = document.createElement("th");
+    nodeHead.className = "paper-style-column-node";
     nodeHead.textContent = "格式类型";
     headRow.appendChild(nodeHead);
     definitions.forEach((definition) => {
       const cell = document.createElement("th");
+      cell.className = "paper-style-column-" + definition.key;
       cell.textContent = definition.label;
       headRow.appendChild(cell);
     });
@@ -420,11 +483,12 @@
       const effective = effectiveStyleRule(name);
       const row = document.createElement("tr");
       const nameCell = tableCell();
-      nameCell.className = "paper-style-node";
+      nameCell.className = "paper-style-node paper-style-column-node";
       nameCell.textContent = name;
       row.appendChild(nameCell);
       definitions.forEach((definition) => {
         const cell = tableCell();
+        cell.className = "paper-style-column-" + definition.key;
         const source = definition.location === "extra" ? effective.extra : effective.properties;
         const current = own(source, definition.key) ? source[definition.key] : "";
         const control = makeControl(definition, current, (value) => writeStyleOverride(rule, definition, value));
@@ -449,7 +513,6 @@
     if (title) title.textContent = section.label;
     if (note) note.textContent = section.note || "当前模板实际存在的格式节点会同时列出；显示继承后的有效格式，修改时只写入该节点覆盖。";
     if (section.kind === "page") renderPageSettings();
-    else if (section.kind === "header") renderHeaderSettings();
     else renderStyleSection(section);
   }
 

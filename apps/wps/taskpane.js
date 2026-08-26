@@ -427,13 +427,15 @@
     const screenInfo = window.screen || {};
     const availableWidth = Number(screenInfo.availWidth) || 1366;
     const availableHeight = Number(screenInfo.availHeight) || 768;
-    const width = Math.min(Math.max(Math.round(availableWidth * 0.72), 780), 1040, Math.max(520, availableWidth - 48));
-    const height = Math.min(Math.max(Math.round(availableHeight * 0.84), 620), 860, Math.max(460, availableHeight - 48));
+    const maxWidth = Math.min(1800, Math.max(1, Math.floor(availableWidth - 48)));
+    const maxHeight = Math.min(1080, Math.max(1, Math.floor(availableHeight - 48)));
+    const width = Math.min(Math.max(Math.round(availableWidth * 0.90), 520), maxWidth);
+    const height = Math.min(Math.max(Math.round(availableHeight * 0.90), 460), maxHeight);
     return { width, height };
   }
 
   function paperFormatSettingsDialogUrl(templateId) {
-    const url = new URL("paper/paper-format-settings.html?v=5", window.location.href);
+    const url = new URL("paper/paper-format-settings.html?v=7", window.location.href);
     url.searchParams.set("template_id", templateId);
     return url.href;
   }
@@ -772,6 +774,10 @@
     paperTemplatesLoading = (async () => {
       const result = await bridgeApi("/v1/paper/templates", null, "", "GET");
       paperTemplates = paperClient().normalizeTemplates(result && result.templates);
+      const defaultTemplateId = paperClient().defaultTemplateId(
+        result && result.default_template_id,
+        paperTemplates,
+      );
       const select = node("paper_template");
       const previous = currentPaperTemplateId || readSavedPaperTemplateId();
       select.replaceChildren();
@@ -783,7 +789,7 @@
       });
       currentPaperTemplateId = paperTemplates.some((item) => item.template_id === previous)
         ? previous
-        : paperTemplates[0].template_id;
+        : defaultTemplateId;
       select.value = currentPaperTemplateId;
       savePaperTemplateId(currentPaperTemplateId);
       paperTemplatesLoaded = true;

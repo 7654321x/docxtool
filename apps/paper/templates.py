@@ -13,6 +13,7 @@ from .engine.config_loader import load_template_config
 
 
 TEMPLATE_DIR = Path(__file__).resolve().parent / "resources" / "templates"
+DEFAULT_PAPER_TEMPLATE_ID = "xizheng"
 
 
 def list_templates() -> list[dict[str, str]]:
