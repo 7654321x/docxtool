@@ -19,6 +19,7 @@ from docx.text.paragraph import Paragraph as DocxParagraph
 from .docx_assets import copy_element_with_relationships, strip_comment_markers
 from .footnotes import FootnoteManager, add_runs_with_footnotes, footnote_ids_in_text
 from ..core.models import BreakAction, DocumentData, FormatConfig, LayoutPlan
+from ..errors import PaperTemplateError
 from ..infra.logging_utils import bind_log_context, log_event
 
 
@@ -450,6 +451,26 @@ def _length(value, *, char_pt: float = 12, default_unit: str = "pt"):
     return Pt(amount)
 
 
+def _physical_length(value):
+    """Return a page-setting length without converting text or line units."""
+
+    if isinstance(value, bool):
+        raise PaperTemplateError("PAPER_TEMPLATE_PHYSICAL_LENGTH_INVALID")
+    amount = _number(value)
+    if amount is None:
+        raise PaperTemplateError("PAPER_TEMPLATE_PHYSICAL_LENGTH_INVALID")
+    text = str(value).strip().lower()
+    if any(unit in text for unit in ("字符", "字元", "char", "character", "行", "line")):
+        raise PaperTemplateError("PAPER_TEMPLATE_PHYSICAL_LENGTH_INVALID")
+    if any(unit in text for unit in ("cm", "厘米", "公分")):
+        return Cm(amount)
+    if any(unit in text for unit in ("磅", "pt", "point")):
+        return Pt(amount)
+    if isinstance(value, (int, float)) or re.fullmatch(r"-?(?:\d+\.?\d*|\.\d+)", text):
+        return Pt(amount)
+    raise PaperTemplateError("PAPER_TEMPLATE_PHYSICAL_LENGTH_INVALID")
+
+
 def _char_count(value, *, default_unit: str = "pt") -> float | None:
     amount = _number(value)
     if amount is None:
@@ -842,9 +863,7 @@ def _apply_section_settings(section, config: FormatConfig) -> None:
         ("header_distance", settings.header_distance),
         ("footer_distance", settings.footer_distance),
     ]:
-        length = _length(value)
-        if length is not None:
-            setattr(section, attr, length)
+        setattr(section, attr, _physical_length(value))
     _apply_section_footnote_policy(section)
     log_event(
         "apply_section_settings",

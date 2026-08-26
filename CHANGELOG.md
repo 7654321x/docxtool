@@ -1,5 +1,10 @@
 # Changelog
 
+## 5.8.8 - 2026-08-26
+
+- Reworked the paper format editor into a category-based style-node table with explicit per-node overrides.
+- Separated physical page-length validation from paragraph units and clarified paper profile save, apply, restore, and active-template behavior.
+
 ## 5.8.7 - 2026-08-26
 
 - Tightened paper profile editing to preserve system-template structure and reject invalid or immutable settings.

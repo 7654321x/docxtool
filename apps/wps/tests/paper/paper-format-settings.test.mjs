@@ -37,10 +37,11 @@ function makeHarness(options = {}) {
   const ids = [
     "dialog_close", "paper_dialog_error", "paper_profile_select", "paper_profile_name",
     "paper_profile_new", "paper_profile_default", "paper_profile_delete", "paper_settings_save",
+    "paper_settings_save_apply",
     "paper_settings_cancel", "paper_page_settings", "paper_profile_lock",
     "paper_template_meta", "paper_profile_activate", "paper_section_nav", "paper_editor_panel",
-    "paper_editor_title", "paper_editor_note", "paper_editor_lock", "paper_node_picker",
-    "paper_header_settings", "paper_node_properties",
+    "paper_editor_title", "paper_editor_note", "paper_editor_lock", "paper_header_settings",
+    "paper_style_table",
   ];
   const elements = new Map(ids.map((id) => [id, element(id)]));
   const calls = [];
@@ -71,7 +72,10 @@ function makeHarness(options = {}) {
     }
     if (path === "/v1/paper/profiles/create") {
       custom = { profile_id: "paper_custom", name: body.name, is_system: false, template_id: "xizheng", version: "1.0", revision: 1, format_config: clone(body.format_config) };
-      active = custom;
+      return response({ saved_profile: clone(custom), profiles: profiles(), active_profile_id: active.profile_id, active_profile: clone(active) });
+    }
+    if (path === "/v1/paper/profiles/update") {
+      custom = { ...custom, name: body.name, revision: custom.revision + 1, format_config: clone(body.format_config) };
       return response({ saved_profile: clone(custom), profiles: profiles(), active_profile_id: active.profile_id, active_profile: clone(active) });
     }
     if (path === "/v1/paper/profiles/select") {
@@ -103,7 +107,7 @@ function makeHarness(options = {}) {
   return { context, elements, calls, storageValues, async flush() { for (let i = 0; i < 100; i += 1) await Promise.resolve(); } };
 }
 
-test("paper settings can save a system draft as a custom profile and persist selection", async () => {
+test("paper settings separates browsing, saving, applying, and active-template state", async () => {
   const harness = makeHarness();
   await harness.flush();
   const name = harness.elements.get("paper_profile_name");
@@ -115,16 +119,22 @@ test("paper settings can save a system draft as a custom profile and persist sel
   await harness.context.window.DocxToolPaperSettingsDialog.saveProfile();
   const create = harness.calls.find((item) => item.path === "/v1/paper/profiles/create");
   assert.equal(create.body.name, "我的论文模板");
-  assert.equal(harness.storageValues.get("docxtool_wps_paper_profile_id_v1"), "paper_custom");
+  assert.equal(harness.calls.some((item) => item.path === "/v1/paper/profiles/select"), false);
+  assert.equal(harness.storageValues.has("docxtool_wps_paper_profile_id_v1"), false);
   await harness.context.window.DocxToolPaperSettingsDialog.selectProfile("system:xizheng");
   assert.equal(harness.calls.some((item) => item.path === "/v1/paper/profiles/select" && item.body.profile_id === "system:xizheng"), false);
-  assert.equal(harness.storageValues.get("docxtool_wps_paper_profile_id_v1"), "paper_custom");
+  assert.equal(harness.storageValues.has("docxtool_wps_paper_profile_id_v1"), false);
   await harness.context.window.DocxToolPaperSettingsDialog.activateProfile("system:xizheng");
   assert.ok(harness.calls.some((item) => item.path === "/v1/paper/profiles/select" && item.body.profile_id === "system:xizheng"));
   assert.equal(harness.storageValues.get("docxtool_wps_paper_profile_id_v1"), "system:xizheng");
+  await harness.context.window.DocxToolPaperSettingsDialog.selectProfile("paper_custom");
+  await harness.context.window.DocxToolPaperSettingsDialog.saveAndApply();
+  assert.ok(harness.calls.some((item) => item.path === "/v1/paper/profiles/update"));
+  assert.ok(harness.calls.some((item) => item.path === "/v1/paper/profiles/select" && item.body.profile_id === "paper_custom"));
+  assert.equal(harness.storageValues.get("docxtool_wps_paper_profile_id_v1"), "paper_custom");
 });
 
-test("paper settings only renders real nodes and writes hanging indent to extra", async () => {
+test("paper settings lists real nodes, shows inherited values, and writes per-node overrides", async () => {
   const formatConfig = {
     template_id: "xizheng",
     name: "西政模板",
@@ -139,6 +149,11 @@ test("paper settings only renders real nodes and writes hanging indent to extra"
       header: { enabled: true, odd_text: "{title}", even_text: "{school}", font: "宋体", font_size: "小五", odd_alignment: "右对齐", even_alignment: "左对齐", first_page: false, even_odd: true },
     },
     style_rules: {
+      "正文_段落": {
+        module: "正文",
+        properties: { font: "宋体", font_size: "小四", bold: false, alignment: "两端对齐", first_line_indent: "2字符", line_spacing: 1.5, space_before: "0磅", space_after: "0磅" },
+      },
+      "引用段落": { module: "正文", inherit: "正文_段落" },
       "参考文献_条目": {
         module: "参考文献",
         properties: { font_size: "五号" },
@@ -156,28 +171,34 @@ test("paper settings only renders real nodes and writes hanging indent to extra"
   assert.doesNotMatch(html, /default_line_spacing|default_space_before|default_space_after|目录_四级标题/);
 
   const nav = harness.elements.get("paper_section_nav");
-  const references = nav.children.find((button) => button.textContent === "参考文献");
-  assert.ok(references);
-  references.listeners.get("click")();
+  const body = nav.children.find((button) => button.textContent === "正文与标题");
+  assert.ok(body);
+  body.listeners.get("click")();
 
-  const properties = harness.elements.get("paper_node_properties");
-  const hanging = properties.children.find((field) => field.children[0]?.textContent === "悬挂缩进");
-  assert.ok(hanging);
-  const unitWrapper = hanging.children[1].children[0];
+  const table = harness.elements.get("paper_style_table").children[0].children[0];
+  const head = table.children[0].children[0];
+  const bodyRows = table.children[1].children;
+  assert.deepEqual(bodyRows.map((row) => row.children[0].textContent), ["正文_段落", "引用段落"]);
+  const fontSizeIndex = head.children.findIndex((cell) => cell.textContent === "字号");
+  const quotation = bodyRows.find((row) => row.children[0].textContent === "引用段落");
+  const unitWrapper = quotation.children[fontSizeIndex].children[0];
   const amount = unitWrapper.children[0];
-  amount.value = "30";
+  assert.equal(amount.value, "12");
+  amount.value = "10.5";
   amount.listeners.get("input")();
 
   const collected = harness.context.window.DocxToolPaperSettingsDialog.collectConfig();
-  assert.equal(collected.style_rules["参考文献_条目"].extra.hanging_indent, "30磅");
-  assert.equal(Object.hasOwn(collected.style_rules["参考文献_条目"].properties, "hanging_indent"), false);
+  assert.equal(collected.style_rules["引用段落"].properties.font_size, "10.5磅");
+  assert.equal(Object.hasOwn(collected.style_rules["引用段落"], "extra"), false);
 });
 
-test("restore default selects the viewed template's system profile", async () => {
+test("restore default resets only the viewed draft to its system-template baseline", async () => {
   const harness = makeHarness({ templateId: "science_general", systemName: "通用模板" });
   await harness.flush();
   await harness.context.window.DocxToolPaperSettingsDialog.restoreDefault();
-  assert.ok(harness.calls.some((item) => item.path === "/v1/paper/profiles/select" && item.body.profile_id === "system:science_general"));
+  assert.ok(harness.calls.some((item) => item.path === "/v1/paper/profiles/detail"));
+  assert.equal(harness.calls.some((item) => item.path === "/v1/paper/profiles/select"), false);
+  assert.equal(harness.elements.get("paper_profile_select").value, "system:science_general");
 });
 
 test("cancel closes without persisting a browsed or edited draft", async () => {

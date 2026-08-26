@@ -26,10 +26,6 @@
     .paper-editor-header{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;margin-bottom:12px}
     .paper-editor-header h3{margin:0;font-size:16px}
     .paper-editor-header p{margin:4px 0 0;color:#718078;font-size:12px}
-    .paper-node-picker{display:flex;align-items:center;gap:8px;margin-bottom:12px}
-    .paper-node-picker label{color:#64736d;font-size:12px;white-space:nowrap}
-    .paper-node-picker select{max-width:360px}
-    .paper-properties{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px}
     .paper-property{min-width:0}
     .paper-property-label{display:block;margin-bottom:4px;color:#64736d;font-size:12px}
     .paper-property-control{display:flex;align-items:center;gap:6px;min-width:0}
@@ -39,7 +35,20 @@
     .paper-empty{padding:28px 10px;color:#718078;font-size:12px;text-align:center;border:1px dashed #d6e1db;border-radius:8px;background:#fbfdfc}
     .paper-readonly{padding:8px 10px;color:#718078;font-size:11px;border-radius:7px;background:#f4f7f5}
     .paper-global-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 16px}
-    @media (max-width:760px){.paper-layout{grid-template-columns:1fr}.paper-nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.paper-properties,.paper-global-grid{grid-template-columns:1fr}.paper-template-bar{grid-template-columns:1fr}}
+    .paper-style-table-scroll{overflow:auto;max-height:520px;border:1px solid #dfe8e3;border-radius:8px}
+    .paper-style-table{border-collapse:separate;border-spacing:0;min-width:max-content;width:100%;font-size:12px}
+    .paper-style-table th,.paper-style-table td{padding:7px 8px;border-right:1px solid #e5ece8;border-bottom:1px solid #e5ece8;white-space:nowrap;background:#fff;vertical-align:middle}
+    .paper-style-table th{position:sticky;top:0;z-index:2;background:#f4f8f6;color:#40534b;font-weight:700;text-align:left}
+    .paper-style-table th:first-child,.paper-style-table td:first-child{position:sticky;left:0;z-index:1;min-width:118px;border-right:1px solid #cddbd4}
+    .paper-style-table th:first-child{z-index:3;background:#f4f8f6}
+    .paper-style-table td:first-child{background:#fbfdfc}
+    .paper-style-table tr:last-child td{border-bottom:0}
+    .paper-style-table th:last-child,.paper-style-table td:last-child{border-right:0}
+    .paper-style-table input,.paper-style-table select{min-width:86px;height:30px}
+    .paper-style-table input[type=checkbox]{min-width:17px;width:17px;height:17px;accent-color:#247b63}
+    .paper-style-table .paper-unit-value{min-width:158px}
+    .paper-style-node{font-weight:700;color:#36564a}
+    @media (max-width:760px){.paper-layout{grid-template-columns:1fr}.paper-nav{display:grid;grid-template-columns:repeat(2,minmax(0,1fr))}.paper-global-grid{grid-template-columns:1fr}.paper-template-bar{grid-template-columns:1fr}}
   </style>
 </head>
 <body>
@@ -63,21 +72,20 @@
           <button id="paper_profile_delete" class="secondary-button" type="button">删除自定义模板</button>
         </div>
         <p id="paper_template_meta" class="paper-settings-note"></p>
-        <p class="paper-settings-note">切换下拉项只查看模板，不改变当前模板；保存自定义模板或点击“设为当前模板”才会改变当前选择。</p>
+        <p class="paper-settings-note">切换下拉项只查看模板，不改变当前模板；“保存模板”只保存草稿，“保存并应用”或“设为当前模板”才会改变当前模板。</p>
       </section>
       <div class="paper-layout">
         <nav id="paper_section_nav" class="paper-nav" aria-label="论文格式节点分类"></nav>
         <section id="paper_editor_panel" class="paper-editor" aria-live="polite">
           <div class="paper-editor-header"><div><h3 id="paper_editor_title">页面设置</h3><p id="paper_editor_note">当前模板支持的页面属性。</p></div><span id="paper_editor_lock" class="paper-readonly"></span></div>
-          <div id="paper_node_picker" class="paper-node-picker"></div>
           <div id="paper_page_settings" class="paper-global-grid"></div>
           <div id="paper_header_settings" class="paper-global-grid"></div>
-          <div id="paper_node_properties" class="paper-properties"></div>
+          <div id="paper_style_table"></div>
         </section>
       </div>
     </div>
-    <footer class="dialog-footer"><button id="paper_settings_cancel" class="secondary-button" type="button">取消</button><div class="footer-actions"><button id="paper_settings_save" class="primary-button" type="button">保存模板</button></div></footer>
+    <footer class="dialog-footer"><button id="paper_settings_cancel" class="secondary-button" type="button">取消</button><div class="footer-actions"><button id="paper_settings_save" class="secondary-button" type="button">保存模板</button><button id="paper_settings_save_apply" class="primary-button" type="button">保存并应用</button></div></footer>
   </main>
-  <script src="./paper-format-settings.js?v=4"></script>
+  <script src="./paper-format-settings.js?v=5"></script>
 </body>
 </html>

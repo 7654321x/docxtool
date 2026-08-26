@@ -24,6 +24,7 @@ def test_paper_profiles_are_account_scoped_and_system_templates_are_read_only(tm
     created = store.create("user-a", "我的论文模板", template_mapping("xizheng"))
     assert created["is_system"] is False
     assert created["revision"] == 1
+    assert store.response("user-a")["active_profile_id"] == "system:xizheng"
     assert store.response("user-b")["active_profile_id"] == "system:xizheng"
     assert created["profile_id"] not in {
         item["profile_id"] for item in store.response("user-b")["profiles"]
@@ -37,6 +38,9 @@ def test_paper_profiles_are_account_scoped_and_system_templates_are_read_only(tm
         expected_revision=created["revision"],
     )
     assert updated["revision"] == 2
+    assert store.response("user-a")["active_profile_id"] == "system:xizheng"
+    selected = store.select("user-a", created["profile_id"])
+    assert selected["active_profile_id"] == created["profile_id"]
     with pytest.raises(PaperProfileError, match="PAPER_PROFILE_REVISION_CONFLICT"):
         store.update(
             "user-a",
@@ -60,10 +64,13 @@ def test_paper_profile_allows_format_property_overlay(tmp_path: Path) -> None:
     store = PaperProfileStore(tmp_path / "paper_profiles.db")
     config = template_mapping("xizheng")
     config["style_rules"]["正文_段落"]["properties"]["font_size"] = "四号"
+    config["style_rules"]["引用段落"]["properties"] = {"font_size": "五号"}
 
     saved = store.create("user-a", "正文调整", config)
 
     assert saved["format_config"]["style_rules"]["正文_段落"]["properties"]["font_size"] == "四号"
+    assert saved["format_config"]["style_rules"]["引用段落"]["properties"] == {"font_size": "五号"}
+    assert saved["format_config"]["style_rules"]["引用段落"]["inherit"] == "正文_段落"
     assert saved["format_config"]["flow_rules"] == template_mapping("xizheng")["flow_rules"]
     assert saved["format_config"]["heading_rules"] == template_mapping("xizheng")["heading_rules"]
 
@@ -143,6 +150,9 @@ def test_paper_profile_does_not_silently_recover_a_tampered_stored_contract(
     [
         (("global_settings", "page_size"), "B5"),
         (("global_settings", "orientation"), "斜向"),
+        (("global_settings", "page_number_font"), ""),
+        (("global_settings", "margin_top"), "2字符"),
+        (("global_settings", "margin_bottom"), "2行"),
         (("style_rules", "正文_段落", "properties", "alignment"), "分散对齐"),
         (("style_rules", "正文_段落", "properties", "font_size"), "未知字号"),
         (("style_rules", "正文_段落", "properties", "line_spacing"), "非法行距"),

@@ -59,7 +59,7 @@ test("TaskPane opens the independent paper format settings dialog", async () => 
   await harness.flushAsync();
 
   assert.equal(harness.dialogCalls.length, 1);
-  assert.match(harness.dialogCalls[0][0], /paper\/paper-format-settings\.html\?v=4&template_id=xizheng/);
+  assert.match(harness.dialogCalls[0][0], /paper\/paper-format-settings\.html\?v=5&template_id=xizheng/);
   assert.equal(harness.dialogCalls[0][1], "论文格式设置");
 });
 

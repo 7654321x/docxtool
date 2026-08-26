@@ -29,10 +29,10 @@
   const PAGE_FIELDS = [
     { key: "page_size", label: "纸张规格", kind: "select", options: ["A4"] },
     { key: "orientation", label: "页面方向", kind: "select", options: ["纵向", "横向"] },
-    { key: "margin_top", label: "上边距", kind: "length" },
-    { key: "margin_bottom", label: "下边距", kind: "length" },
-    { key: "margin_left", label: "左边距", kind: "length" },
-    { key: "margin_right", label: "右边距", kind: "length" },
+    { key: "margin_top", label: "上边距", kind: "physical_length" },
+    { key: "margin_bottom", label: "下边距", kind: "physical_length" },
+    { key: "margin_left", label: "左边距", kind: "physical_length" },
+    { key: "margin_right", label: "右边距", kind: "physical_length" },
     { key: "western_font", label: "西文字体", kind: "text" },
     { key: "digit_font", label: "数字字体", kind: "text" },
     { key: "formula_font", label: "公式字体", kind: "text" },
@@ -47,8 +47,8 @@
     { path: "header.even_alignment", label: "偶数页对齐", kind: "alignment" },
     { path: "header.first_page", label: "首页页眉", kind: "checkbox" },
     { path: "header.even_odd", label: "区分奇偶页", kind: "checkbox" },
-    { path: "header_distance", label: "页眉距离", kind: "length" },
-    { path: "footer_distance", label: "页脚距离", kind: "length" },
+    { path: "header_distance", label: "页眉距离", kind: "physical_length" },
+    { path: "footer_distance", label: "页脚距离", kind: "physical_length" },
     { path: "page_number_font", label: "页码字体", kind: "text" },
     { path: "page_number_font_size", label: "页码字号", kind: "font_size" },
     { path: "page_number_alignment", label: "页码位置", kind: "alignment" },
@@ -58,14 +58,14 @@
     { key: "font_size", label: "字号", kind: "font_size" },
     { key: "bold", label: "加粗", kind: "checkbox" },
     { key: "alignment", label: "对齐", kind: "alignment" },
-    { key: "first_line_indent", label: "首行缩进", kind: "length" },
-    { key: "left_indent", label: "左缩进", kind: "length" },
-    { key: "hanging_indent", label: "悬挂缩进", kind: "length", location: "extra" },
+    { key: "first_line_indent", label: "首行缩进", kind: "paragraph_indent" },
+    { key: "left_indent", label: "左缩进", kind: "paragraph_indent" },
+    { key: "hanging_indent", label: "悬挂缩进", kind: "paragraph_indent", location: "extra" },
     { key: "line_spacing", label: "行距", kind: "line_spacing" },
-    { key: "space_before", label: "段前", kind: "length" },
-    { key: "space_after", label: "段后", kind: "length" },
-    { key: "blank_before", label: "上方留白", kind: "length" },
-    { key: "blank_after", label: "下方留白", kind: "length" },
+    { key: "space_before", label: "段前", kind: "paragraph_spacing" },
+    { key: "space_after", label: "段后", kind: "paragraph_spacing" },
+    { key: "blank_before", label: "上方留白", kind: "blank_spacing" },
+    { key: "blank_after", label: "下方留白", kind: "blank_spacing" },
     { key: "numbering_format", label: "编号格式", kind: "text" },
     { key: "numbering_type", label: "编号类型", kind: "select", options: ["中文", "阿拉伯"] },
     { key: "outline_level", label: "大纲级别", kind: "outline" },
@@ -77,7 +77,6 @@
   let currentProfile = null;
   let draftConfig = null;
   let selectedSectionId = "page";
-  const selectedNodes = new Map();
   let closing = false;
   let logSequence = 0;
 
@@ -224,8 +223,8 @@
     if (typeof value === "number") return { amount: String(value), unit: kind === "line_spacing" ? "倍" : "磅" };
     const raw = String(value == null ? "" : value).trim();
     const match = raw.match(/^(-?(?:\d+\.?\d*|\.\d+))\s*(字符|字元|磅|pt|point|cm|厘米|公分|行|line|倍)?$/i);
-    if (!match) return { amount: raw, unit: kind === "line_spacing" ? "倍" : "磅" };
-    let unit = match[2] || (kind === "line_spacing" ? "倍" : "磅");
+    if (!match) return { amount: raw, unit: kind === "line_spacing" ? "倍" : kind === "physical_length" || kind === "blank_spacing" ? "cm" : "磅" };
+    let unit = match[2] || (kind === "line_spacing" ? "倍" : kind === "physical_length" || kind === "blank_spacing" ? "cm" : "磅");
     if (["pt", "point"].includes(unit.toLowerCase())) unit = "磅";
     if (["厘米", "公分"].includes(unit)) unit = "cm";
     if (unit === "字元") unit = "字符";
@@ -258,11 +257,14 @@
     input.step = "0.1";
     input.min = "0";
     input.value = parts.amount;
-    const units = kind === "line_spacing"
-      ? ["倍", "磅"]
-      : kind === "font_size"
-        ? ["磅"]
-        : ["字符", "磅", "cm", "行"];
+    const units = {
+      physical_length: ["cm", "磅"],
+      paragraph_indent: ["字符", "磅", "cm"],
+      paragraph_spacing: ["行", "磅"],
+      blank_spacing: ["cm", "行"],
+      line_spacing: ["倍", "磅"],
+      font_size: ["磅"],
+    }[kind];
     const select = makeSelect(units, parts.unit, () => onChange(unitValue(input.value, select.value, kind)));
     input.addEventListener("input", () => onChange(unitValue(input.value, select.value, kind)));
     wrapper.append(input, select);
@@ -282,7 +284,7 @@
       return makeSelect([0, 1, 2, 3, 4, 5, 6, 7, 8], current, (value) => onChange(value === "" ? null : Number(value)), true);
     }
     if (definition.kind === "select") return makeSelect(definition.options || [], current, onChange, false);
-    if (["length", "font_size", "line_spacing"].includes(definition.kind)) return makeUnitControl(definition.kind, current, onChange);
+    if (["physical_length", "paragraph_indent", "paragraph_spacing", "blank_spacing", "font_size", "line_spacing"].includes(definition.kind)) return makeUnitControl(definition.kind, current, onChange);
     const input = document.createElement("input");
     input.type = "text";
     input.value = String(current == null ? "" : current);
@@ -311,7 +313,7 @@
   }
 
   function showOnly(target) {
-    ["paper_page_settings", "paper_header_settings", "paper_node_properties"].forEach((id) => {
+    ["paper_page_settings", "paper_header_settings", "paper_style_table"].forEach((id) => {
       const value = optionalNode(id);
       if (value && value.style) value.style.display = value === target ? "" : "none";
     });
@@ -351,54 +353,91 @@
       .map((entry) => entry[0]);
   }
 
-  function renderNodeProperties(section, name) {
-    const container = optionalNode("paper_node_properties");
-    if (!container) return;
-    container.replaceChildren();
-    const rule = draftConfig.style_rules[name];
-    if (!rule || typeof rule !== "object") {
-      container.appendChild(emptyMessage("当前模板不存在该格式节点。"));
-      showOnly(container);
-      return;
-    }
-    const properties = rule.properties && typeof rule.properties === "object" ? rule.properties : {};
-    const extra = rule.extra && typeof rule.extra === "object" ? rule.extra : {};
-    let fieldCount = 0;
-    PROPERTY_DEFS.forEach((definition) => {
-      const source = definition.location === "extra" ? extra : properties;
-      if (!own(source, definition.key)) return;
-      fieldCount += 1;
-      container.appendChild(propertyField(definition, source[definition.key], (value) => {
-        const target = definition.location === "extra" ? rule.extra : rule.properties;
-        if (!target || !own(target, definition.key)) throw new Error("PAPER_PROFILE_CONFIG_INVALID");
-        target[definition.key] = value;
-      }));
+  function effectiveStyleRule(name, seen = new Set()) {
+    const rule = draftConfig && draftConfig.style_rules && draftConfig.style_rules[name];
+    if (!rule || typeof rule !== "object" || seen.has(name)) return { properties: {}, extra: {} };
+    const nextSeen = new Set(seen);
+    nextSeen.add(name);
+    const parent = rule.inherit ? effectiveStyleRule(String(rule.inherit), nextSeen) : { properties: {}, extra: {} };
+    return {
+      properties: { ...parent.properties, ...(rule.properties && typeof rule.properties === "object" ? rule.properties : {}) },
+      extra: { ...parent.extra, ...(rule.extra && typeof rule.extra === "object" ? rule.extra : {}) },
+    };
+  }
+
+  function tableCell() {
+    return document.createElement("td");
+  }
+
+  function styleDefinitionsFor(names) {
+    const standard = ["font", "font_size", "bold", "alignment", "first_line_indent", "line_spacing", "space_before", "space_after", "numbering_format", "outline_level"];
+    const present = new Set();
+    names.forEach((name) => {
+      const effective = effectiveStyleRule(name);
+      PROPERTY_DEFS.forEach((definition) => {
+        const source = definition.location === "extra" ? effective.extra : effective.properties;
+        if (own(source, definition.key)) present.add(definition.key);
+      });
     });
-    if (!fieldCount) container.appendChild(emptyMessage("该节点没有可编辑的格式属性。"));
-    showOnly(container);
-    selectedNodes.set(section.id, name);
+    return PROPERTY_DEFS.filter((definition) => standard.includes(definition.key) || present.has(definition.key));
+  }
+
+  function writeStyleOverride(rule, definition, value) {
+    const location = definition.location === "extra" ? "extra" : "properties";
+    if (!rule[location] || typeof rule[location] !== "object") rule[location] = {};
+    rule[location][definition.key] = value;
   }
 
   function renderStyleSection(section) {
-    const picker = optionalNode("paper_node_picker");
-    const container = optionalNode("paper_node_properties");
-    if (!picker || !container) return;
-    picker.replaceChildren();
+    const container = optionalNode("paper_style_table");
+    if (!container) return;
+    container.replaceChildren();
     const names = styleNodesFor(section);
     if (!names.length) {
-      container.replaceChildren(emptyMessage("当前模板未定义此分类的格式节点。"));
+      container.appendChild(emptyMessage("当前模板未定义此分类的格式节点。"));
       showOnly(container);
       return;
     }
-    const label = document.createElement("label");
-    label.textContent = "格式节点";
-    const select = document.createElement("select");
-    names.forEach((name) => select.appendChild(option(name)));
-    const preferred = selectedNodes.get(section.id);
-    select.value = preferred && names.includes(preferred) ? preferred : names[0];
-    select.addEventListener("change", () => renderNodeProperties(section, select.value));
-    picker.append(label, select);
-    renderNodeProperties(section, select.value);
+    const definitions = styleDefinitionsFor(names);
+    const scroll = document.createElement("div");
+    scroll.className = "paper-style-table-scroll";
+    const table = document.createElement("table");
+    table.className = "paper-style-table";
+    const head = document.createElement("thead");
+    const headRow = document.createElement("tr");
+    const nodeHead = document.createElement("th");
+    nodeHead.textContent = "格式类型";
+    headRow.appendChild(nodeHead);
+    definitions.forEach((definition) => {
+      const cell = document.createElement("th");
+      cell.textContent = definition.label;
+      headRow.appendChild(cell);
+    });
+    head.appendChild(headRow);
+    const body = document.createElement("tbody");
+    names.forEach((name) => {
+      const rule = draftConfig.style_rules[name];
+      const effective = effectiveStyleRule(name);
+      const row = document.createElement("tr");
+      const nameCell = tableCell();
+      nameCell.className = "paper-style-node";
+      nameCell.textContent = name;
+      row.appendChild(nameCell);
+      definitions.forEach((definition) => {
+        const cell = tableCell();
+        const source = definition.location === "extra" ? effective.extra : effective.properties;
+        const current = own(source, definition.key) ? source[definition.key] : "";
+        const control = makeControl(definition, current, (value) => writeStyleOverride(rule, definition, value));
+        if (typeof control.setAttribute === "function") control.setAttribute("aria-label", name + definition.label);
+        cell.appendChild(control);
+        row.appendChild(cell);
+      });
+      body.appendChild(row);
+    });
+    table.append(head, body);
+    scroll.appendChild(table);
+    container.appendChild(scroll);
+    showOnly(container);
   }
 
   function renderEditor() {
@@ -407,10 +446,8 @@
     selectedSectionId = section.id;
     const title = optionalNode("paper_editor_title");
     const note = optionalNode("paper_editor_note");
-    const picker = optionalNode("paper_node_picker");
     if (title) title.textContent = section.label;
-    if (note) note.textContent = section.note || "选择当前模板实际存在的格式节点进行编辑。";
-    if (picker) picker.replaceChildren();
+    if (note) note.textContent = section.note || "当前模板实际存在的格式节点会同时列出；显示继承后的有效格式，修改时只写入该节点覆盖。";
     if (section.kind === "page") renderPageSettings();
     else if (section.kind === "header") renderHeaderSettings();
     else renderStyleSection(section);
@@ -438,18 +475,21 @@
     currentProfile = profile;
     draftConfig = clone(profile.format_config);
     selectedSectionId = "page";
-    selectedNodes.clear();
     const isSystem = profile.is_system === true;
+    const isDraft = String(profile.profile_id || "").startsWith("draft:");
     const name = node("paper_profile_name");
     name.value = isSystem ? "" : text(profile.name);
     name.disabled = false;
     name.placeholder = isSystem ? "保存时填写自定义模板名称" : "模板名称";
-    node("paper_profile_lock").textContent = isSystem ? "系统模板只读，保存后创建自定义模板" : "自定义模板 · 修订 " + profile.revision;
-    node("paper_template_meta").textContent = text(profile.name || profile.format_config.name) + " · " + text(profile.version || profile.format_config.version) + " · " + (isSystem ? "内置模板" : "本地自定义模板");
-    node("paper_profile_delete").disabled = isSystem;
-    node("paper_settings_save").textContent = isSystem ? "保存为自定义模板" : "保存模板";
+    node("paper_profile_lock").textContent = isSystem
+      ? "系统模板只读，保存后创建自定义模板"
+      : isDraft ? "新建模板草稿，保存后创建自定义模板" : "自定义模板 · 修订 " + profile.revision;
+    node("paper_template_meta").textContent = text(profile.name || profile.format_config.name) + " · " + text(profile.version || profile.format_config.version) + " · " + (isSystem ? "内置模板" : isDraft ? "未保存草稿" : "本地自定义模板");
+    node("paper_profile_delete").disabled = isSystem || isDraft;
+    node("paper_settings_save").textContent = isSystem || isDraft ? "保存为自定义模板" : "保存模板";
+    node("paper_settings_save_apply").textContent = isSystem || isDraft ? "保存并应用自定义模板" : "保存并应用";
     const editorLock = optionalNode("paper_editor_lock");
-    if (editorLock) editorLock.textContent = isSystem ? "编辑后另存为自定义模板" : "编辑当前自定义模板";
+    if (editorLock) editorLock.textContent = isSystem ? "编辑后另存为自定义模板" : isDraft ? "编辑新建模板草稿" : "编辑当前自定义模板";
     renderNavigation();
     renderEditor();
     log("INFO", "paper.profile.loaded", "论文模板配置已加载", {
@@ -519,7 +559,6 @@
     const result = await request(path, "POST", body);
     const savedProfile = result.saved_profile;
     if (!savedProfile) throw new Error("PAPER_TEMPLATE_RESPONSE_INVALID");
-    writeSaved(savedProfile);
     await loadProfiles(savedProfile.profile_id);
     log("INFO", "paper.profile.saved", "论文自定义模板已保存", {
       profile_id: savedProfile.profile_id,
@@ -527,6 +566,11 @@
       revision: savedProfile.revision,
     });
     return savedProfile;
+  }
+
+  async function saveAndApply() {
+    const savedProfile = await saveProfile();
+    return activateProfile(savedProfile.profile_id);
   }
 
   async function newProfile() {
@@ -538,7 +582,7 @@
     const draft = {
       profile_id: "draft:" + currentProfile.template_id,
       name,
-      is_system: true,
+      is_system: false,
       template_id: currentProfile.template_id,
       version: currentProfile.version,
       revision: 0,
@@ -563,7 +607,16 @@
 
   async function restoreDefault() {
     if (!currentProfile || !currentProfile.template_id) throw new Error("PAPER_TEMPLATE_RESPONSE_INVALID");
-    return activateProfile("system:" + currentProfile.template_id);
+    const detail = await request("/v1/paper/profiles/detail?profile_id=" + encodeURIComponent("system:" + currentProfile.template_id));
+    if (!detail || !detail.profile || !detail.profile.format_config) throw new Error("PAPER_TEMPLATE_RESPONSE_INVALID");
+    draftConfig = clone(detail.profile.format_config);
+    renderNavigation();
+    renderEditor();
+    log("INFO", "paper.profile.restored", "论文模板草稿已恢复系统默认格式", {
+      profile_id: currentProfile.profile_id,
+      template_id: currentProfile.template_id,
+    });
+    return draftConfig;
   }
 
   function closeWindow() {
@@ -601,6 +654,7 @@
   node("paper_profile_default").addEventListener("click", () => void restoreDefault().catch(showFailure));
   node("paper_profile_delete").addEventListener("click", () => void deleteProfile().catch(showFailure));
   node("paper_settings_save").addEventListener("click", () => void saveProfile().catch(showFailure));
+  node("paper_settings_save_apply").addEventListener("click", () => void saveAndApply().catch(showFailure));
   node("paper_profile_select").addEventListener("change", () => void selectProfile(node("paper_profile_select").value).catch(showFailure));
   const activateButton = optionalNode("paper_profile_activate");
   if (activateButton) activateButton.addEventListener("click", () => void activateProfile().catch(showFailure));
@@ -610,6 +664,7 @@
     closeWindow,
     loadProfile,
     saveProfile,
+    saveAndApply,
     selectProfile,
     activateProfile,
     restoreDefault,

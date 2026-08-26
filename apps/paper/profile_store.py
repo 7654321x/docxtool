@@ -110,12 +110,20 @@ _VALID_FONT_SIZES = frozenset(
     }
 )
 _NUMBER_RE = re.compile(r"^-?(?:\d+\.?\d*|\.\d+)$")
-_LENGTH_RE = re.compile(
-    r"^-?(?:\d+\.?\d*|\.\d+)\s*(?:字符|字元|char(?:acter)?|磅|pt|point|cm|厘米|公分|行|line)$",
+_PHYSICAL_LENGTH_RE = re.compile(
+    r"^-?(?:\d+\.?\d*|\.\d+)\s*(?:磅|pt|point|cm|厘米|公分)$",
     re.IGNORECASE,
 )
-_UNIT_RE = re.compile(
-    r"^-?(?:\d+\.?\d*|\.\d+)\s*(?:磅|pt|point|cm|厘米|公分)$",
+_PARAGRAPH_INDENT_RE = re.compile(
+    r"^-?(?:\d+\.?\d*|\.\d+)\s*(?:字符|字元|char(?:acter)?|磅|pt|point|cm|厘米|公分)$",
+    re.IGNORECASE,
+)
+_PARAGRAPH_SPACING_RE = re.compile(
+    r"^-?(?:\d+\.?\d*|\.\d+)\s*(?:行|line|磅|pt|point)$",
+    re.IGNORECASE,
+)
+_BLANK_SPACING_RE = re.compile(
+    r"^-?(?:\d+\.?\d*|\.\d+)\s*(?:cm|厘米|公分|行|line)$",
     re.IGNORECASE,
 )
 _LINE_SPACING_RE = re.compile(
@@ -136,7 +144,13 @@ def _finite_number(value: object, *, minimum: float = 0.0, maximum: float = 100.
     return math.isfinite(amount) and minimum <= amount <= maximum
 
 
-def _valid_length(value: object, *, minimum: float = 0.0, maximum: float = 100.0) -> bool:
+def _valid_unit_length(
+    value: object,
+    pattern: re.Pattern[str],
+    *,
+    minimum: float = 0.0,
+    maximum: float = 100.0,
+) -> bool:
     if isinstance(value, bool):
         return False
     if isinstance(value, (int, float)):
@@ -145,7 +159,7 @@ def _valid_length(value: object, *, minimum: float = 0.0, maximum: float = 100.0
     if not isinstance(value, str):
         return False
     text = value.strip()
-    if not _LENGTH_RE.fullmatch(text):
+    if not pattern.fullmatch(text):
         return False
     amount_match = re.match(r"^-?(?:\d+\.?\d*|\.\d+)", text)
     assert amount_match is not None
@@ -153,21 +167,37 @@ def _valid_length(value: object, *, minimum: float = 0.0, maximum: float = 100.0
     return math.isfinite(amount) and minimum <= amount <= maximum
 
 
+def _valid_physical_length(value: object, *, minimum: float = 0.0, maximum: float = 100.0) -> bool:
+    return _valid_unit_length(value, _PHYSICAL_LENGTH_RE, minimum=minimum, maximum=maximum)
+
+
+def _valid_paragraph_indent(value: object) -> bool:
+    return _valid_unit_length(value, _PARAGRAPH_INDENT_RE)
+
+
+def _valid_paragraph_spacing(value: object) -> bool:
+    return _valid_unit_length(value, _PARAGRAPH_SPACING_RE)
+
+
+def _valid_blank_spacing(value: object) -> bool:
+    return _valid_unit_length(value, _BLANK_SPACING_RE)
+
+
 def _validate_editable_value(key: str, value: object) -> None:
-    valid = True
+    valid = False
     if key == "page_size":
         valid = value == "A4"
     elif key == "orientation":
         valid = value in _VALID_ORIENTATIONS
     elif key in {"alignment", "page_number_alignment", "odd_alignment", "even_alignment"}:
         valid = value in _VALID_ALIGNMENTS
-    elif key in {"font", "western_font", "digit_font", "formula_font"}:
+    elif key in {"font", "western_font", "digit_font", "formula_font", "page_number_font"}:
         valid = isinstance(value, str) and bool(value.strip()) and len(value.strip()) <= 120
     elif key == "font_size" or key in {"page_number_font_size", "header_font_size"}:
         valid = value in _VALID_FONT_SIZES or _finite_number(value, minimum=1.0, maximum=100.0) or (
             isinstance(value, str)
-            and _UNIT_RE.fullmatch(value.strip()) is not None
-            and _valid_length(value, minimum=1.0, maximum=100.0)
+            and _PHYSICAL_LENGTH_RE.fullmatch(value.strip()) is not None
+            and _valid_physical_length(value, minimum=1.0, maximum=100.0)
         )
     elif key == "line_spacing":
         valid = _finite_number(value, minimum=0.1, maximum=100.0)
@@ -183,15 +213,24 @@ def _validate_editable_value(key: str, value: object) -> None:
         "margin_right",
         "header_distance",
         "footer_distance",
+    }:
+        valid = _valid_physical_length(value)
+    elif key in {
         "first_line_indent",
         "left_indent",
-        "space_before",
-        "space_after",
-        "blank_before",
-        "blank_after",
         "hanging_indent",
     }:
-        valid = _valid_length(value)
+        valid = _valid_paragraph_indent(value)
+    elif key in {
+        "space_before",
+        "space_after",
+    }:
+        valid = _valid_paragraph_spacing(value)
+    elif key in {
+        "blank_before",
+        "blank_after",
+    }:
+        valid = _valid_blank_spacing(value)
     elif key == "outline_level":
         valid = value is None or (
             isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 8
@@ -297,32 +336,47 @@ def _merge_editable_config(config: dict, baseline: dict) -> dict:
     _assert_same_keys(incoming_styles, baseline_styles)
     for node, baseline_rule in baseline_styles.items():
         incoming_rule = incoming_styles[node]
-        _assert_same_keys(incoming_rule, baseline_rule)
+        if not isinstance(incoming_rule, dict):
+            raise _reject_config()
+        baseline_rule_keys = set(baseline_rule)
+        allowed_rule_keys = baseline_rule_keys | {"properties", "extra"}
+        if not baseline_rule_keys.issubset(incoming_rule) or not set(incoming_rule).issubset(allowed_rule_keys):
+            raise _reject_config()
         for key, expected in baseline_rule.items():
             if key not in {"properties", "extra"} and incoming_rule[key] != expected:
                 raise _reject_config()
 
         baseline_properties = baseline_rule.get("properties", {})
         incoming_properties = incoming_rule.get("properties", {})
-        _assert_same_keys(incoming_properties, baseline_properties)
-        for key, expected in baseline_properties.items():
-            actual = incoming_properties[key]
+        if not isinstance(incoming_properties, dict):
+            raise _reject_config()
+        if not set(baseline_properties).issubset(incoming_properties):
+            raise _reject_config()
+        if not set(incoming_properties).issubset(_EDITABLE_STYLE_PROPERTIES | set(baseline_properties)):
+            raise _reject_config()
+        for key, actual in incoming_properties.items():
+            expected = baseline_properties.get(key)
             if key not in _EDITABLE_STYLE_PROPERTIES and actual != expected:
                 raise _reject_config()
             if key in _EDITABLE_STYLE_PROPERTIES:
                 _validate_editable_value(key, actual)
-                merged["style_rules"][node]["properties"][key] = deepcopy(actual)
+                merged["style_rules"][node].setdefault("properties", {})[key] = deepcopy(actual)
 
         baseline_extra = baseline_rule.get("extra", {})
         incoming_extra = incoming_rule.get("extra", {})
-        _assert_same_keys(incoming_extra, baseline_extra)
-        for key, expected in baseline_extra.items():
-            actual = incoming_extra[key]
+        if not isinstance(incoming_extra, dict):
+            raise _reject_config()
+        if not set(baseline_extra).issubset(incoming_extra):
+            raise _reject_config()
+        if not set(incoming_extra).issubset(_EDITABLE_STYLE_EXTRA | set(baseline_extra)):
+            raise _reject_config()
+        for key, actual in incoming_extra.items():
+            expected = baseline_extra.get(key)
             if key not in _EDITABLE_STYLE_EXTRA and actual != expected:
                 raise _reject_config()
             if key in _EDITABLE_STYLE_EXTRA:
                 _validate_editable_value(key, actual)
-                merged["style_rules"][node]["extra"][key] = deepcopy(actual)
+                merged["style_rules"][node].setdefault("extra", {})[key] = deepcopy(actual)
     return merged
 
 
@@ -537,10 +591,6 @@ class PaperProfileStore:
                 )
             except sqlite3.IntegrityError as exc:
                 raise PaperProfileError("PAPER_PROFILE_NAME_CONFLICT") from exc
-            conn.execute(
-                "UPDATE paper_profile_state SET active_profile_id=?, updated_at=? WHERE owner_user_id=?",
-                (profile_id, now, owner),
-            )
             return self._custom_profile(self._owned_row(conn, owner, profile_id), include_config=True)
 
     def update(
@@ -575,10 +625,6 @@ class PaperProfileStore:
                 raise PaperProfileError("PAPER_PROFILE_NAME_CONFLICT") from exc
             if updated.rowcount != 1:
                 raise PaperProfileError("PAPER_PROFILE_REVISION_CONFLICT")
-            conn.execute(
-                "UPDATE paper_profile_state SET active_profile_id=?, updated_at=? WHERE owner_user_id=?",
-                (profile_id, now, owner),
-            )
             return self._custom_profile(self._owned_row(conn, owner, profile_id), include_config=True)
 
     def delete(self, owner_user_id: str, profile_id: str) -> dict:
