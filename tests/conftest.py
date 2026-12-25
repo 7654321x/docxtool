@@ -7,7 +7,12 @@ def pytest_configure(config):
     if not basetemp:
         return
     allowed = (config.rootpath / "local_recycle" / "test-runs" / "pytest").resolve()
-    parent = Path(basetemp).resolve().parent
+    base = Path(basetemp)
+    # On Windows/Python 3.8, resolving a not-yet-existing relative path
+    # can return a relative path; anchor it before doing containment checks.
+    if not base.is_absolute():
+        base = Path.cwd() / base
+    parent = base.parent.resolve()
     # Create only this repository's ignored test-output directory. External
     # custom basetemp paths retain pytest's ordinary behavior.
     if parent == allowed or allowed in parent.parents:
