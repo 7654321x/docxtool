@@ -88,6 +88,20 @@ class NativeSnapshot:
         self.stream.close()
 
 
+def register_native_snapshot(application, body, snapshot):
+    """Accept an optional first chunk under the caller's authorization lock."""
+    try:
+        reply = {"snapshot_id": snapshot.token}
+        if "first_chunk" in body:
+            snapshot.append(0, body["first_chunk"])
+            reply["received_chunks"] = snapshot.chunk_count
+        application._native_snapshots[snapshot.request_id] = snapshot
+        return reply
+    except BaseException:
+        snapshot.close()
+        raise
+
+
 def discard_native_snapshot(application, request_id):
     snapshot = application._native_snapshots.pop(request_id, None)
     if snapshot is not None:
@@ -178,8 +192,7 @@ def snapshot_request(application, action, body, request_id):
             except OSError as exc:
                 raise DocumentTransactionError("WPS_TRANSACTION_SOURCE_HASH_FAILED") from exc
             snapshot = NativeSnapshot(request_id, path, generation, identity, revision, source_sha256)
-            application._native_snapshots[request_id] = snapshot
-            return {"snapshot_id": snapshot.token}
+            return register_native_snapshot(application, body, snapshot)
         snapshot = _snapshot_ref(application, body, request_id, generation)
         if action == "snapshot-chunk":
             snapshot.append(body.get("index"), body.get("text"))

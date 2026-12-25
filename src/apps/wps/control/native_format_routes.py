@@ -13,7 +13,7 @@ from .document_transaction import DocumentTransactionError
 from .logging_adapter import NATIVE_LOG_BATCH_LIMIT, log_event
 from .native_transport import (
     NATIVE_ROUTE_PREFIX, NativeSnapshot, _SHA256, _snapshot_ref, _validate_host, _verified_document_ref,
-    discard_native_snapshot, snapshot_request,
+    discard_native_snapshot, register_native_snapshot, snapshot_request,
 )
 
 
@@ -113,8 +113,7 @@ def _verify_page_boxes(application, pending, body, request_id, generation, opera
         if request_id in application._native_snapshots:
             raise DocumentTransactionError("WPS_NATIVE_SNAPSHOT_ALREADY_STARTED")
         snapshot = NativeSnapshot(request_id, source_path, generation, identity, proposed, operation.source_sha256)
-        application._native_snapshots[request_id] = snapshot
-        return {"snapshot_id": snapshot.token}
+        return register_native_snapshot(application, body, snapshot)
     snapshot = _snapshot_ref(application, body, request_id, generation)
     if action == "verify-chunk":
         snapshot.append(body.get("index"), body.get("text"))

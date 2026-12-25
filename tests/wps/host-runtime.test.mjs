@@ -821,7 +821,7 @@ test("Ribbon previews unsaved DOCX edits, repeats and clears only its own commen
   const h = makeLivePreviewHarness();
   await h.waitForBridgeReady();
   const own = h.comments.Add({}, "user comment");
-  const text = "x".repeat(384 * 1024 - 1) + "😀private-live-preview";
+  const text = "x".repeat(2 * 1024 * 1024 - 1) + "😀private-live-preview";
   h.document.WordOpenXML = text;
   await ribbonPreviewCommand(h, "preview", "dirty");
   const calls = h.apiCalls.filter(c => c.path.startsWith("/v1/recognize"));
@@ -831,6 +831,7 @@ test("Ribbon previews unsaved DOCX edits, repeats and clears only its own commen
   assert.equal(calls[0].body.host_generation, 1);
   assert.equal(calls[1].body.text + calls[2].body.text, text);
   assert.ok(calls[2].body.text.startsWith("😀"));
+  assert.ok(calls.slice(1, 3).every(c => Buffer.byteLength(c.body.text, "utf8") <= 2 * 1024 * 1024));
   assert.equal(calls[3].body.snapshot_id, "live-preview");
   assert.equal(calls[3].body.chunk_count, 2);
   assert.ok(calls.every(c => !("source_path" in c.body)));
@@ -848,6 +849,22 @@ test("Ribbon previews unsaved DOCX edits, repeats and clears only its own commen
   assert.match(h.application.StatusBar, /没有可清除的预览/);
   assert.equal(h.document.Saved, false);
   assert.equal(h.taskpaneCreateCalls.length, 0);
+});
+
+test("snapshot upload fills the existing UTF-8 chunk budget with mixed CJK and supplementary characters", async () => {
+  const h = makeLivePreviewHarness();
+  await h.waitForBridgeReady();
+  const text = "中".repeat(400000) + "😀".repeat(150000) + "x".repeat(200000);
+  assert.equal(Buffer.byteLength(text, "utf8"), 2000000);
+  h.document.WordOpenXML = text;
+  await ribbonPreviewCommand(h, "preview", "packed");
+  const calls = h.apiCalls.filter(c => c.path === "/v1/recognize/snapshot-chunk");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].body.index, 0);
+  assert.equal(calls[0].body.text, text);
+  const receipt = h.apiCalls.find(c => c.path === "/v1/recognize");
+  assert.equal(receipt.body.chunk_count, 1);
+  assert.equal(h.document.Saved, false);
 });
 
 for (const name of ["", "文档1", "C:\\fixtures\\draft.doc", "C:\\fixtures\\draft.wps"]) {
@@ -1910,7 +1927,7 @@ test("Host forces the status bar on after preview changes the host state", async
   assert.equal(harness.application.DisplayStatusBar, true);
 });
 
-test("Native DOCX captures unsaved content and applies without saving", async () => {
+for (const inlineAccepted of [false, true]) test(`Native DOCX captures unsaved content and applies without saving (inline=${inlineAccepted})`, async () => {
   const nativeCalls = [];
   let fingerprint;
   const xml = "<snapshot>unsaved edits</snapshot>";
@@ -1921,8 +1938,10 @@ test("Native DOCX captures unsaved content and applies without saving", async ()
       nativeCalls.push(action);
       const reply = (data) => ({ payload: { ok: true, data } });
       if (action === "snapshot-start") {
-        fingerprint = body;
-        return reply({ snapshot_id: "snapshot-test" });
+        assert.equal(body.first_chunk, xml);
+        const { first_chunk, ...ref } = body;
+        fingerprint = ref;
+        return reply({ snapshot_id: "snapshot-test", ...(inlineAccepted ? { received_chunks: 1 } : {}) });
       }
       if (action === "snapshot-chunk") {
         assert.equal(body.index, 0);
@@ -1964,7 +1983,7 @@ test("Native DOCX captures unsaved content and applies without saving", async ()
   harness.runtime.start();
   await harness.waitForBridgeReady();
   await harness.runtime.runCommand("apply", requestContext("apply", "native-success"));
-  assert.deepEqual(nativeCalls, ["snapshot-start", "snapshot-chunk", "prepare", "finish"]);
+  assert.deepEqual(nativeCalls, inlineAccepted ? ["snapshot-start", "prepare", "finish"] : ["snapshot-start", "snapshot-chunk", "prepare", "finish"]);
   assert.equal(harness.document.Saved, false);
   assert.equal(harness.application.ActiveDocument, harness.document);
   assert.deepEqual(harness.bridgePaths, []);

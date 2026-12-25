@@ -95,6 +95,8 @@ try {
     refreshParagraphs: input.refresh_paragraphs === true,
     batchFontReadback: input.mixed_readback === true,
     trustedReadbackBuild: input.trusted_build,
+    writeFastPath: input.write_fast_path === null ? undefined : input.write_fast_path === true,
+    wideBodyGroups: input.wide_body_groups === null ? undefined : input.wide_body_groups === true,
     boundSnapshotXml:input.bound_snapshot,
     animation: animated ? { isCancelled: () => false } : null,
     hashText: (text) => createHash("sha256").update(text, "utf8").digest("hex"),

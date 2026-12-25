@@ -4054,7 +4054,10 @@
     return error;
   }
 
-  const NATIVE_SNAPSHOT_CHUNK_UNITS = 384 * 1024;
+  // Keep the existing Control transport's 2 MiB UTF-8 payload contract.
+  // Filling by bytes rather than a conservative UTF-16 unit count avoids
+  // extra loopback requests without changing ordered chunks or authorization.
+  const NATIVE_SNAPSHOT_CHUNK_BYTES = 2 * 1024 * 1024;
   const NATIVE_SNAPSHOT_MAX_UNITS = 64 * 1024 * 1024;
 
   function nativeDocumentXml(document) {
@@ -4064,15 +4067,38 @@
     return xml;
   }
 
-  async function uploadDocumentSnapshot(action, xml, ref, call, checkTarget) {
+  function snapshotChunkEnd(xml, start) {
+    let end = start, bytes = 0;
+    while (end < xml.length) {
+      const code = xml.charCodeAt(end);
+      const next = xml.charCodeAt(end + 1);
+      const pair = code >= 0xD800 && code <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF;
+      const width = pair ? 4 : code <= 0x7F ? 1 : code <= 0x7FF ? 2 : 3;
+      if (bytes + width > NATIVE_SNAPSHOT_CHUNK_BYTES) break;
+      bytes += width;
+      end += pair ? 2 : 1;
+    }
+    return end;
+  }
+
+  async function uploadDocumentSnapshot(action, xml, ref, call, checkTarget, inlineFirst = false) {
     if (xml.length > NATIVE_SNAPSHOT_MAX_UNITS) throw new Error("WPS_NATIVE_SNAPSHOT_TOO_LARGE");
-    const started = await call(action + "-start", ref);
-    let index = 0;
-    for (let start = 0; start < xml.length;) {
+    const firstEnd = inlineFirst && xml.length ? snapshotChunkEnd(xml, 0) : 0;
+    if (firstEnd) checkTarget();
+    const started = await call(action + "-start", firstEnd ? { ...ref, first_chunk: xml.slice(0, firstEnd) } : ref);
+    let index = 0, start = 0;
+    if (firstEnd && started.received_chunks !== undefined) {
+      if (started.received_chunks !== 1 && started.received_chunks !== 0) {
+        throw new Error("WPS_NATIVE_SNAPSHOT_CHUNK_INVALID");
+      }
+      if (started.received_chunks === 1) {
+        index = 1;
+        start = firstEnd;
+      }
+    }
+    for (; start < xml.length;) {
       checkTarget();
-      let end = Math.min(start + NATIVE_SNAPSHOT_CHUNK_UNITS, xml.length);
-      const trailing = xml.charCodeAt(end - 1);
-      if (end < xml.length && trailing >= 0xD800 && trailing <= 0xDBFF) end -= 1;
+      const end = snapshotChunkEnd(xml, start);
       await call(action + "-chunk", { ...ref, snapshot_id: started.snapshot_id, index, text: xml.slice(start, end) });
       index += 1;
       start = end;
@@ -4334,7 +4360,7 @@
     const uploadSnapshot = (action, xml, ref) => uploadDocumentSnapshot(action, xml, ref, call, () => {
       if (action === "snapshot") checkCancellation();
       assertTarget();
-    });
+    }, true);
     let documentRef = {}, sourceSavedAtCapture = false;
     let proposedRevision;
     try {

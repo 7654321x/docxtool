@@ -2123,8 +2123,8 @@ test("a lost Ribbon refresh is reported without discarding the verified result",
   assert.equal(notes.filter(n=>n.checkpoint==="paragraph_refresh_unavailable").length,1);
 });
 
-function documentFixture(texts = ["甲一", "乙二", "丙三"], mode = "plain") {
-  const f = fixture(texts), h = phaseHarness(f, true);
+function documentFixture(texts = ["甲一", "乙二", "丙三"], mode = "plain", parser) {
+  const f = fixture(texts), h = phaseHarness(f, true, undefined, parser);
   f.opts.documentBatch = true;
   f.opts.plan.sections = [];
   const paragraphs = texts.map((_, i) => f.doc.Paragraphs.Item(i + 1));
@@ -2667,7 +2667,7 @@ test("document batch does not undo a new record opened during async rollback con
   assert.equal(f.model.callCount, 0);
 });
 
-function phaseHarness(f, quiet=false, onTimer) {
+function phaseHarness(f, quiet=false, onTimer, parser) {
   const ticks=[], frames=[], notes=[];
   let recording=false, label="";
   f.doc.Application={ ScreenUpdating:true, ScreenRefresh() { frames.push(f.doc.WordOpenXML); },
@@ -2679,8 +2679,8 @@ function phaseHarness(f, quiet=false, onTimer) {
   f.opts.animation={};
   f.opts.onCheckpoint=(event)=>notes.push({...event,setters:f.events.length});
   const win={setTimeout(callback,ms){ticks.push(ms);onTimer?.(ticks.length);setImmediate(callback);}};
-  vm.runInNewContext(source,{window:win});
-  return {notes,ticks,frames,run:()=>win.DocxToolNativeFormatter.apply(f.opts)};
+  vm.runInNewContext(source,{window:win,DOMParser:parser});
+  return {notes,ticks,frames,win,run:()=>win.DocxToolNativeFormatter.apply(f.opts)};
 }
 
 for (const [role, sid, name, label] of [
@@ -3658,9 +3658,9 @@ test("source layout guard relies on XML when generic WordWrap is unavailable", a
     const part=(name,root)=>new E(P,"part",[new E(P,"xmlData",[root])],[attr(P,"name",name)]);
     const root=new E(P,"package",[part("/word/document.xml",new E(W,"document",[body])),part("/word/styles.xml",styles)]);
     const testWindow={};class Parser{parseFromString(){return {documentElement:root}}}
-    const injected=source.replace("supportsParagraphYield: true, capturePhysicalRows,","supportsParagraphYield: true, originalFontProof, READBACK_UNKNOWN, capturePhysicalRows,");
+    const injected=source.replace("supportsParagraphYield: true, capturePhysicalRows,","supportsParagraphYield: true, originalFontProof, boundInheritedFontProof, READBACK_UNKNOWN, capturePhysicalRows,");
     vm.runInNewContext(injected,{window:testWindow,DOMParser:Parser});
-    const {originalFontProof,READBACK_UNKNOWN}=testWindow.DocxToolNativeFormatter;
+    const {originalFontProof,boundInheritedFontProof,READBACK_UNKNOWN}=testWindow.DocxToolNativeFormatter;
     const doc={Application:{Build:"12.1.0.30321",Options:{ApplyFarEastFontsToAscii:true,ConvertHighAnsiToFarEast:true}}};
     const plan={scope_mode:"whole",paragraphs:Array(100).fill({})};
     const witness={row:{index:0,start:0,text},start:0,end:text.length};
@@ -3678,6 +3678,13 @@ test("source layout guard relies on XML when generic WordWrap is unavailable", a
     assert.equal(originalFontProof(doc,{...plan,paragraphs:[{}]},"<snapshot/>",true),null);
     assert.equal(originalFontProof(doc,{...plan,numbering:{groups:[]}},"<snapshot/>",true),null);
     assert.equal(originalFontProof(doc,plan,"<snapshot/>",false),null);
+    const finalProof=boundInheritedFontProof({body,styles},true,true);
+    assert.equal(finalProof(witness,"Bold"),false);
+    assert.equal(finalProof(witness,"Size"),14);
+    assert.equal(finalProof(witness,"SizeBi"),11);
+    assert.equal(finalProof(witness,"NameFarEast"),"Example");
+    assert.equal(finalProof(witness,"NameBi"),READBACK_UNKNOWN);
+    assert.equal(finalProof({...witness,row:{...witness.row,text:"Wrong"}},"Size"),READBACK_UNKNOWN);
     const child=new E(W,"style",[new E(W,"basedOn",[],[attr(W,"val","Normal")]),new E(W,"rPr",[new E(W,"bCs")])],[attr(W,"type","paragraph"),attr(W,"styleId","Child")]);
     styles.childNodes.push(child);para.childNodes.unshift(new E(W,"pPr",[new E(W,"pStyle",[],[attr(W,"val","Child")])]));
     assert.equal(originalFontProof(doc,plan,"<snapshot/>",true)(witness,"BoldBi"),READBACK_UNKNOWN);
@@ -4071,7 +4078,228 @@ function directFixtureDom() {
   };
 }
 
-function fontReadbackScenario(state="all_proven") {
+test("long exact-build hybrid readback has a genuine explicit native A/B control and guarded write budget", async () => {
+  for (const mode of ["auto", "native", "unknown-build", "no-guard", "cancel", "edit", "switch", "record"]) {
+    const texts = Array(100).fill("甲乙");
+    const f = asyncFixture({texts, parser:directFixtureDom()});
+    f.opts.documentBatch = true;
+    f.opts.refreshParagraphs = false;
+    f.doc.Application.Build = mode === "unknown-build" ? "12.1.0.1" : "12.1.0.30321";
+    if (mode === "native") f.opts.batchFontReadback = false;
+    const notes = [], hostChecks = [];
+    let final = false, finalReads = 0;
+    const record = f.doc.Application.UndoRecord, close = record.EndCustomRecord;
+    record.EndCustomRecord = () => { close(); final = true; };
+    const range = f.doc.Range;
+    f.doc.Range = (...args) => {
+      const r = range(...args);
+      return {...r, Font:new Proxy(r.Font, {
+        get(target, key) {
+          if (final && key === "Size") finalReads++;
+          return target[key];
+        }
+      })};
+    };
+    Object.defineProperty(f.doc, "WordOpenXML", {get() {
+      return JSON.stringify({rows:texts.map((str, i) => Array.from(str, (ch, j) => {
+        const pos = i * 3 + j;
+        return [ch, f.direct.get(pos) ?? f.fonts.get(pos).Size];
+      }))});
+    }});
+    const before = f.doc.WordOpenXML;
+    f.opts.plan.document_revision = hash(before);
+    if (mode !== "no-guard") {
+      f.opts.boundSnapshotXml = before;
+      f.opts.snapshotAccess = {editGuard:{changed:false}, readSnapshot:doc=>doc.WordOpenXML};
+    }
+    f.win.performance = {now:()=>f.direct.size};
+    f.opts.onCheckpoint = event=>notes.push(event);
+    f.opts.assertCurrent = ({phase}) => {
+      if (phase === "between_batches") {
+        hostChecks.push(f.direct.size);
+        if (mode === "switch") return false;
+      }
+      return true;
+    };
+    f.timerHook(() => {
+      if (mode === "cancel") f.cancel();
+      if (mode === "edit") f.opts.snapshotAccess.editGuard.changed = true;
+      if (mode === "record") f.foreignRecord();
+    });
+    if (["cancel", "edit", "switch", "record"].includes(mode)) {
+      await assert.rejects(f.run(), e => mode === "cancel"
+        ? e.message === "WPS_NATIVE_FORMAT_CANCELLED" && e.rolledBack
+        : e.recoveryRequired && e.nativeEvidence.ownership_lost, mode);
+      assert.deepEqual(hostChecks, [200], mode);
+      assert.equal(f.events.filter(e=>e==="undo-ours").length, mode === "cancel" ? 1 : 0, mode);
+      assert.equal(f.doc.WordOpenXML === before, mode === "cancel", mode);
+      assert.equal(f.model.callCount, 0);
+      continue;
+    }
+    assert.equal((await f.run()).applied, true, mode);
+    const receipt = notes.find(e=>e.checkpoint==="live_readback_passed");
+    const hybrid = mode === "auto" || mode === "no-guard";
+    assert.equal(receipt.xml_readback_property_count, hybrid ? 100 : undefined, mode);
+    assert.equal(finalReads, hybrid ? 0 : 100, mode);
+    assert.deepEqual(hostChecks, mode === "auto" || mode === "native" ? [200] : [50,100,150,200], mode);
+    assert.equal(notes.filter(e=>e.checkpoint==="paragraph_batch_yielded").length, hostChecks.length);
+    assert.equal(f.model.callCount, 0);
+    assert.ok(f.doc.Undo(1));
+    assert.equal(f.doc.WordOpenXML, before);
+  }
+});
+
+test("write-stage snapshot candidate skips only matching unchanged rows and invalidates after a setter", async () => {
+  for (const mode of ["candidate", "baseline", "unknown-build"]) {
+    const texts = Array(100).fill("甲乙"), f = fixture(texts);
+    phaseHarness(f, true);
+    f.opts.documentBatch = true;
+    f.opts.writeFastPath = mode !== "baseline";
+    f.opts.batchFontReadback = false; // Independent native final verification.
+    f.doc.Application.Build = mode === "unknown-build" ? "12.1.0.1" : "12.1.0.30321";
+    f.opts.plan.sections = [];
+    f.opts.plan.paragraphs.forEach((row, i) => {
+      Object.assign(row, {style_id:"Normal", style_name:"Normal", format:{}});
+      row.runs[0].font = {Color:0x332211, Underline:0};
+      for (let j=0;j<2;j++) Object.assign(f.fonts.get(i*3+j), {Color:i===0?0x665544:0x332211, Underline:0});
+    });
+    f.afterSet((tag,key,values) => {
+      if (key === "Color" && /^f[01]$/.test(tag)) values.Underline = 1;
+    });
+    const xml = () => JSON.stringify({rows:texts.map((str,i)=>Array.from(str,(ch,j)=>{
+      const font=f.fonts.get(i*3+j), color=font.Color;
+      const rgb=[color&255,(color>>8)&255,(color>>16)&255].map(n=>n.toString(16).padStart(2,"0")).join("");
+      return [ch,font.Size,{val:rgb},{val:font.Underline===0?"none":"single"}];
+    }))});
+    Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+    f.opts.plan.document_revision=hash(xml());
+    const reads={Color:0,Underline:0}, notes=[];
+    let writingDetail=false;
+    f.opts.onCheckpoint=e=>{
+      notes.push(e);
+      if (e.checkpoint==="native_stage_started") writingDetail=e.stage==="body_detail";
+      if (e.checkpoint==="native_stage_completed") writingDetail=false;
+    };
+    const range=f.doc.Range;
+    f.doc.Range=(...args)=>{
+      const r=range(...args);
+      return {...r,Font:new Proxy(r.Font,{
+        get(target,key){if(writingDetail && Object.hasOwn(reads,key))reads[key]++; return target[key];}
+      })};
+    };
+    const win={setTimeout};
+    vm.runInNewContext(source,{window:win,DOMParser:directFixtureDom()});
+    assert.equal((await win.DocxToolNativeFormatter.apply(f.opts)).applied,true,mode);
+    for (const font of f.fonts.values()) {
+      assert.equal(font.Color,0x332211);
+      assert.equal(font.Underline,0);
+    }
+    const proof=notes.find(e=>e.checkpoint==="write_before_set_proof");
+    if(mode==="candidate"){
+      assert.equal(proof.xml_readback_property_count,198);
+      assert.deepEqual(reads,{Color:1,Underline:1});
+    } else {
+      assert.equal(proof,undefined);
+      assert.deepEqual(reads,{Color:100,Underline:100});
+    }
+    assert.equal(notes.find(e=>e.checkpoint==="live_readback_passed").native_readback_property_count>0,true);
+    assert.equal(f.model.callCount,0);
+  }
+});
+
+test("paired paragraph setters acquire a fresh proxy after every mutation, exact build only", async () => {
+  for (const mode of ["auto", "baseline", "unknown-build"]) {
+    const f = fixture(Array(100).fill("甲乙")), h = phaseHarness(f,true,undefined,directFixtureDom());
+    f.opts.documentBatch=true; f.opts.animation=undefined; f.opts.batchFontReadback=false;
+    if(mode==="baseline") f.opts.writeFastPath=false;
+    f.doc.Application.Build=mode==="unknown-build"?"12.1.0.1":"12.1.0.30321";
+    f.opts.plan.sections=[];
+    let headingStage=false, rangeReads=0;
+    const versions=Array(100).fill(0), originals=[];
+    for (let i=0;i<100;i++) {
+      const p=f.doc.Paragraphs.Item(i+1), getter=Object.getOwnPropertyDescriptor(p,"Range").get;
+      const original=getter.call(p).ParagraphFormat;
+      originals.push({p,original,style:p.Style,format:{...original}});
+      Object.assign(f.opts.plan.paragraphs[i],{format:{Alignment:1,KeepWithNext:true}});
+      f.opts.plan.paragraphs[i].runs[0].font={};
+      Object.defineProperty(p,"Range",{get(){
+        if(headingStage) rangeReads++;
+        const span=getter.call(this), stamp=versions[i];
+        return {...span,ParagraphFormat:new Proxy(span.ParagraphFormat,{
+          get(target,key){assert.equal(stamp,versions[i],"read from invalidated proxy");return target[key];},
+          set(target,key,value){assert.equal(stamp,versions[i],"write to invalidated proxy");target[key]=value;versions[i]++;return true;}
+        })};
+      }});
+    }
+    f.afterSet((tag,key)=>{
+      if(key==="Style"&&/^p\d+$/.test(tag))versions[Number(tag.slice(1))]++;
+    });
+    const before=f.doc.WordOpenXML;
+    f.opts.plan.document_revision=hash(before);
+    f.doc.Undo=count=>{
+      assert.equal(count,1);
+      for(const {p,original,style,format} of originals){p.Style=style;Object.assign(original,format);}
+      return true;
+    };
+    f.opts.onCheckpoint=e=>{
+      if(e.checkpoint==="native_stage_started")headingStage=e.stage==="headings";
+      if(e.checkpoint==="native_stage_completed")headingStage=false;
+    };
+    assert.equal((await h.run()).applied,true,mode);
+    assert.equal(rangeReads,mode==="auto"?200:400,mode);
+    for(const {p} of originals){
+      assert.equal(p.Range.ParagraphFormat.Alignment,1);
+      assert.equal(p.Range.ParagraphFormat.KeepWithNext,true);
+    }
+    assert.equal(f.model.callCount,0);
+    assert.equal(f.doc.Undo(1),true);
+    assert.equal(f.doc.WordOpenXML,before);
+  }
+});
+
+test("wide body groups count paragraph work separately and keep each font span within its row", async () => {
+  for(const mode of ["auto","wide","baseline","unknown-build"]){
+    const f=documentFixture(Array(130).fill("甲乙"),"plain",directFixtureDom());
+    f.opts.animation=undefined;
+    f.opts.batchFontReadback=false;f.opts.writeFastPath=false;
+    if(mode!=="auto")f.opts.wideBodyGroups=mode!=="baseline";
+    f.doc.Application.Build=mode==="unknown-build"?"12.1.0.1":"12.1.0.30321";
+    for(const row of f.body)row.format={Alignment:1};
+    const before=f.doc.WordOpenXML;
+    assert.equal((await f.run()).applied,true,mode);
+    const wide=mode==="wide"||mode==="auto";
+    assert.deepEqual(f.attempted[0],wide?[0,383]:[0,95],mode);
+    assert.equal(f.batches.length,wide?2:5,mode);
+    for(const p of f.paragraphs)assert.equal(p.Range.ParagraphFormat.Alignment,1);
+    for(const font of f.fonts.values()){assert.equal(font.Size,16);assert.equal(font.Bold,true);}
+    for(const [start,end] of f.fontWrites)assert.doesNotMatch(f.doc.Content.Text.slice(start,end),/\r/);
+    assert.equal(f.model.callCount,0);
+    assert.equal(f.doc.Undo(1),true);
+    assert.equal(f.doc.WordOpenXML,before);
+  }
+});
+
+test("wide paragraph group rolls back partial setters and checks cancellation before font writes", async()=>{
+  for(const mode of ["partial","throw","cancel"]){
+    const f=documentFixture(Array(130).fill("甲乙"),mode==="cancel"?"plain":mode,directFixtureDom());
+    f.opts.batchFontReadback=false;f.opts.writeFastPath=false;
+    f.doc.Application.Build="12.1.0.30321";
+    for(const row of f.body)row.format={Alignment:1};
+    if(mode==="cancel"){
+      f.win.performance={now:()=>f.batches.length?300:0};
+      f.opts.animation={isCancelled:()=>f.ticks.length>0};
+    }else f.opts.animation=undefined;
+    const before=f.doc.WordOpenXML;
+    await assert.rejects(f.run(),e=>e.rolledBack&&e.message===(mode==="cancel"?"WPS_NATIVE_FORMAT_CANCELLED":
+      mode==="throw"?"WPS_NATIVE_HOST_FAILURE":"WPS_NATIVE_READBACK_MISMATCH"),mode);
+    assert.equal(f.doc.WordOpenXML,before,mode);
+    assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+    if(mode==="cancel")assert.equal(f.fontWrites.length,0);
+    assert.equal(f.model.callCount,0);
+  }
+});
+
+function fontReadbackScenario(state="all_proven", guarded=false) {
   const f=asyncFixture({ texts:["甲乙","丙丁"], parser:directFixtureDom() });
   const notes=[], readCounts={ before:0, after:0 };
   let afterRecord=false, finalGets=0;
@@ -4091,7 +4319,7 @@ function fontReadbackScenario(state="all_proven") {
   const docXml=()=>{
     const rows=f.model.texts.map((text,i)=>
       Array.from(text).map((letter,index)=>[letter,f.getSizes(i)[index]]));
-    const changed=afterRecord&&++finalGets>=3&&state==="late_revision";
+    const changed=afterRecord&&++finalGets>=(guarded?2:3)&&state==="late_revision";
     return JSON.stringify({rows,revision:changed?"external":"bound"});
   };
   Object.defineProperty(f.doc,"WordOpenXML",{get:docXml});
@@ -4099,6 +4327,12 @@ function fontReadbackScenario(state="all_proven") {
   f.opts.plan.scope_mode="whole";
   f.opts.refreshParagraphs=false;
   f.opts.batchFontReadback=true;
+  if(guarded){
+    f.opts.documentBatch=true;
+    f.opts.boundSnapshotXml=f.doc.WordOpenXML;
+    f.opts.snapshotAccess={editGuard:{changed:false},readSnapshot:doc=>doc.WordOpenXML};
+    f.win.performance={now:()=>0};
+  }
   f.opts.onCheckpoint=(event)=>notes.push(event);
   const record=f.doc.Application.UndoRecord;
   const close=record.EndCustomRecord;
@@ -4139,6 +4373,15 @@ test("readback candidate treats a changed revision as ownership loss, never undo
   const f=fontReadbackScenario("late_revision");
   await assert.rejects(f.run(),e=>e.message==="WPS_NATIVE_RECOVERY_REQUIRED"&&e.recoveryRequired&&
     e.nativeEvidence.property_action==="consume_live_font_readback"&&e.nativeEvidence.ownership_lost);
+  assert.equal(f.events.filter(x=>x==="undo-ours").length,0);
+  assert.equal(f.model.callCount,0);
+});
+
+test("edit guard alone cannot replace final XML revision proof for silent changes", async()=>{
+  const f=fontReadbackScenario("late_revision",true);
+  await assert.rejects(f.run(),e=>e.message==="WPS_NATIVE_RECOVERY_REQUIRED"&&e.recoveryRequired&&
+    e.nativeEvidence.property_action==="consume_live_font_readback"&&e.nativeEvidence.ownership_lost);
+  assert.equal(f.opts.snapshotAccess.editGuard.changed,false);
   assert.equal(f.events.filter(x=>x==="undo-ours").length,0);
   assert.equal(f.model.callCount,0);
 });
@@ -4212,6 +4455,61 @@ test("native Bi proof does not bridge differing targets, rows, or styles and req
   for(const skipped of [different,split,protectedRange,below]){
     assert.equal(skipped.selected,0);
     assert.equal(skipped.accepted.size,0);
+  }
+});
+
+test("30321 final readback keeps aggregate Bi admission, detects a mixed last leaf, and gates other builds",async()=>{
+  for(const mode of ["uniform","tail","unknown-build"]){
+    const texts=["排".repeat(64),...Array(99).fill("正文")], f=fixture(texts);
+    const h=phaseHarness(f,true,undefined,directFixtureDom());
+    f.opts.documentBatch=true;f.opts.animation=undefined;
+    f.opts.batchFontReadback=true;
+    f.doc.Application.Build=mode==="unknown-build"?"12.1.0.1":"12.1.0.30321";
+    f.opts.plan.sections=[];
+    for(const row of f.opts.plan.paragraphs){
+      Object.assign(row,{style_id:"Normal",style_name:"Normal",format:{}});
+      row.runs[0].font=row.host_paragraph_index===0?{Size:16,BoldBi:false,ItalicBi:true}:{};
+    }
+    for(const [pos,font] of f.fonts)Object.assign(font,{Size:pos<64&&pos%2?14:12,BoldBi:0,ItalicBi:0});
+    const originalFonts=[...f.fonts].map(([pos,font])=>[pos,{...font}]);
+    const xml=()=>JSON.stringify({rows:texts.map((str,i)=>Array.from(str,(ch,j)=>{
+      const pos=i===0?j:65+(i-1)*3+j, font=f.fonts.get(pos);
+      return [ch,font.Size,null,null,null,font.BoldBi,font.ItalicBi];
+    }))});
+    Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+    const before=xml();f.opts.plan.document_revision=hash(before);
+    f.doc.Undo=count=>{
+      assert.equal(count,1);f.events.push("undo-ours");
+      for(const [pos,font] of originalFonts)Object.assign(f.fonts.get(pos),font);
+      return true;
+    };
+    let final=false, aggregateGets=0;
+    const record=f.doc.Application.UndoRecord,close=record.EndCustomRecord;
+    record.EndCustomRecord=()=>{
+      close();final=true;
+      if(mode==="tail")f.fonts.get(63).ItalicBi=0;
+    };
+    const range=f.doc.Range;
+    f.doc.Range=(start,end)=>{
+      const r=range(start,end);
+      if(final&&start===0&&end===64)for(const key of ["BoldBi","ItalicBi"])Object.defineProperty(r,key,{
+        get(){aggregateGets++;return r.Font[key];}
+      });
+      return r;
+    };
+    if(mode==="tail"){
+      await assert.rejects(h.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_READBACK_MISMATCH"&&e.nativeEvidence.property_name==="ItalicBi");
+      assert.equal(xml(),before);
+      assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+      assert.equal(aggregateGets,2);
+    }else{
+      assert.equal((await h.run()).applied,true);
+      const proof=h.notes.find(e=>e.checkpoint==="live_readback_passed");
+      assert.equal(proof.native_batch_proven_property_count,mode==="uniform"?128:0);
+      assert.equal(aggregateGets,mode==="uniform"?2:0);
+      assert.equal(f.doc.Undo(1),true);assert.equal(xml(),before);
+    }
+    assert.equal(f.model.callCount,0);
   }
 });
 

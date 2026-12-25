@@ -67,6 +67,22 @@ def test_native_mode_defaults_off_and_is_never_enabled_in_packaged_launcher(monk
     assert not transport.native_format_test_enabled()
 
 
+def test_inline_first_chunk_retains_authorization_and_digest_checks(tmp_path):
+    app, call, doc, xml = endpoint(tmp_path)
+    with pytest.raises(DocumentTransactionError, match="WPS_HOST_SESSION_MISMATCH"):
+        call("snapshot-start", host_context_id="stale", first_chunk=xml, **doc)
+    with pytest.raises(DocumentTransactionError, match="WPS_NATIVE_SNAPSHOT_CHUNK_INVALID"):
+        call("snapshot-start", first_chunk="", **doc)
+    assert not app._native_snapshots
+    started = call("snapshot-start", first_chunk=xml[:12], **doc)
+    assert started["received_chunks"] == 1
+    with pytest.raises(DocumentTransactionError, match="WPS_NATIVE_SNAPSHOT_CHUNK_INVALID"):
+        call("snapshot-chunk", **started, index=0, text=xml[12:])
+    assert call("snapshot-chunk", **started, index=1, text=xml[12:]) == {"received_chunks": 2}
+    _, data, _ = call("prepare", **started, chunk_count=2)
+    assert data == xml.encode() and not app._native_snapshots
+
+
 def test_snapshot_binds_request_and_host_and_consumes_utf8_once(tmp_path):
     app, call, doc, xml = endpoint(tmp_path)
     with pytest.raises(DocumentTransactionError, match="WPS_APPLY_AUTHORIZATION_REQUIRED"):
@@ -451,8 +467,8 @@ def test_control_prepares_real_scoped_engine_plan_from_active_snapshot(tmp_path,
             post("start-commit", **ref)
         with pytest.raises(DocumentTransactionError, match="SECTION_STRUCTURE_UNSUPPORTED"):
             post("finish", **ref, outcome="applied", save_called=False, verified=True)
-        proof = post("verify-start", **ref)
-        post("verify-chunk", **ref, **proof, index=0, text=proposed.decode())
+        proof = post("verify-start", **ref, first_chunk=proposed.decode())
+        assert proof["received_chunks"] == 1
         assert post("verify-finish", **ref, **proof, chunk_count=1) == {"verified": True, "revision": revision}
         assert checked == [(texts[0], "isolated proposed snapshot", boxes, sections)]
         assert not app._native_snapshots

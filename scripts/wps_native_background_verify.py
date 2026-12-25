@@ -694,7 +694,8 @@ def _flat_opc_dom(xml):
 
 
 def run_writer(plan, bridge, code_for_error, *, save_to_disk=True, refresh_paragraphs=False,
-               bound_snapshot=None, mixed_readback=False, trusted_build=None):
+               bound_snapshot=None, mixed_readback=False, trusted_build=None, write_fast_path=False,
+               wide_body_groups=False):
     worker = ROOT / "tests/wps/support/native-com-runner.mjs"
     with subprocess.Popen(
         ["node", str(worker)], cwd=str(ROOT), stdin=subprocess.PIPE,
@@ -707,7 +708,8 @@ def run_writer(plan, bridge, code_for_error, *, save_to_disk=True, refresh_parag
                 proc.stdin.flush()
 
             send({"plan": plan, "save_to_disk": save_to_disk, "refresh_paragraphs": refresh_paragraphs,
-                  "bound_snapshot": bound_snapshot, "mixed_readback": mixed_readback, "trusted_build": trusted_build})
+                  "bound_snapshot": bound_snapshot, "mixed_readback": mixed_readback, "trusted_build": trusted_build,
+                  "write_fast_path": write_fast_path, "wide_body_groups": wide_body_groups})
             for line in proc.stdout:
                 message = json.loads(line)
                 if message.get("op") == "result":
@@ -1124,7 +1126,8 @@ def verify_background_structure(source, target, plan, *, preservation_records=()
 
 
 def run(input_path, selected, page_box_trial, pdf, *, strict_source_trial=False, live_only=False, refresh_probe=False,
-        formal_route=False, format_config=None, corpus_scope=None, mixed_readback=False, grid_factor=None):
+        formal_route=False, format_config=None, corpus_scope=None, mixed_readback=False, grid_factor=None,
+        write_fast_path=False, wide_body_groups=False):
     if grid_factor is not None and (not formal_route or grid_factor not in GRID_FACTORS or
                                     corpus_scope is not None or selected is not None or pdf or refresh_probe or mixed_readback):
         raise ValueError("grid probe requires a separate, live-only whole-document test")
@@ -1402,7 +1405,8 @@ def run(input_path, selected, page_box_trial, pdf, *, strict_source_trial=False,
                 doc.Application.ScreenUpdating = True  # Owned hidden copy only: exercise the foreground repaint policy.
             reply = run_writer(plan, bridge, code_for_error, save_to_disk=not live_only, refresh_paragraphs=refresh_probe,
                                bound_snapshot=xml if formal_route else None, mixed_readback=mixed_readback,
-                               trusted_build=result["wps_build"] if mixed_readback else None)
+                               trusted_build=result["wps_build"] if mixed_readback else None,
+                               write_fast_path=write_fast_path, wide_body_groups=wide_body_groups)
             result["snapshot_count"] += bridge.snapshot_count
             durations["snapshot"] = round(durations["snapshot"] + bridge.snapshot_ms, 3)
             result["bridge_calls"] = bridge.calls
