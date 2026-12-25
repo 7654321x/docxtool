@@ -3551,6 +3551,53 @@ test("source layout guard relies on XML when generic WordWrap is unavailable", a
   const { apply } = window.DocxToolNativeFormatter;
   const coll = (arr = []) => ({ get Count() { return arr.length; }, Item(i) { return arr[i - 1]; } });
 
+  test("long physical capture proves every native ID, range, text and simple XML; uncertainties use native fallback", () => {
+    const build = (mutate) => {
+      const texts = Array.from({length: 100}, (_, i) => `Record ${i} \u{1f600}`);
+      const nativeRows = []; let offset = 0;
+      const paragraphs = texts.map((text, i) => {
+        const start = offset; offset += text.length + 1;
+        nativeRows.push({ ParaID: i + 1, Range: { Start: start, End: offset } });
+        return new E(W, "p", [new E(W, "r", [new E(W, "t", [{nodeType: 3, nodeValue: text}])])],
+          [attr(W14, "paraId", (i + 1).toString(16).padStart(8, "0"))]);
+      });
+      const style = new E(W, "style", [], [attr(W,"type","paragraph"), attr(W,"styleId","normal"), attr(W,"default","1")]);
+      const styles = new E(W, "styles", [style]);
+      const body = new E(W, "body", [...paragraphs, new E(W, "sectPr")]);
+      const part = (name, root) => new E(P,"part",[new E(P,"xmlData",[root])],[attr(P,"name",name)]);
+      const root = new E(P,"package",[part("/word/document.xml",new E(W,"document",[body])),part("/word/styles.xml",styles)]);
+      const doc = { Paragraphs: coll(nativeRows), Tables: {Count:0}, Lists:{Count:0}, InlineShapes:{Count:0},
+        Content:{Start:0,End:offset,Text:texts.map(text => text+"\r").join("")} };
+      mutate?.({doc,body,style,paragraphs,nativeRows});
+      const window = {};
+      class Parser { parseFromString() { return {documentElement:root}; } }
+      vm.runInNewContext(source, {window,DOMParser:Parser});
+      let xmlReads=0;
+      const rows=window.DocxToolNativeFormatter.capturePhysicalRows(doc,()=>{xmlReads++;return "<snapshot/>"});
+      return {rows,texts,xmlReads};
+    };
+    const {rows,texts,xmlReads} = build();
+    assert.equal(xmlReads,1);
+    assert.equal(build(({doc})=>doc.Lists.Count=1).xmlReads,0);
+    assert.equal(build(({doc})=>doc.Paragraphs={Count:12}).xmlReads,0);
+    assert.equal(rows.length,100);
+    assert.deepEqual(Array.from(rows,x=>x.raw_text),texts);
+    assert.deepEqual(Array.from(rows,x=>x.native_para_id),Array.from({length:100},(_,i)=>i+1));
+    for (const mutate of [
+      ({doc})=>doc.Lists.Count=1,
+      ({doc})=>doc.Tables.Count=1,
+      ({doc})=>doc.Content.Text=doc.Content.Text.replace("Record","Alter!"),
+      ({nativeRows})=>nativeRows[99].ParaID=7,
+      ({nativeRows})=>nativeRows[99].Range.Start+=1,
+      ({body})=>body.childNodes.unshift(new E(W,"tbl")),
+      ({style})=>style.childNodes.push(new E(W,"pPr",[new E(W,"numPr")])),
+      ({paragraphs})=>paragraphs[0].childNodes.unshift(new E(W,"pPr",[new E(W,"pStyle")])),
+      ({paragraphs})=>paragraphs[0].childNodes.push(new E(W,"fldSimple")),
+      ({paragraphs})=>paragraphs[0].childNodes.push(new E(W,"bookmarkStart",[],[attr(W,"id","1")])),
+      ({paragraphs})=>paragraphs[0].childNodes.unshift(new E(W,"pPr",[new E(W,"sectPr")]))
+    ]) assert.equal(build(mutate).rows,null);
+  });
+
   function fixture(mode = "whole", graphics = false) {
     const original = ["Lead 📚", "", "Short title 2", "", "Follow e\u0301", "", "End"];
     const list = original.map((text, i) => ({

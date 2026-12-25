@@ -1012,7 +1012,7 @@
       && identity.initial.length > 0);
   }
 
-  async function buildHostSnapshot(requestContext, requireDocx = true, captureNumbering) {
+  async function buildHostSnapshot(requestContext, requireDocx = true, captureNumbering, physicalRows = null) {
     const document = activeDocument();
     const paragraphsCollection = document.Paragraphs;
     if (!paragraphsCollection || typeof paragraphsCollection.Item !== "function") {
@@ -1021,9 +1021,9 @@
       });
       throw new Error("WPS_HOST_PARAGRAPHS_UNSUPPORTED");
     }
-    const count = Number(paragraphsCollection.Count || 0);
-    const documentHasTables = Boolean(document.Tables && Number(document.Tables.Count || 0) > 0);
-    const paragraphs = [];
+    const count = physicalRows ? 0 : Number(paragraphsCollection.Count || 0);
+    const documentHasTables = !physicalRows && Boolean(document.Tables && Number(document.Tables.Count || 0) > 0);
+    const paragraphs = physicalRows || [];
     const numberingSession = { memberships: new Map(), unavailable: false };
     // Optional native identity, independent of main:<ordinal>. Never request
     // WordOpenXML for each Range; older hosts retain exact binding only.
@@ -4365,22 +4365,40 @@
         scope = requestContext?.format_scope
           ? await resolvePreFormatPageScope(requestContext.format_scope, requestContext, formatter.captureNumbering) : null;
         const savedBeforeCapture = document.Saved === true;
-        hostSnapshot = scope?.host_snapshot || await buildHostSnapshot(requestContext, false, formatter.captureNumbering);
-        timings.capture_rows_ms += elapsed(rowsStarted);
+        let physicalRows = null, physicalXml = null, physicalXmlMs = 0;
+        if (!scope && !config.nativeSnapshotTrialIdentity && typeof formatter.capturePhysicalRows === "function") {
+          physicalRows = formatter.capturePhysicalRows(document, () => {
+            const physicalXmlStarted = clock();
+            physicalXml = readSnapshot(document);
+            physicalXmlMs = elapsed(physicalXmlStarted);
+            timings.capture_xml_ms += physicalXmlMs;
+            return physicalXml;
+          });
+          if (!physicalRows) physicalXml = null;
+        }
+        hostSnapshot = scope?.host_snapshot || await buildHostSnapshot(requestContext, false, formatter.captureNumbering, physicalRows);
+        timings.capture_rows_ms += Math.max(0, elapsed(rowsStarted) - physicalXmlMs);
         assertTarget();
         snapshotTrial = typeof config.nativeSnapshotTrialIdentity === "string" && hostSnapshot.document_identity === config.nativeSnapshotTrialIdentity &&
           typeof formatter.normalizeTrialSnapshot === "function";
         const xmlStarted = clock();
-        const candidateXml = readSnapshot(document);
+        const candidateXml = physicalXml ?? readSnapshot(document);
         const revision = await sha256(candidateXml);
         assertTarget();
-        const observedXml = editGuard ? null : readSnapshot(activeDocument());
-        const stableCapture = editGuard ? !editGuard.changed : sameSnapshot(candidateXml, observedXml);
+        // The physical proof began from the earlier live XML. Verify both
+        // edit events and a fresh snapshot even when events are supported.
+        const observedXml = editGuard && !physicalRows ? null : readSnapshot(activeDocument());
+        const stableCapture = (!editGuard || !editGuard.changed) &&
+          ((editGuard && !physicalRows) || sameSnapshot(candidateXml, observedXml));
         timings.capture_xml_ms += elapsed(xmlStarted);
         if (stableCapture) {
           initialXml = candidateXml;
           sourceSavedAtCapture = savedBeforeCapture && document.Saved === true;
           documentRef = { source_path: sourcePath, document_identity: hostSnapshot.document_identity, document_revision: revision };
+          if (physicalRows) log("INFO", "format.native.snapshot.physical", "WPS 原生段落范围与当前 XML 已批量核对", {
+            ...contextDetails(requestContext), paragraph_count: physicalRows.length, stage: nativeStage,
+            capture_rows_ms: Math.round(timings.capture_rows_ms), capture_xml_ms: Math.round(timings.capture_xml_ms)
+          });
           break;
         }
         const difference = editGuard ? { snapshot_mode: "events" } : nativeSnapshotDifference(candidateXml, observedXml);

@@ -51,7 +51,7 @@ window.GetImage = GetImage;
   "use strict";
 
   var bootstrapId = "bootstrap-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 9);
-  var scriptVersion = "112";
+  var scriptVersion = "113";
 
   function bootstrapLog(level, event, message, details) {
     if (typeof window.DocxToolEarlyLog === "function") {

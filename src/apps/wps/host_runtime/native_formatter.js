@@ -1085,6 +1085,124 @@
     return { body: body[0], styles: styles?.length === 1 ? styles[0] : null };
   }
 
+  // Long, simple main stories can prove physical rows using one native body
+  // text plus true native bounds and ParaIDs, checked against the live XML.
+  // Any uncertain structure uses the existing full native capture instead.
+  function capturePhysicalRows(doc, snapshot) {
+    const W = TITLE_BLANK_WORD, W14 = TITLE_BLANK_WORD14;
+    const elements = node => Array.from(node.childNodes).filter(n => n.nodeType === 1);
+    const w = (node, name) => elements(node).filter(n => n.namespaceURI === W && n.localName === name);
+    const val = (node, name) => node.getAttributeNS(W, name);
+    const require = ok => { if (!ok) throw new Error("unproven_physical_rows"); };
+    const contains = (node, name) => {
+      const pending = [node];
+      while (pending.length) {
+        const el = pending.pop();
+        if (el.namespaceURI === W && el.localName === name) return true;
+        pending.push(...elements(el));
+      }
+      return false;
+    };
+    try {
+      const paragraphs = doc.Paragraphs, count = paragraphs?.Count;
+      // Reserve this path for long documents; small documents retain the already
+      // profiled native capture and avoid an extra XML read solely for this proof.
+      if (!Number.isInteger(count) || count < 100) return null;
+      require(doc.Tables?.Count === 0 && doc.Lists?.Count === 0 && doc.InlineShapes?.Count === 0);
+      const xml = typeof snapshot === "function" ? snapshot() : snapshot;
+      const { body, styles } = nativeBody(xml, true);
+      require(styles && !w(styles, "docDefaults").some(n => contains(n, "numPr")));
+      const nodes = elements(body), last = nodes[nodes.length - 1];
+      require(nodes.length === count + 1 && last.namespaceURI === W && last.localName === "sectPr" &&
+        nodes.slice(0, -1).every(n => n.namespaceURI === W && n.localName === "p"));
+      const styleMap = new Map(), defaults = [], checked = new Set();
+      for (const s of w(styles, "style")) {
+        if (val(s, "type") !== "paragraph") continue;
+        const id = val(s, "styleId");
+        require(id && !styleMap.has(id));
+        styleMap.set(id, s);
+        if (["1", "true", "on"].includes(val(s, "default"))) defaults.push(id);
+      }
+      require(defaults.length === 1);
+      function unnumbered(id) {
+        const seen = new Set();
+        while (id !== null && !checked.has(id)) {
+          require(id && !seen.has(id) && styleMap.has(id));
+          seen.add(id);
+          const s = styleMap.get(id), parents = w(s, "basedOn");
+          require(!contains(s, "numPr") && parents.length <= 1);
+          id = parents.length ? val(parents[0], "val") : null;
+          if (parents.length) require(id);
+        }
+        for (const id of seen) checked.add(id);
+      }
+      const content = doc.Content, base = content?.Start, end = content?.End, text = content?.Text;
+      require(Number.isInteger(base) && Number.isInteger(end) && base >= 0 && end >= base &&
+        typeof text === "string" && text.length === end - base);
+      const ids = new Set(), marks = new Map(), rows = [];
+      let previousEnd = base;
+      for (let i = 0; i < count; i++) {
+        const p = nodes[i], properties = w(p, "pPr");
+        require(properties.length <= 1);
+        let style = defaults[0];
+        if (properties.length) {
+          require(!["numPr", "sectPr", "pPrChange"].some(name => contains(properties[0], name)));
+          const sid = w(properties[0], "pStyle");
+          require(sid.length <= 1);
+          if (sid.length) style = val(sid[0], "val");
+        }
+        require(style); unnumbered(style);
+        let expected = "";
+        for (const x of elements(p)) {
+          require(x.namespaceURI === W);
+          if (x.localName === "pPr") continue;
+          if (["bookmarkStart", "bookmarkEnd"].includes(x.localName)) {
+            const id = val(x, "id"), old = marks.get(id);
+            require(id !== null && !elements(x).length);
+            if (x.localName === "bookmarkStart") { require(old === undefined); marks.set(id, 1); }
+            else { require(old === 1); marks.set(id, 0); }
+            continue;
+          }
+          require(x.localName === "r");
+          for (const y of elements(x)) {
+            require(y.namespaceURI === W);
+            if (y.localName === "rPr") { require(!contains(y, "rPrChange")); continue; }
+            if (y.localName === "t") {
+              require(!elements(y).length && Array.from(y.childNodes).every(n => n.nodeType === 3));
+              expected += Array.from(y.childNodes).map(n => n.nodeValue).join("");
+              continue;
+            }
+            if (y.localName === "br") {
+              const kind = val(y, "type") ?? "textWrapping";
+              require(["textWrapping", "page"].includes(kind) && !elements(y).length);
+              expected += kind === "page" ? "\f" : "\v";
+              continue;
+            }
+            require(false);
+          }
+        }
+        const xmlId = p.getAttributeNS(W14, "paraId");
+        require(/^[0-9a-f]{8}$/i.test(xmlId ?? ""));
+        const id = Number.parseInt(xmlId, 16), native = paragraphs.Item(i + 1), range = native.Range;
+        const start = range.Start, stop = range.End;
+        require(id > 0 && id <= 0x7fffffff && !ids.has(id) && native.ParaID === id &&
+          start === previousEnd && Number.isInteger(stop) && stop > start && stop <= end);
+        const actual = text.slice(start - base, stop - base);
+        require(actual === expected + "\r");
+        ids.add(id); previousEnd = stop;
+        rows.push({ native_para_id: id, host_paragraph_id: `main:${String(i).padStart(6, "0")}`,
+          host_paragraph_index: i, story_id: "main", story_type: "main", story_paragraph_index: i,
+          section_index: null, is_in_table: false, range_start: start, range_end: stop, raw_text: expected });
+      }
+      require(previousEnd === end && [...marks.values()].every(value => value === 0));
+      return rows;
+    } catch (_) {
+      // No partially inferred row can enter the plan. Full original capture
+      // remains responsible for reporting any actual native failure.
+      return null;
+    }
+  }
+
   // Holder for a synchronous, phase-owned already parsed Flat OPC main body.
   // Exact direct properties only; this does not resolve a style chain or an effective font family.
   const READBACK_UNKNOWN = Symbol("unproven_native_font");
@@ -3416,8 +3534,8 @@
       }
     }
   }
-  const formatter = Object.freeze({ version: "51", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
-    supportsParagraphYield: true, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
+  const formatter = Object.freeze({ version: "52", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
+    supportsParagraphYield: true, capturePhysicalRows, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
   const script = window.document?.currentScript;
   if (typeof script?.docxToolRegisterFormatter === "function") script.docxToolRegisterFormatter(formatter);
   else window.DocxToolNativeFormatter = formatter;

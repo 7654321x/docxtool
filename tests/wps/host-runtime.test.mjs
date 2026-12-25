@@ -2247,6 +2247,45 @@ test("native capture uses only optional positive COM ParaID, never a paragraph o
   assert.deepEqual(ids, [0x12abc, undefined, undefined, undefined, undefined]);
 });
 
+test("whole long capture uses proven physical rows only and falls back without weakening native capture", async () => {
+  const specs=Array.from({length:100},(_,i)=>({text:"A",start:i*2,end:i*2+2}));
+  const rows=specs.map((p,i)=>({native_para_id:i+1,host_paragraph_id:`main:${String(i).padStart(6,"0")}`,
+    host_paragraph_index:i,story_id:"main",story_type:"main",story_paragraph_index:i,section_index:null,
+    is_in_table:false,range_start:p.start,range_end:p.end,raw_text:p.text}));
+  for (const accepted of [true,false]) {
+    const h=makeNativeOnlyHarness({rawText:"A",paragraphSpecs:specs});
+    let physicalCalls=0, nativeCalls=0;
+    h.context.DocxToolNativeFormatter.capturePhysicalRows=(_doc,readXml)=>{physicalCalls++; assert.equal(readXml(),h.document.WordOpenXML);return accepted?rows:null};
+    h.context.DocxToolNativeFormatter.captureNumbering=()=>{nativeCalls++;return undefined};
+    h.runtime.start();
+    await h.runtime.runCommand("apply", requestContext("apply",`physical-${accepted}`));
+    const prepare=h.apiCalls.find(x=>x.path==="/v1/format/native/prepare");
+    assert.equal(physicalCalls,1);
+    assert.equal(nativeCalls,accepted?0:100);
+    assert.equal(prepare.body.host_snapshot.paragraphs.length,100);
+    assert.equal(h.logs.filter(x=>x.event==="format.native.snapshot.physical").length,accepted?1:0);
+    assert.equal(prepare.body.host_snapshot.paragraphs[0].native_para_id,accepted?1:undefined);
+  }
+});
+
+test("physical capture cannot upload an XML revision changed during its native proof", async () => {
+  const specs=Array.from({length:100},(_,i)=>({text:"A",start:i*2,end:i*2+2}));
+  const rows=specs.map((p,i)=>({native_para_id:i+1,host_paragraph_id:`main:${String(i).padStart(6,"0")}`,
+    host_paragraph_index:i,story_id:"main",story_type:"main",story_paragraph_index:i,section_index:null,
+    is_in_table:false,range_start:p.start,range_end:p.end,raw_text:p.text}));
+  const first="<snapshot>first</snapshot>", second="<snapshot>second</snapshot>";
+  const h=makeNativeOnlyHarness({rawText:"A",paragraphSpecs:specs});
+  let reads=0, captures=0;
+  Object.defineProperty(h.document,"WordOpenXML",{get(){return ++reads===1?first:second}});
+  h.context.DocxToolNativeFormatter.capturePhysicalRows=(_doc,readXml)=>{captures++;readXml();return rows};
+  h.runtime.start();
+  await h.runtime.runCommand("apply",requestContext("apply","physical-drift"));
+  assert.equal(captures,2);
+  assert.equal(h.apiCalls.filter(x=>x.path==="/v1/format/native/snapshot-start").length,1);
+  assert.equal(h.apiCalls.find(x=>x.path==="/v1/format/native/snapshot-chunk").body.text,second);
+  assert.equal(h.logs.filter(x=>x.event==="format.native.snapshot.capture_retry").length,1);
+});
+
 test("Host fixes requested pre-format pages before preparing the document", async () => {
   const paragraphSpecs = [
     { text: "第一页", start: 0, end: 4 },
