@@ -5365,6 +5365,22 @@
         "}catch(_){return ()=>unknown;} let dd;try{dd=one(one(one(styles,'docDefaults'),'rPrDefault'),'rPr');}catch(_){return ()=>unknown;}"
       ],
       "reason": "文档默认样式结构无法证明时取消全部继承XML证据，原生读取完成后仍做最终核验。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_transport.py",
+        "propagated_without_local_log",
+        "except BaseException: snapshot.close() raise"
+      ],
+      "reason": "Close the newly allocated snapshot on any setup exception, then propagate the original error to the request owner for logging; no success or failure is swallowed."
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "catch (_) { /* Unavailable build keeps the original all-native final check. */ } }"
+      ],
+      "reason": "An unavailable optional WPS Build property is not a formatting failure; leave build unproven and use the original all-native final verification. Native verification errors remain fatal and logged."
     }
   ]
 }
