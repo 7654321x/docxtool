@@ -4068,25 +4068,26 @@
     return xml;
   }
 
-  function snapshotChunkEnd(xml, start) {
+  function snapshotChunkEnd(xml, start, maxBytes=NATIVE_SNAPSHOT_CHUNK_BYTES) {
     let end = start, bytes = 0;
     while (end < xml.length) {
       const code = xml.charCodeAt(end);
       const next = xml.charCodeAt(end + 1);
       const pair = code >= 0xD800 && code <= 0xDBFF && next >= 0xDC00 && next <= 0xDFFF;
       const width = pair ? 4 : code <= 0x7F ? 1 : code <= 0x7FF ? 2 : 3;
-      if (bytes + width > NATIVE_SNAPSHOT_CHUNK_BYTES) break;
+      if (bytes + width > maxBytes) break;
       bytes += width;
       end += pair ? 2 : 1;
     }
     return end;
   }
 
-  async function uploadDocumentSnapshot(action, xml, ref, call, checkTarget, inlineFirst = false) {
+  async function uploadDocumentSnapshot(action, xml, ref, call, checkTarget, inlineFirst = false, options = {}) {
     if (xml.length > NATIVE_SNAPSHOT_MAX_UNITS) throw new Error("WPS_NATIVE_SNAPSHOT_TOO_LARGE");
-    const firstEnd = inlineFirst && xml.length ? snapshotChunkEnd(xml, 0) : 0;
+    const firstEnd = inlineFirst && xml.length ? snapshotChunkEnd(xml, 0, options.chunkBytes) : 0;
     if (firstEnd) checkTarget();
     const started = await call(action + "-start", firstEnd ? { ...ref, first_chunk: xml.slice(0, firstEnd) } : ref);
+    if(typeof options.onStarted==="function")options.onStarted(started.snapshot_id);
     let index = 0, start = 0;
     if (firstEnd && started.received_chunks !== undefined) {
       if (started.received_chunks !== 1 && started.received_chunks !== 0) {
@@ -4099,7 +4100,7 @@
     }
     for (; start < xml.length;) {
       checkTarget();
-      const end = snapshotChunkEnd(xml, start);
+      const end = snapshotChunkEnd(xml, start, options.chunkBytes);
       await call(action + "-chunk", { ...ref, snapshot_id: started.snapshot_id, index, text: xml.slice(start, end) });
       index += 1;
       start = end;
@@ -4319,7 +4320,7 @@
     let snapshotTrial = false, editGuard = null, snapshotReads = 0, snapshotMs = 0;
     const clock = typeof globalObject.performance?.now === "function" ? () => globalObject.performance.now() : Date.now;
     const timings = { capture_rows_ms: 0, capture_xml_ms: 0, snapshot_upload_ms: 0, prepare_ms: 0,
-      host_apply_ms: 0, structure_verify_ms: 0, commit_ms: 0, presentation_ms: 0 };
+      host_apply_ms: 0, structure_verify_ms: 0, commit_ms: 0, presentation_ms: 0, packet_compile_ms: 0 };
     const elapsed = (started) => Math.max(0, clock() - started);
     const readSnapshot = (target) => {
       const start = clock();
@@ -4467,6 +4468,7 @@
         ...(formatter.supportsCleanupWithLayout === true ? { cleanup_with_layout: true } : {}),
         ...(formatter.supportsTemplateCleanup === true ? { template_cleanup: true } : {}),
         ...(formatter.supportsSoftBreakFormat === true ? { soft_break_format: true } : {}),
+        ...(formatter.supportsFontPackets === true && !scope && !snapshotTrial ? { font_packets: true } : {}),
         selected_host_paragraph_indexes: scope?.selected_host_paragraph_indexes ?? null
       });
       timings.prepare_ms = elapsed(prepareStarted);
@@ -4493,6 +4495,36 @@
         documentBatch: true, refreshParagraphs: false,
         animation: run ? { isCancelled: () => run.cancelled } : undefined,
         snapshotAccess: run && formatter.supportsEditGuard ? { editGuard, readSnapshot } : undefined,
+        packetAuthorizedRows: prepared.font_packets===true && Array.isArray(prepared.font_packet_rows)?prepared.font_packet_rows:undefined,
+        mixedUnderlinePackets: prepared.font_packets===true && Array.isArray(prepared.font_packet_rows) &&
+          formatter.supportsFontPackets===true && formatter.supportsMixedUnderlinePackets===true,
+        compilePackets: prepared.font_packets===true && Array.isArray(prepared.font_packet_rows) && formatter.supportsFontPackets===true ? async ({wordOpenXml,templateXml,rows,stage}) => {
+          const started=clock();
+          let snapshotId,ref;
+          try {
+            checkCancellation();assertTarget();
+            const stageRevision=await sha256(wordOpenXml);
+            const envelope=JSON.stringify({snapshot_xml:wordOpenXml,template_xml:templateXml,rows});
+            const envelopeRevision=await sha256(envelope);
+            assertTarget();checkCancellation();
+            ref={...documentRef,operation_id:operationId,stage,stage_revision:stageRevision,envelope_revision:envelopeRevision};
+            const uploaded=await uploadDocumentSnapshot("packet",envelope,ref,call,()=>{
+              assertTarget();checkCancellation();
+            },true,{chunkBytes:1536*1024,onStarted:id=>{snapshotId=id;}});
+            const reply=await call("packet-finish",{...ref,...uploaded});
+            if(run)await checkGeneration(false);
+            assertTarget();
+            if(reply.stage!==stage||reply.stage_revision!==stageRevision||reply.envelope_revision!==envelopeRevision||!Array.isArray(reply.fragments))
+              throw new Error("WPS_NATIVE_PACKET_RECEIPT_INVALID");
+            return reply.fragments;
+          } catch(error) {
+            // The packet route only compiles data; never apply an unbound or
+            // partial reply. Clean up its spool without touching the document.
+            if(ref&&snapshotId)try{await call("packet-abort",{...ref,snapshot_id:snapshotId});}
+              catch(_){log("WARNING","format.native.packet.abort_unconfirmed","WPS 批量编译缓存清理尚未确认",{...contextDetails(requestContext),stage:"packet"});}
+            throw error;
+          } finally{timings.packet_compile_ms+=elapsed(started);}
+        } : undefined,
         onCheckpoint: (details) => {
           if (details.checkpoint === "write_started") writeStarted = true;
           if (["write_completed", "write_readback_passed", "rollback_started"].includes(details.checkpoint)) finishCancellablePhase();
@@ -4500,8 +4532,13 @@
           const messages = {
             preflight_step: details.property_action === "start" ? "开始原位写入前核验" : "原位写入前核验步骤已完成",
             preflight_progress: "正在分批核对原格式，尚未写入",
+            original_font_proof: "源格式 XML 与原生回读覆盖",
+            original_readback_reused: "写入前原值证明复用范围",
+            native_format_readback_started: "开始原生格式回读",
             native_stage_planned: "已建立分阶段原位排版计划，尚未写入",
             native_stage_started: "开始执行原位排版阶段",
+            native_packet_summary: "WPS 正文和标题批量写入统计",
+            native_packet_fallback: "WPS 批量写入条件未满足，采用原生逐项格式",
             native_stage_completed: "已核对本阶段实际处理批次与写入量",
             preflight_passed: "活动文档、范围和原格式属性均已核验，尚未写入",
             write_started: "开始在当前文档写入原生格式",
@@ -4544,7 +4581,7 @@
             }, batchable ? checkpointEntries : undefined);
           if (batchable && checkpointEntries.length >= batchLimit) flushCheckpoints();
         },
-        verifyStructure: async ({ wordOpenXml }) => {
+        verifyStructure: async ({ wordOpenXml, packetLiteralRows, packetEffectiveBuild }) => {
           const verifyStarted = clock();
           finishCancellablePhase();
           postWriteXml = wordOpenXml;
@@ -4552,10 +4589,17 @@
           assertCurrent();
           const ref = { ...documentRef, operation_id: operationId, proposed_revision: proposedRevision };
           const uploaded = await uploadSnapshot("verify", wordOpenXml, ref);
-          const proof = await call("verify-finish", { ...ref, ...uploaded });
+          const proof = await call("verify-finish", { ...ref, ...uploaded,
+            ...(prepared.font_packets===true&&Array.isArray(packetLiteralRows)?{
+              packet_literal_rows:packetLiteralRows,packet_literal_font_options:true,
+              ...(packetEffectiveBuild==="12.1.0.30321"?{packet_effective_build:packetEffectiveBuild}:{})
+            }:{}) });
           assertCurrent();
           timings.structure_verify_ms += elapsed(verifyStarted);
-          return proof.verified === true && proof.revision === proposedRevision;
+          const accepted=proof.verified===true&&proof.revision===proposedRevision;
+          if(accepted&&packetLiteralRows&&proof.packet_literal_values&&typeof proof.packet_literal_values==="object")
+            return {verified:true,packetLiteralValues:proof.packet_literal_values};
+          return accepted;
         }
       });
       // Includes all writer phases and the structure-verify callback (a subset).
@@ -4579,7 +4623,7 @@
         bridgeReady && normalizePath(app.ActiveDocument?.FullName) === normalizePath(sourcePath)
       ) : 0;
       timings.presentation_ms = elapsed(presentationStarted);
-      const { plan: _internalPlan, native_log_batch_limit: _logLimit, ...displayResult } = prepared;
+      const { plan: _internalPlan, native_log_batch_limit: _logLimit, font_packets: _packetCapability, font_packet_rows:_packetRows,...displayResult } = prepared;
       const appliedCount = Number.isInteger(result.paragraph_count) && result.paragraph_count >= 0
         ? result.paragraph_count : null;
       const preservedCount = prepared.preserved_numbering_count ?? 0;
@@ -4601,8 +4645,13 @@
         error_code: "", operation_id: "", format_result: { ...displayResult, applied_paragraph_count: appliedCount,
           completion: partial ? "partial" : "complete" }, document_identity: documentRef.document_identity
       });
+      let observedWpsBuild = "";
+      try { observedWpsBuild = String(app?.Build || ""); } catch (_) { /* Optional diagnostic. */ }
       log("INFO", "format.native.completed", "当前文档原位排版已应用并通过回读，未调用保存", {
         ...contextDetails(requestContext), paragraph_count: appliedCount, save_called: false,
+        writer_version: String(formatter.version || ""), wps_build: observedWpsBuild,
+        host_generation: generation, source: requestContext?.source || "",
+        snapshot_mode: editGuard ? "events" : "xml", write_mode: "document_batch",
         operation_id_short: operationId.slice(0, 12), total_duration_ms: Date.now() - requestStarted,
         ...Object.fromEntries(Object.entries(timings).map(([key, value]) => [key, Math.round(value)])),
         ...(Number.isSafeInteger(result.change_count) ? { change_count: result.change_count } : {})

@@ -1079,6 +1079,42 @@
       fields[key] = value;
     }
     const page = () => item(doc.Sections, 0).PageSetup;
+    // The target's active grid axes can differ from the source's. They are
+    // not rollbackOps (text_grid owns them separately), so preserve the
+    // actual original native mode and only its active counts.
+    const sourceSetup = page(), sourceMode = sourceSetup.LayoutMode;
+    demand([0,1,2,3].includes(sourceMode), "WPS_NATIVE_PROPERTY_UNAVAILABLE",
+      { property_origin: "text_grid", property_name: "LayoutMode" });
+    const sourceText = [["LayoutMode", sourceMode]];
+    for (const key of [...(sourceMode===1||sourceMode===3?["CharsLine"]:[]),
+        ...(sourceMode!==0?["LinesPage"]:[])]) {
+      const value = sourceSetup[key];
+      demand(uint(value)&&value>0&&validValue(key,value), "WPS_NATIVE_PROPERTY_UNAVAILABLE",
+        { property_origin: "text_grid", property_name: key });
+      sourceText.push([key,value]);
+    }
+    const originalDrawingKeys=[...DRAWING_NUMBERS,...GRID_ORIGINS,...DRAWING_FLAGS];
+    const verifyOriginal = () => {
+      let drawingFailure=null, textFailure=null;
+      for (const key of originalDrawingKeys) {
+        let matches=false;
+        try {
+          const value=doc[key], prior=fields[key];
+          matches=DRAWING_FLAGS.includes(key)?(on(value)||off(value))&&on(value)===on(prior):
+            validValue(key,value)&&validValue(key,prior)&&gridSame(value,prior);
+        } catch (_) { /* An unavailable native getter is not restoration evidence. */ }
+        if (!matches&&!drawingFailure) drawingFailure=key;
+      }
+      let setup;
+      try { setup=page(); } catch (_) { /* Every active source count remains unconfirmed. */ }
+      for (const [key,prior] of sourceText) {
+        let matches=false;
+        try { matches=!!setup&&same(key,setup[key],prior); }
+        catch (_) { /* Continue collecting both independent grid groups. */ }
+        if (!matches&&!textFailure) textFailure=key;
+      }
+      return {drawingFailure,textFailure};
+    };
     const geometry = ["PageHeight", "TopMargin", "BottomMargin"];
     if (mode) {
       const setup = page();
@@ -1101,7 +1137,7 @@
         demand(matches, "WPS_NATIVE_READBACK_MISMATCH", { property_origin: "drawing_grid", property_name: key });
       }
     };
-    return { verify, disabled: mode === 0, matchesPitch() {
+    return { verify, verifyOriginal, disabled: mode === 0, matchesPitch() {
       const setup = page();
       return expected.every(([key, target]) => same(key, setup[key], target));
     }, write() {
@@ -1387,6 +1423,7 @@
   const LITERAL_FONT_SLOT_ATTRIBUTES = new Set(Object.values(EXPLICIT_FONT_SLOTS));
   const EXPLICIT_UNDERLINE = Object.freeze({ none: 0, single: 1, words: 2, double: 3, dotted: 4 });
   const SIMPLE_FONT_TEXT = /^[\u0020-\u007e\u3000-\u303f\u3400-\u9fff\uff00-\uffef]+$/u;
+  const PACKET_TEXT = /^[\u0020-\u007e\u00b7\u2014\u201c\u201d\u3000-\u303f\u3400-\u9fff\uff00-\uffef]+$/u;
   const FONT_AMBIGUITY = new Set(["rStyle", "rtl", "cs", "oMath", "lang", "rPrChange"]);
   const SCRIPT_SWITCHES = new Set(["bidi", "rtl", "cs"]);
   const COMPLEX_COUNTERPART = Object.freeze({ Size: "szCs", Bold: "bCs", Italic: "iCs" });
@@ -1450,12 +1487,12 @@
     return READBACK_UNKNOWN;
   }
 
-  function literalFontSpans(paragraph, witness) {
+  function literalFontSpans(paragraph, witness, textPattern=SIMPLE_FONT_TEXT) {
     const groups = [];
     let position = witness.start, text = "", paragraphPr = 0, seenRun = false;
     const append = (run, props, unproven = false) => {
       if (!run) return true;
-      if (!unproven && !SIMPLE_FONT_TEXT.test(run)) return false;
+      if (!unproven && !textPattern.test(run)) return false;
       const end = position + run.length;
       groups.push({ position, end, props, parsed: new Map(), unproven });
       position = end; text += run;
@@ -1490,6 +1527,50 @@
     }
     return text === witness.text && position === witness.start + witness.text.length ? groups : null;
   }
+  // Compare source metadata independently of the packet compiler and target
+  // font oracle. Planned properties are checked separately at final readback.
+  const PACKET_SLOT=Object.freeze({...EXPLICIT_FONT_SLOTS,NameBi:"cs"});
+  const PACKET_PROP=Object.freeze({...DIRECT_FONT_KEYS,SizeBi:"szCs",BoldBi:"bCs",ItalicBi:"iCs",
+    Spacing:"spacing",Superscript:"vertAlign",Subscript:"vertAlign"});
+  function packetPreservationSignature(paragraph,witness,masks){
+    if(!paragraph)return null;
+    const groups=literalFontSpans(paragraph,witness,PACKET_TEXT);
+    if(!groups?.length||groups.some(group=>group.unproven))return null;
+    const ppr=Array.from(paragraph.childNodes).filter(node=>readbackChild(node,"pPr"));
+    if(ppr.length>1)return null;
+    const marks=Array.from(ppr[0]?.childNodes||[]).filter(node=>readbackChild(node,"rPr"));
+    if(marks.length>1)return null;
+    const mark=marks[0];
+    const markShape=mark&&(Array.from(mark.childNodes).some(n=>!readbackWhitespace(n))||mark.attributes.length)?exactBodyShape(mark):null;
+    const spans=[];
+    let groupIndex=0,maskIndex=0,at=0;
+    while(at<witness.text.length){
+      const group=groups[groupIndex],mask=masks[maskIndex];
+      if(!group||!mask||group.position-witness.start>at||mask.start>at)return null;
+      const end=Math.min(group.end-witness.start,mask.end);
+      if(end<=at)return null;
+      const excludedSlots=new Set(mask.keys.filter(k=>own(PACKET_SLOT,k)).map(k=>PACKET_SLOT[k]));
+      const excludedProps=new Set(mask.keys.filter(k=>own(PACKET_PROP,k)&&!own(PACKET_SLOT,k)).map(k=>PACKET_PROP[k]));
+      const properties=[];
+      for(const n of Array.from(group.props?.childNodes||[])){
+        if(readbackWhitespace(n))continue;
+        if(n.nodeType!==1||n.namespaceURI!==TITLE_BLANK_WORD)return null;
+        if(n.localName==="rFonts"){
+          const attrs=Array.from(n.attributes).filter(a=>a.namespaceURI!==TITLE_BLANK_WORD||!excludedSlots.has(a.localName))
+            .map(a=>[a.namespaceURI,a.localName,a.value]).sort();
+          if(attrs.length||Array.from(n.childNodes).some(c=>!readbackWhitespace(c)))properties.push(JSON.stringify(["rFonts",attrs]));
+        }else if(!excludedProps.has(n.localName))properties.push(exactBodyShape(n));
+      }
+      const signature=JSON.stringify(properties.sort()),previous=spans.at(-1);
+      if(previous&&previous[1]===signature)previous[0]=end;
+      else spans.push([end,signature]);
+      at=end;
+      if(group.end-witness.start===at)groupIndex++;
+      if(mask.end===at)maskIndex++;
+    }
+    return JSON.stringify([markShape,spans]);
+  }
+
   function measuredLiteralFontOptions(doc) {
     // These WPS language options were both on during the independent slot
     // witness. Other or unavailable host settings use the original live getters.
@@ -1499,12 +1580,12 @@
     } catch (_) { return false; }
   }
 
-  function boundNativeFontReadback({ body, styles }, directRgbUnderline, directFontSlots = false) {
+  function boundNativeFontReadback({ body, styles }, directRgbUnderline, directFontSlots = false, textPattern=SIMPLE_FONT_TEXT) {
     if (!nativeFontContext(styles)) return () => READBACK_UNKNOWN;
     const paragraphs = Array.from(body.childNodes).filter(el => readbackChild(el, "p"));
     const cached = new Map();
     const groupsFor = (witness) => {
-      if (!cached.has(witness)) cached.set(witness, literalFontSpans(paragraphs[witness.index], witness));
+      if (!cached.has(witness)) cached.set(witness, literalFontSpans(paragraphs[witness.index], witness,textPattern));
       return cached.get(witness);
     };
     const lookup = (range, key) => {
@@ -1578,15 +1659,16 @@
   // none/single runs (real long-source witness). XML supplies boundaries,
   // never the native values of a mixed range. Keep the check on simple,
   // exactly bound text and compare direct underline / character-style markup.
-  function underlineBoundaryProof({body}) {
+  function underlineBoundaryProof({body}, textPattern=SIMPLE_FONT_TEXT, strict=false) {
     const paragraphs = Array.from(body.childNodes).filter(el => readbackChild(el, "p"));
     const cache = new Map();
     return ({row, start, end}) => {
       if (!row || !paragraphs[row.index] || start < row.start || end > row.start+row.text.length ||
-          end <= start || !utf16Boundary(row.text,start-row.start) || !utf16Boundary(row.text,end-row.start)) return [];
+          end <= start || !utf16Boundary(row.text,start-row.start) || !utf16Boundary(row.text,end-row.start)) return strict?null:[];
       try {
         if (!cache.has(row)) {
-          const spans = literalFontSpans(paragraphs[row.index], row);
+          const spans = literalFontSpans(paragraphs[row.index], row, textPattern);
+          if(strict&&(!spans||spans.some(s=>s.unproven)))return null;
           const transitions = [];
           let prior;
           for (const span of spans ?? []) {
@@ -1607,7 +1689,7 @@
         for(;first<transitions.length&&transitions[first]<end;first++)boundaries.push(transitions[first]);
         return boundaries;
       } catch (_) { /* No optional boundary witness. */ }
-      return [];
+      return strict?null:[];
     };
   }
 
@@ -1690,6 +1772,90 @@
     };
   }
 
+  // Exact source and stage evidence for a previously mixed Underline row.
+  function createMixedUnderlineEvidence({same,valid,unknown,explicit,boundary}) {
+    const enumU=v=>Number.isInteger(v)&&v>=0&&v<=4;
+    const wEq=(a,b)=>!!a&&!!b&&a.start===b.start&&a.end===b.end&&a.row?.index===b.row?.index&&a.row?.start===b.row?.start&&a.row?.text===b.row?.text;
+    const bounded=(w,a,b)=>Number.isSafeInteger(a)&&Number.isSafeInteger(b)&&w.start<=a&&a<b&&b<=w.start+w.text.length&&boundary(w.text,a-w.start)&&boundary(w.text,b-w.start);
+    function exactGroups(w,groups,source){
+      if(!Array.isArray(groups)||!groups.length)return null;
+      const result=[];let at=w.start;
+      for(const g of groups){
+        if(g.unproven||g.position!==at||!bounded(w,g.position,g.end))return null;
+        const value=explicit(g.props);
+        if(source?value!==0&&value!==1:value!==unknown&&!enumU(value))return null;
+        result.push({a:g.position,b:g.end,v:value});at=g.end;
+      }
+      return at===w.start+w.text.length?result:null;
+    }
+    function operationRecords(w,ops){
+      if(!Array.isArray(ops)||!ops.length)return null;
+      const entries=new Map(),underline=[],seen=new Set();
+      for(const op of ops){
+        const x=op.fontReadback,y=op.packetFontWitness;
+        if(op.group!=='font'||op.pinLocal||!x||!y||!wEq(x,y)||x.row.index!==w.index||x.row.start!==w.start||x.row.text!==w.text||
+            !bounded(w,x.start,x.end)||!valid(op.key,op.original)||!valid(op.key,op.value)||entries.has(op))return null;
+        const identity=op.key+':'+x.start+':'+x.end;if(seen.has(identity))return null;seen.add(identity);
+        const e={op,key:op.key,a:x.start,b:x.end,original:op.original,target:op.value,xml:!!op.originalXmlProven};entries.set(op,e);
+        if(op.key==='Underline'){
+          if(!enumU(e.original)||!enumU(e.target))return null;
+          underline.push(e);
+        }
+      }
+      underline.sort((a,b)=>a.a-b.a||a.b-b.b);
+      let at=w.start;for(const o of underline){if(o.a!==at)return null;at=o.b;}
+      if(at!==w.start+w.text.length)return null;
+      return {entries,underline};
+    }
+    function source(w,groups,ops,get){
+      const spans=exactGroups(w,groups,true),bound=operationRecords(w,ops);
+      if(!spans||!bound)return null;
+      const regimes=[],edges=new Set();
+      for(const g of spans){const prior=regimes.at(-1);if(prior&&prior.v===g.v)prior.b=g.b;else{if(prior)edges.add(g.a);regimes.push({...g,needs:0});}}
+      if(edges.size===0||new Set(regimes.map(g=>g.v)).size!==2)return null;
+      let k=0;for(const op of bound.underline){while(regimes[k]?.b<=op.a)k++;const g=regimes[k];
+        if(!g||op.a<g.a||op.b>g.b||!same('Underline',g.v,op.original))return null;
+        if(op.xml)g.needs++;
+      }
+      for(const g of regimes){if(g.needs===0)continue;
+        const actual=get(g.a,g.b);
+        if(!enumU(actual)||!same('Underline',actual,g.v))return null;
+      }
+      return {w,entries:bound.entries,sourceEdges:edges,underline:bound.underline};
+    }
+    function stillBound(receipt,w,ops){
+      const next=operationRecords(w,ops);
+      if(!receipt||!next||w.index!==receipt.w.index||w.start!==receipt.w.start||w.text!==receipt.w.text||next.entries.size!==receipt.entries.size)return false;
+      for(const [op,e] of next.entries){const old=receipt.entries.get(op);if(!old||old.key!==e.key||old.a!==e.a||old.b!==e.b||old.xml!==e.xml||!same(e.key,old.original,e.original)||!same(e.key,old.target,e.target))return false;}
+      return true;
+    }
+    function stage(receipt,w,groups,ops,get){
+      if(!stillBound(receipt,w,ops))return null;
+      const atoms=exactGroups(w,groups,false);if(!atoms)return null;
+      const boundaries=[...new Set([w.start,w.start+w.text.length,...receipt.sourceEdges,...atoms.flatMap(x=>[x.a,x.b]),...receipt.underline.flatMap(x=>[x.a,x.b])])].sort((a,b)=>a-b);
+      const segments=[];let i=0;
+      for(let j=1;j<boundaries.length;j++){
+        const a=boundaries[j-1],b=boundaries[j];while(atoms[i]?.b<=a)i++;const g=atoms[i];if(!g||g.a>a||g.b<b)return null;
+        const prior=segments.at(-1);
+        if(prior&&prior.b===a&&!receipt.sourceEdges.has(a)&&g.v!==unknown&&prior.v===g.v)prior.b=b;
+        else segments.push({a,b,v:g.v});
+      }
+      for(const g of segments){
+        const actual=get(g.a,g.b);
+        if(!enumU(actual)||g.v!==unknown&&!same('Underline',actual,g.v))return null;
+        g.actual=actual;
+      }
+      const values=new Map();let cursor=0;
+      for(const op of receipt.underline){
+        while(segments[cursor]?.b<=op.a)cursor++;
+        let h=cursor,covered=op.a,value=undefined;
+        while(covered<op.b){const g=segments[h++];if(!g||g.a>covered||g.b<=covered||value!==undefined&&!same('Underline',value,g.actual))return null;value=g.actual;covered=Math.min(g.b,op.b);}
+        values.set(op.op,value);
+      }
+      return values;
+    }
+    return {source,stage,stillBound};
+  }
   // Measured on this exact WPS build over the real long unformatted source
   // (39,031 independently matched original plan fields after adversarial
   // narrowing, with 534/534 synthetic style-property matches); the same-session
@@ -1709,6 +1875,17 @@
         return value !== READBACK_UNKNOWN ? value : inherited(range, key);
       };
       proof.underlineBoundaries = underlineBoundaryProof(context);
+      proof.packetUnderlineBoundaries=underlineBoundaryProof(context,PACKET_TEXT,true);
+      // Use the exact preflight parser already created; no second source XML
+      // export or document-wide DOM parse. Cache lazily for actual candidates.
+      proof.localMixedSourceSpans=direct.sourceSpans;
+      proof.localMixedSourceId=(index)=>{
+        const rows=proof.localMixedSourceRows ||= Array.from(context.body.childNodes).filter(el=>readbackChild(el,"p"));
+        const id=rows[index]?.getAttributeNS(TITLE_BLANK_WORD14,"paraId")?.toUpperCase()||null;
+        if(!id||!(/^[0-9A-F]{8}$/.test(id))||id==='00000000')return null;
+        const ids=proof.localMixedSourceIdCounts ||= rows.reduce((m,node)=>{const k=node.getAttributeNS(TITLE_BLANK_WORD14,"paraId")?.toUpperCase()||null;m.set(k,(m.get(k)||0)+1);return m;},new Map());
+        return ids.get(id)===1?id:null;
+      };
       // Per-property source transitions: only a pair of independently proven
       // unequal adjacent values can avoid a discarded native parent probe.
       // Cache uniform source evidence separately from mixed fields; no native
@@ -1752,7 +1929,7 @@
 
   // One style-chain interpreter, with separately witnessed original and
   // final-readback field sets. Unknown theme/script/toggle states are native.
-  function boundInheritedFontProof({body,styles},literalFontOptions=false,finalReadback=false) {
+  function boundInheritedFontProof({body,styles},literalFontOptions=false,finalReadback=false,textPattern=SIMPLE_FONT_TEXT) {
     const unknown=READBACK_UNKNOWN,W=TITLE_BLANK_WORD;
     const e=n=>Array.from(n?.childNodes??[]).filter(x=>x.nodeType===1);
     const w=(n,k)=>e(n).filter(x=>x.namespaceURI===W&&x.localName===k);
@@ -1828,7 +2005,7 @@
       if(!eligible.has(key)||!range?.row)return unknown;
       const witness=range.row,p=paragraphs[witness.index];if(!p||range.start<witness.start||range.end>witness.start+witness.text.length||range.end<=range.start)return unknown;
       try{
-        if(!rowCache.has(witness)){const scopes=scopesFor(p),spans=literalFontSpans(p,witness);rowCache.set(witness,scopes&&spans?{scopes,spans}:null);}
+        if(!rowCache.has(witness)){const scopes=scopesFor(p),spans=literalFontSpans(p,witness,textPattern);rowCache.set(witness,scopes&&spans?{scopes,spans}:null);}
         const row=rowCache.get(witness);if(!row)return unknown;
         let first=0,last=row.spans.length;
         while(first<last){const pivot=(first+last)>>>1;if(row.spans[pivot].end<=range.start)first=pivot+1;else last=pivot;}
@@ -1919,6 +2096,54 @@
       Array.from(node.childNodes).map(shape)
     ] : [node.nodeType, node.nodeValue];
     return JSON.stringify(shape(body));
+  }
+
+  // Only the explicitly planned zero point/line spacing pair is mutable.
+  // The full FlatOPC package is compared while the owned record is open;
+  // no local paragraph, unrelated style or other document part is copied.
+  function styleZeroSpacingState(xml, name, sides) {
+    const W=TITLE_BLANK_WORD,P=TITLE_BLANK_PKG;
+    const safe=ok=>demand(ok,"WPS_NATIVE_PRESERVATION_MISMATCH",{property_action:"style_zero_spacing_xml"});
+    safe(typeof DOMParser==="function" && !/<!DOCTYPE|<!ENTITY/i.test(xml));
+    const root=new DOMParser().parseFromString(xml,"application/xml").documentElement;
+    const children=(el,ns,key)=>Array.from(el?.childNodes||[]).filter(n=>n.namespaceURI===ns&&n.localName===key);
+    const exactly=(el,ns,key,optional=false)=>{
+      const nsNodes=children(el,ns,key);safe(nsNodes.length===1||optional&&nsNodes.length===0);
+      return nsNodes[0];
+    };
+    safe(root?.namespaceURI===P&&root.localName==="package");
+    const parts=children(root,P,"part").filter(n=>n.getAttributeNS(P,"name")==="/word/styles.xml");
+    safe(parts.length===1);
+    const styles=exactly(exactly(parts[0],P,"xmlData"),W,"styles");
+    const matches=children(styles,W,"style").filter(n=>n.getAttributeNS(W,"type")==="paragraph"&&
+      children(n,W,"name").some(v=>v.getAttributeNS(W,"val")===name));
+    safe(matches.length===1);
+    const target=matches[0], targetName=exactly(target,W,"name");
+    safe(targetName.getAttributeNS(W,"val")===name&&!!target.getAttributeNS(W,"styleId"));
+    const ppr=exactly(target,W,"pPr",true), spacing=exactly(ppr,W,"spacing",true);
+    if(spacing)safe(Array.from(spacing.childNodes).every(n=>n.nodeType===3&&!String(n.nodeValue||"").trim()));
+    const allowed=new Set(sides.flatMap(side=>[side,side+"Lines"]));
+    const zero=side=>{
+      const point=spacing?.getAttributeNS(W,side)??null, line=spacing?.getAttributeNS(W,side+"Lines")??null;
+      const auto=spacing?.getAttributeNS(W,side+"Autospacing")??null;
+      // Both unit declarations were observed explicitly on the measured
+      // 30321 assignments. Omission can expose the frozen parent's spacing.
+      return point==="0"&&line==="0"&&[null,"0","false","off"].includes(auto);
+    };
+    const shape=node=>{
+      if(node.nodeType!==1)return [node.nodeType,node.nodeValue];
+      const attrs=Array.from(node.attributes).filter(a=>a.namespaceURI!=="http://www.w3.org/2000/xmlns/"&&
+        !(node===spacing&&a.namespaceURI===W&&allowed.has(a.localName)))
+        .map(a=>[a.namespaceURI??"",a.localName,a.value])
+        .sort((a,b)=>JSON.stringify(a).localeCompare(JSON.stringify(b)));
+      const kids=Array.from(node.childNodes).map(shape).filter(child=>child!==null);
+      // The authorized zero attributes may be the only materialized properties.
+      if((node===spacing||node===ppr)&&!attrs.length&&kids.every(child=>child[0]===3&&!String(child[1]||"").trim()))return null;
+      return [node.namespaceURI,node.localName,attrs,kids];
+    };
+    const zeroSides=sides.filter(zero);
+    return {packageShape:JSON.stringify(shape(root)), styleShape:JSON.stringify(shape(target)),
+      zero:zeroSides.length===sides.length,zeroSides};
   }
 
   const listProtection = ["Tables", "Fields", "Bookmarks", "InlineShapes", "Comments", "ContentControls", "Revisions"];
@@ -2364,6 +2589,7 @@
       const loc={property_origin:"native_default_language",property_group:"locale"};
       const orig=target.LanguageIDFarEast;
       demand(orig===(afterSave?v.target_lcid:v.source_lcid),"WPS_NATIVE_PROPERTY_UNAVAILABLE",loc);
+      if(!afterSave)originalProof?.localMixedInit?.(target,orig);
       fieldOps(ops,target,"locale",{ LanguageIDFarEast:v.target_lcid },loc,{ LanguageIDFarEast:orig });
     }
     let lastSection = -1, wantedGrid = null;
@@ -2556,11 +2782,19 @@
           ops[ops.length - 1].indentProof = proof;
         }
       }
+      // Exact row text witness; original capture remains unchanged.
+      const packetRow = !row.terminal_section_break&&PACKET_TEXT.test(raw.replace(/\v/g,""))
+        ? {index:lastSource,start:row.range_start,text:raw} : null;
       for (let i = paragraphStart; i < ops.length; i++) {
         ops[i].visibleParagraph = lastHost;
+        if(packetRow&&ops[i].group==="font"){
+          const meta=ops[i].describe("shadow_plan");
+          ops[i].packetFontWitness={row:packetRow,start:meta.property_range_start,end:meta.property_range_end};
+        }
         if (proofRow && ops[i].group === "paragraph" && !row.verify_source_layout)
           ops[i].paragraphReadback = proofRow;
       }
+      if(proofRow&&packetRow)originalProof?.localMixedCapture?.(p,range,row,raw,ops,paragraphStart,proofRow);
       if (row.direct_cleanup) {
         cleanupStats.eligible_count++;
         // The plan only authorizes categories. Resolve exact ranges here and
@@ -2837,7 +3071,7 @@
 
   async function apply({ document: doc, plan, hashText, assertCurrent, beforeSave, onRollbackFailure, verifyStructure, onCheckpoint, onProgress,
     snapshotTrial = false, saveToDisk = true, refreshParagraphs = false, animation, boundSnapshotXml, snapshotAccess,
-    batchFontReadback, trustedReadbackBuild, documentBatch = false, writeFastPath, wideBodyGroups }) {
+    batchFontReadback, trustedReadbackBuild, documentBatch = false, writeFastPath, wideBodyGroups, compilePackets, packetAuthorizedRows, mixedUnderlinePackets = false }) {
     // Old loaded hosts and the explicit display probe still negotiate paragraph
     // refresh. Current Ribbon uses the same bulk writer as silent verification.
     documentBatch = documentBatch === true && !saveToDisk && !refreshParagraphs;
@@ -2882,6 +3116,7 @@
     // A skipped setter must not be certified by the same XML interpreter.
     // Record operation identities (not document content) for this transaction.
     const skippedWriteProof = new Set();
+    const styleZeroSpacingReceipts=[];
     const now = typeof window.performance?.now === "function" ? () => window.performance.now() : Date.now;
     const scheduler = interactive && typeof window.scheduler?.yield === "function" ? window.scheduler : null;
     // One outstanding task per transaction. A port task avoids nested timer
@@ -2929,17 +3164,28 @@
           note("attachment_mark_readback", { ...describe(character, "verify_attachment_mark_indent", actualChars), ...proof });
         }
       }
+      return actual;
     };
     const exactReadbackBuild = readbackBuild === WPS_READBACK_PROVEN_BUILD || WPS_STYLE_PROVEN_BUILDS.has(readbackBuild);
+    const packetLiteralValues=new Map();
+    let packetLiteralXml=null;
+    const packetLiteralKeys=new Set(["NameFarEast","NameAscii","NameOther","Size","Bold","Spacing","Color"]);
+    // Existing independent final XML proof was additionally compared to
+    // native WPS on 6393 preserved obligations (4017 ordinary packet fields).
+    // Do not widen the measured field set or infer an unavailable value.
+    const packetPreservedProvenKeys=new Set(["NameFarEast","NameAscii","NameOther","SizeBi","Bold","BoldBi","Italic","Underline","Spacing","Subscript"]);
     const verify = (field, selectedOps = ops, currentXml) => {
       const verificationCursor = { fresh:true };
       if (fontCursor) fontCursor.owner = fontCursor.font = fontCursor.range = null;
-      let prove, proveParagraph, underlineBoundaries;
-      const needsUnderlineBoundary = currentStyleReadback && selectedOps.some(op => op.key === "Underline" && op.writeFontReadback);
+      let prove, proveParagraph, underlineBoundaries, packetUnderlineBoundaries, packetFinalProof;
+      if(field==='value'&&currentXml&&currentStyleReadback&&selectedOps.some(op=>op.packetWritten)){
+        try{const ctx=nativeBody(currentXml,true);let literal;const options=()=>literal??=measuredLiteralFontOptions(doc);const direct=boundNativeFontReadback(ctx,true,options,PACKET_TEXT),inherited=boundInheritedFontProof(ctx,options,true,PACKET_TEXT);packetFinalProof=(w,k)=>{const v=direct(w,k);return v!==READBACK_UNKNOWN?v:inherited(w,k);};}catch(_){packetFinalProof=null;}
+      }
+      const needsUnderlineBoundary = currentStyleReadback && selectedOps.some(op => op.key === "Underline" && (op.writeFontReadback||op.packetWritten&&op.packetFontWitness));
       if ((batchProof || needsUnderlineBoundary) && field === "value" && currentXml) {
         try {
           const context = nativeBody(currentXml, true);
-          if (needsUnderlineBoundary) underlineBoundaries = underlineBoundaryProof(context);
+          if (needsUnderlineBoundary) {underlineBoundaries = underlineBoundaryProof(context);packetUnderlineBoundaries=underlineBoundaryProof(context,PACKET_TEXT,true);}
           if (batchProof) {
             let literalOptions;
             const options = exactReadbackBuild && (() => literalOptions ??= measuredLiteralFontOptions(doc));
@@ -2984,9 +3230,17 @@
       let xmlCount = 0, xmlDisagreement = 0, xmlColorCount = 0, xmlUnderlineCount = 0, xmlFontSlotCount = 0;
       let splitUnderlineCount = 0, xmlParagraphCount = 0;
       for (const op of selectedOps) {
-        if (op.key === "Underline" && op.writeFontReadback && underlineBoundaries) {
-          const witness = op.writeFontReadback;
-          const boundaries = underlineBoundaries(witness);
+        let packetPreservedUnderlineSafe=op.key!=="Underline";
+        if (field==="value"&&op.key==="Underline"&&op.packetWritten || op.key==="Underline"&&op.writeFontReadback&&underlineBoundaries) {
+          const witness = op.packetWritten?(op.packetFontWitness||op.writeFontReadback):op.writeFontReadback;
+          demand(witness,"WPS_NATIVE_PROPERTY_UNAVAILABLE",describe(op,"verify_underline_packet_boundary"));
+          let boundaries = op.packetWritten?packetUnderlineBoundaries?.(witness):underlineBoundaries(witness);
+          if(op.packetWritten)packetPreservedUnderlineSafe=Array.isArray(boundaries)&&boundaries.length===0;
+          if(op.packetWritten&&boundaries==null){
+            boundaries=[];
+            const text=witness.row.text;
+            for(let offset=witness.start-witness.row.start+1;offset<witness.end-witness.row.start;offset++)if(utf16Boundary(text,offset))boundaries.push(witness.row.start+offset);
+          }
           if (boundaries.length) {
             // The final snapshot can expose a NEW mixed run after preflight.
             // Verify each physical span with COM instead of its false-uniform hull.
@@ -3009,6 +3263,53 @@
         if (field === "value" && skippedWriteProof.has(op)) {
           // Independent leaf-level native verification, even if a fresh XML
           // snapshot repeats the stage witness or a group could cover it.
+          // New actual post-write XML, not the compiler input or source proof.
+          // Only proven properties of packets actually applied; unknowns and
+          // disagreements continue through the native verifier.
+          if(batchProof&&op.packetChanged&&packetFinalProof&&["NameFarEast","NameAscii","NameOther","Size","SizeBi","Bold","BoldBi","Color","Spacing"].includes(op.key)){
+            const witness=op.packetFontWitness||op.writeFontReadback;
+            const observed=witness?packetFinalProof(witness,op.key):READBACK_UNKNOWN;
+            if(observed!==READBACK_UNKNOWN){
+              if(op.same(observed,op[field])){
+                xmlCount++;
+                if(op.key==="Color")xmlColorCount++;
+                if(own(EXPLICIT_FONT_SLOTS,op.key))xmlFontSlotCount++;
+                continue;
+              }
+              xmlDisagreement++;
+            }
+          }
+          if(batchProof&&op.packetWritten&&!op.packetChanged&&currentXml===packetLiteralXml&&
+              packetLiteralKeys.has(op.key)&&packetLiteralValues.has(op)){
+            const actual=packetLiteralValues.get(op);
+            if(op.same(actual,op[field])){
+              xmlCount++;
+              if(own(EXPLICIT_FONT_SLOTS,op.key))xmlFontSlotCount++;
+              continue;
+            }
+            xmlDisagreement++;
+          } else if(batchProof&&currentStyleReadback&&currentXml&&currentXml===ownedXml&&
+                    op.packetWritten&&!op.packetChanged&&op.packetParaId&&packetPreservedUnderlineSafe&&packetPreservedProvenKeys.has(op.key)&&
+                    prove&&op.fontReadback&&op.packetFontWitness){
+            // The same actual ownedXml already passed packet identity and
+            // metadata preservation. Use the existing ordinary verifier only
+            // for an identical character-range witness; unknown is native.
+            const w=op.fontReadback,pw=op.packetFontWitness;
+            if(w.start===pw.start&&w.end===pw.end&&w.row.index===pw.row.index&&
+                w.row.start===pw.row.start&&w.row.text===pw.row.text){
+              const actual=prove(w,op.key);
+              if(actual!==READBACK_UNKNOWN){
+                if(op.same(actual,op[field])){
+                  xmlCount++;
+                  if(op.key==="Color")xmlColorCount++;
+                  if(op.key==="Underline")xmlUnderlineCount++;
+                  if(own(EXPLICIT_FONT_SLOTS,op.key))xmlFontSlotCount++;
+                  continue;
+                }
+                xmlDisagreement++;
+              }
+            }
+          }
           verifyField(op, field, verificationCursor);
           continue;
         }
@@ -3120,6 +3421,65 @@
       }
       trace("range_binding", "start");
       const originalProof = originalFontProof(doc, plan, originalXml, documentBatch);
+      // The original proof remains production-owned. This optional receipt
+      // is a narrow additional witness on already captured row operations.
+      const localMixedAuthorized=new Set(Array.isArray(packetAuthorizedRows)?packetAuthorizedRows.filter(x=>uint(x)):[]);
+      const localMixedRows=new Map();
+      let localMixedSourceScope=null,localMixedSourceAttempted=false;
+      const literalMixedUnderline=props=>{
+        const u=Array.from(props?.childNodes??[]).filter(x=>readbackChild(x,"u"));
+        if(!u.length)return READBACK_UNKNOWN;
+        const v=parseDirectFontValue(props,"Underline");
+        // A malformed/ambiguous present u is not equivalent to an absent u.
+        return u.length===1&&v!==READBACK_UNKNOWN?v:null;
+      };
+      const mixedLocalCore=createMixedUnderlineEvidence({same,valid:validValue,unknown:READBACK_UNKNOWN,explicit:literalMixedUnderline,boundary:utf16Boundary});
+      const localNativeUnderline=(w,a,b)=>{
+        // Do not manufacture a value for an unavailable getter. A returned
+        // wrong range is a document change, not a recoverable capability gap.
+        let r;
+        try {
+          r=boundedRange(doc,a,b,w.text.slice(a-w.start,b-w.start));
+          const story=r.StoryType;if(story==null)return undefined;
+          demand(story===1,"WPS_NATIVE_RUN_POSITION_CHANGED");
+        }
+        catch(error){if(error instanceof NativeIssue){if(phase==='write')ownershipLost=true;throw error;}return undefined;}
+        try{return r.Font.Underline;}catch(_){return undefined;}
+      };
+      const localSourceOwner=()=>{
+        const scope=localMixedSourceScope,saved=doc.Saved;
+        demand(scope&&phase==='preflight'&&doc.FullName===path&&(!editGuard||!editGuard.changed)&&off(scope.rec.IsRecordingCustomRecord)&&(on(saved)||off(saved))&&on(saved)===scope.saved,"WPS_NATIVE_DOCUMENT_CHANGED");
+      };
+      if(mixedUnderlinePackets===true&&originalProof&&documentBatch&&batchProof&&!animated&&!snapshotTrial&&currentStyleReadback&&localMixedAuthorized.size&&
+          typeof compilePackets==='function'&&(!interactive||editGuard)&&plan.scope_mode==='whole'&&!plan.numbering&&!plan.title_blank_deletions?.length&&
+          plan.normal_language?.source_locale==='en-US'&&plan.normal_language?.source_lcid===1033&&plan.normal_language?.target_lcid===2052){
+        originalProof.localMixedInit=(normal,actual)=>{
+          if(actual!==1033||!measuredLiteralFontOptions(doc))return;
+          try{
+            const rec=doc.Application?.UndoRecord,saved=doc.Saved;
+            if(!rec||!off(rec.IsRecordingCustomRecord)||!(on(saved)||off(saved)))return;
+            localMixedSourceScope={normal,rec,saved:on(saved)};localSourceOwner();
+          }catch(error){if(error instanceof NativeIssue)throw error;localMixedSourceScope=null;}
+        };
+        originalProof.localMixedCapture=(p,range,row,raw,allOps,begin,w)=>{
+          if(!localMixedSourceScope||!localMixedAuthorized.has(row.source_index)||!SIMPLE_FONT_TEXT.test(raw)||row.protected_attachment_page_break||row.terminal_section_break||row.range_end!==row.range_start+raw.length+1)return;
+          const edges=originalProof.packetUnderlineBoundaries({row:w,start:row.range_start,end:row.range_start+raw.length});
+          if(!edges?.length)return;
+          try{
+            localSourceOwner();
+            let id,story,start,end,text;
+            try{id=p.ParaID;story=range.StoryType;start=range.Start;end=range.End;text=range.Text;}
+            catch(error){if(error instanceof NativeIssue)throw error;return;}
+            const sourceId=originalProof.localMixedSourceId(row.source_index);
+            if(story==null||!uint(id)||!id||id>0xffffffff||!sourceId||id.toString(16).padStart(8,"0").toUpperCase()!==sourceId)return;
+            demand(start===row.range_start&&end===row.range_end&&text===raw+'\r'&&story===1,"WPS_NATIVE_PARAGRAPH_CHANGED");
+            const sourceSpans=originalProof.localMixedSourceSpans?.(w);
+            const fontOps=allOps.slice(begin).filter(op=>op.group==='font');
+            const receipt=mixedLocalCore.source(w,sourceSpans,fontOps,(a,b)=>{localMixedSourceAttempted=true;return localNativeUnderline(w,a,b);});
+            if(receipt&&receipt.sourceEdges.size===edges.length&&edges.every(edge=>receipt.sourceEdges.has(edge)))localMixedRows.set(row.source_index,{...receipt,id,hostIndex:row.host_paragraph_index});
+          }finally{localSourceOwner();}
+        };
+      }
       let prepared = await preflight(doc, plan, hashText, undefined, false, false, animated,
         interactive ? slice : null, batchProof, documentBatch, originalProof);
       if (originalProof) note("original_font_proof", {
@@ -3211,7 +3571,17 @@
       trace("source_snapshot", "start");
       editable(doc, saveToDisk);
       demand(doc.FullName === path && (!editGuard || unchanged()), "WPS_NATIVE_DOCUMENT_CHANGED");
-      if (!editGuard || !needsStructureCheck) demand(sameLive(snapshotXml(), originalXml), "WPS_NATIVE_DOCUMENT_CHANGED");
+      if (!editGuard || !needsStructureCheck || localMixedSourceAttempted || localMixedRows.size) {
+        const prewriteXml=snapshotXml();
+        demand(sameLive(prewriteXml, originalXml), "WPS_NATIVE_DOCUMENT_CHANGED");
+        if(localMixedSourceAttempted||localMixedRows.size){
+          localSourceOwner();
+          demand(prewriteXml===originalXml,"WPS_NATIVE_DOCUMENT_CHANGED");
+          let sourceContextOkay=false;
+          try{sourceContextOkay=localMixedSourceScope.normal.LanguageIDFarEast===1033&&measuredLiteralFontOptions(doc);}catch(_){}
+          if(!sourceContextOkay)localMixedRows.clear();
+        }
+      }
       if (interactive) demand(protectedState(doc, pageBoxes, preserveObjects) === initialProtected, "WPS_NATIVE_PRESERVATION_MISMATCH");
       else if (documentBatch && originalProof && currentStyleReadback && (!editGuard || !needsStructureCheck) &&
           measuredLiteralFontOptions(doc)) {
@@ -3414,6 +3784,13 @@
       // budget. Explicit false keeps a real all-native A/B control.
       const useWideBodyGroups = wideBodyGroups !== false && currentStyleReadback;
       let writeProof = null, writeProofRows = new Set(), writeProofSkipped = 0, writeProofNative = 0;
+      const packetPrebound=new Set(),packetPrewrittenParagraphs=new Set();
+      let prewroteBodyParagraphs=false;
+      const packetPlanRows=new Map(plan.paragraphs.map(r=>[r.host_paragraph_index,r]));
+      const packetAuthorized=new Set(Array.isArray(packetAuthorizedRows)?packetAuthorizedRows.filter(x=>uint(x)):[]);
+      const packetEnabled=documentBatch&&!animated&&currentStyleReadback&&knownMutation&&!snapshotTrial&&
+        typeof compilePackets==="function"&&packetAuthorized.size>0&&(!interactive||!!editGuard)&&!structural&&plan.scope_mode==="whole"&&
+        !plan.numbering&&!plan.title_blank_deletions?.length&&prepared.stageBindings.size===0;
       const beforeSet = (op, cursor) => {
         if (writeProof && op.writeFontReadback && !op.pinLocal && !writeProofRows.has(op.visibleParagraph)) {
           let observed = READBACK_UNKNOWN;
@@ -3436,6 +3813,12 @@
         attempted = true;
         if (members) undo.push(...members);
         else undo.push(op); // A native setter can throw after making a change.
+        if(packetByRow.size){
+          for(const member of members||[op]){
+            if(!Number.isSafeInteger(member.visibleParagraph)){packetByRow.clear();break;}
+            packetByRow.delete(member.visibleParagraph);
+          }
+        }
         if (writeProof) {
           for (const member of members || [op]) {
             if (Number.isSafeInteger(member.visibleParagraph)) writeProofRows.add(member.visibleParagraph);
@@ -3448,6 +3831,282 @@
         } catch (_) { fail("WPS_NATIVE_HOST_FAILURE", describe(op, "set")); }
         writes++;
       };
+      // WPS native batch character formatting: settings-derived whole-row character packets.
+      // Keep every original/final op and native fallback; never include the paragraph mark.
+      const packetDone=new Set(),packetByRow=new Map(),packetStats={considered:0,eligible:0,changedFields:0,calls:0,aggregates:0,unknown:{},fallback:{}};
+      const headingPacketRows=new Map();
+      let packetStylesShape=null,packetResumedRows=null;
+      let packetOriginalIds=null;
+      const packetCommittedRows=new Map();
+      const directParaIds=ctx=>Array.from(ctx.body.childNodes).filter(el=>readbackChild(el,"p"))
+        .map(el=>el.getAttributeNS(TITLE_BLANK_WORD14,"paraId")?.toUpperCase()||null);
+      const verifyPacketPreservation=xml=>{
+        const context=nativeBody(xml,true),rows=Array.from(context.body.childNodes).filter(el=>readbackChild(el,"p"));
+        const actualIds=directParaIds(context);
+        // A paragraph with no original XML ID may materialize one; every
+        // existing ID, including all applied packets, must stay unchanged.
+        demand(packetOriginalIds&&actualIds.length===packetOriginalIds.length&&
+          packetOriginalIds.every((id,i)=>id===null||id===actualIds[i]),
+          "WPS_NATIVE_PRESERVATION_MISMATCH",{property_action:"verify_packet_paragraph_ids"});
+        for(const [index,entry] of packetCommittedRows){
+          const actual=packetPreservationSignature(rows[index],entry.witness,entry.masks);
+          demand(actual!==null&&actual===entry.metadata,"WPS_NATIVE_PRESERVATION_MISMATCH",
+            {property_action:"verify_packet_preserved_metadata",host_paragraph_index:entry.hostIndex});
+        }
+      };
+
+      const rebindPendingPackets=(resumedXml)=>{
+        if(!packetByRow.size)return;
+        try {
+          const ctx=nativeBody(resumedXml,true);
+          if(!ctx.styles||exactBodyShape(ctx.styles)!==packetStylesShape){packetByRow.clear();return;}
+          // Defer row fingerprint comparison to actual consumption. Scanning
+          // every remaining paragraph at every UI yield is quadratic.
+          packetResumedRows=Array.from(ctx.body.childNodes).filter(el=>readbackChild(el,"p"));
+        } catch (_) {packetByRow.clear();}
+      };
+
+      const packetReject=(why)=>{packetStats.fallback[why]=(packetStats.fallback[why]||0)+1;};
+      const signatures= (groups,key,start,end) => {
+        const common=["rFonts","lang","rtl","cs","rStyle","vertAlign","eastAsianLayout"];
+        const extra={NameBi:[],SizeBi:["sz","szCs","position"],BoldBi:["b","bCs","i","iCs"],Spacing:["spacing","kern","position","w"],Color:["color"]};
+        if(!own(extra,key)||!groups?.length)return undefined;
+        const fields=new Set(key==="Color"?["color"]:[...common,...extra[key]]);let signature;
+        for(const g of groups){if(g.end<=start||g.position>=end)continue;if(g.unproven)return undefined;
+          const nodes=g.props?Array.from(g.props.childNodes).filter(n=>n.nodeType===1):[];
+          if(nodes.some(n=>n.namespaceURI!==TITLE_BLANK_WORD||forcesComplexFont(n)||FONT_AMBIGUITY.has(n.localName)||n.localName==='rStyle'||n.localName==='rPrChange'))return undefined;
+          const relevant=nodes.filter(n=>fields.has(n.localName));
+          if(relevant.some(n=>Array.from(n.childNodes).some(x=>!readbackWhitespace(x))))return undefined;
+          const keyValue=JSON.stringify(relevant.map(n=>[n.localName,Array.from(n.attributes).map(a=>[a.namespaceURI,a.localName,a.value]).sort()]).sort());
+          if(signature===undefined)signature=keyValue;else if(signature!==keyValue)return undefined;
+        }return signature;
+      };
+      const prepareWholePackets=async (xml,batches,detailBatches,role="body_base")=>{
+        if(!packetEnabled||!record||!measuredLiteralFontOptions(doc))return;
+        try {
+          if(!off(doc.TrackRevisions)){packetReject("revision_gate");return;}
+          const blocked=["Tables","InlineShapes","Lists","Comments","Fields","Revisions","ContentControls"].filter(k=>doc[k]?.Count!==0);
+          const bookmarks=doc.Bookmarks;
+          if(bookmarks?.Count!==0){
+            const only=bookmarks?.Count===1?item(bookmarks,0):null;
+            if(!only||only.Name!=="_GoBack"||only.Range?.Start!==only.Range?.End||only.Range?.Text!=="")blocked.push("Bookmarks");
+          }
+          // The service independently requires the exact paired zero-width
+          // internal markup and excludes the paragraph containing it.
+          if(blocked.length){for(const k of blocked)packetReject("object_gate_"+k);return;}
+        }catch(_){packetReject("object_gate_unknown");return;}
+        const context=nativeBody(xml,true),direct=boundNativeFontReadback(context,true,true,PACKET_TEXT),inherited=boundInheritedFontProof(context,true,true,PACKET_TEXT);
+        if(!packetOriginalIds)packetOriginalIds=directParaIds(nativeBody(originalXml,true));
+        const packetSourceRows=Array.from(context.body.childNodes).filter(el=>readbackChild(el,"p"));
+        const later=new Map(detailBatches.map(b=>[b.index,b]));let template=null;const proposals=[], entries=new Map();
+        let localStage=null,localStagePending=false;
+        const localStageOwner=()=>{
+          let ok=false;
+          try{const saved=doc.Saved;ok=phase==='write'&&activeStage===role&&doc.FullName===path&&(!editGuard||!editGuard.changed)&&ownsRecord()&&(on(saved)||off(saved))&&(!localStage||on(saved)===localStage.saved);}catch(_){}
+          if(!ok){ownershipLost=true;fail("WPS_NATIVE_DOCUMENT_CHANGED",{property_action:"local_mixed_underline_owner"});}
+        };
+        const openLocalStage=()=>{
+          if(localStage)return localStage;
+          try{
+            if(phase!=="write"||activeStage!==role||doc.FullName!==path||editGuard?.changed){ownershipLost=true;fail("WPS_NATIVE_DOCUMENT_CHANGED");}
+            const recording=record.IsRecordingCustomRecord,level=record.CustomRecordLevel,name=record.CustomRecordName,saved=doc.Saved;
+            // An unavailable optional ownership capability cannot admit this
+            // packet. A positively observed foreign Record is not a fallback.
+            if(off(recording)){ownershipLost=true;fail("WPS_NATIVE_DOCUMENT_CHANGED");}
+            if(!on(recording)||level==null||level===""||!uint(Number(level))||typeof name!=="string"||!name||!(on(saved)||off(saved)))return null;
+            if(Number(level)!==1||name!==recordLabel){ownershipLost=true;fail("WPS_NATIVE_DOCUMENT_CHANGED");}
+            const normal=doc.Styles.Item(-1);
+            if(normal.LanguageIDFarEast!==2052||!measuredLiteralFontOptions(doc))return null;
+            localStage={normal,saved:on(saved)};return localStage;
+          }catch(error){if(error instanceof NativeIssue)throw error;return null;}
+        };
+        const closeLocalStage=()=>{
+          if(!localStage||!localStagePending)return;
+          localStageOwner();
+          if(localStage.normal.LanguageIDFarEast!==2052||!measuredLiteralFontOptions(doc)){
+            ownershipLost=true;fail("WPS_NATIVE_DOCUMENT_CHANGED",{property_action:"local_mixed_underline_context"});
+          }
+        };
+        const bindPacketParagraph=(row,raw,index)=>{
+          let p,pr,start,end,text,story,id;
+          try{p=item(doc.Paragraphs,index);pr=p.Range;start=pr.Start;end=pr.End;text=pr.Text;story=pr.StoryType;id=p.ParaID;}
+          catch(error){if(error instanceof NativeIssue){ownershipLost=true;throw error;}return null;}
+          if(story==null||!uint(id)||!id)return null;
+          if(start!==row.range_start||end!==row.range_end||text!==raw+'\r'||story!==1){ownershipLost=true;fail("WPS_NATIVE_PARAGRAPH_CHANGED",{property_action:"local_mixed_underline_row"});}
+          return {p,pr,id};
+        };
+        try {
+        for(const batch of batches){
+          const data=role==="headings"?headingPacketRows.get(batch.index):prepared.bodyRows.get(batch.index);if(!data)continue;
+          const {row,raw}=data;
+          if(!packetAuthorized.has(row.source_index))continue;
+          // Only rows whose already planned non-font operations have actually run.
+          if(batch.ops.some(op=>op.binding&&!packetPrebound.has(op)||op.group==='paragraph'&&!packetPrewrittenParagraphs.has(op)||!op.binding&&op.group!=='paragraph'&&op.group!=='font'))continue;
+          const tail=later.get(batch.index);if(tail?.ops.some(op=>op.group!=="font"))continue;
+          const pending=[...batch.ops.filter(op=>op.group==='font'),...(tail?.ops||[])];if(!pending.length)continue;if(pending.some(op=>op.pinLocal)){packetReject("pin_local");continue;}
+          packetStats.considered++;const roleStats=(packetStats.byRole ||= {})[role] ||= {considered:0,eligible:0,calls:0,changed:0};roleStats.considered++;
+          if(!PACKET_TEXT.test(raw)||row.protected_attachment_page_break||row.terminal_section_break||row.range_end!==row.range_start+raw.length+1){packetReject('shape');continue;}
+          const witness={index:row.source_index,start:row.range_start,text:raw};
+          // A packet must retain an independently recoverable source underline.
+          // In particular, expanded punctuation rows did not enter the legacy
+          // source font boundary lane. Keep source mixed/unknown rows native.
+          const originalUnderline=originalProof?.packetUnderlineBoundaries?.({row:witness,start:row.range_start,end:row.range_start+raw.length});
+          const localMixed=originalUnderline?.length?localMixedRows.get(row.source_index):null;
+          if(originalUnderline==null||originalUnderline.length&&!localMixed){packetReject("source_underline_boundary");continue;}
+          const groups=direct.sourceSpans(witness);
+          if(!groups||groups.some(g=>g.unproven)){packetReject('source_shape');continue;}
+          let localBinding=null,mixedActual=null;
+          if(localMixed){
+            if(localMixed.hostIndex!==batch.index||!mixedLocalCore.stillBound(localMixed,witness,pending)||!openLocalStage()){
+              packetReject('source_underline_boundary');continue;
+            }
+            localStageOwner();
+            localBinding=bindPacketParagraph(row,raw,batch.index);
+            if(!localBinding){packetReject('source_underline_boundary');continue;}
+            const actualId=packetSourceRows[row.source_index]?.getAttributeNS(TITLE_BLANK_WORD14,"paraId")?.toUpperCase();
+            if(localBinding.id!==localMixed.id||!uint(localBinding.id)||localBinding.id.toString(16).padStart(8,"0").toUpperCase()!==actualId||packetOriginalIds[row.source_index]!==actualId){
+              ownershipLost=true;fail("WPS_NATIVE_PARAGRAPH_CHANGED",{property_action:"local_mixed_underline_para_id"});
+            }
+            // These are synchronous, read-only COM operations. Only the
+            // original staged readback remains on each atom; the exact native
+            // owner is checked before/after this whole bound paragraph.
+            const wasWriting=editGuard?.writing;
+            if(editGuard)editGuard.writing=false;
+            try{mixedActual=mixedLocalCore.stage(localMixed,witness,groups,pending,(a,b)=>{
+              localStagePending=true;return localNativeUnderline(witness,a,b);
+            });}finally{
+              if(editGuard)editGuard.writing=wasWriting;
+              localStageOwner();
+            }
+            if(!mixedActual){packetReject('source_underline_boundary');continue;}
+          }
+          const records=[],byKey=new Map();let rejected=false;
+          for(const op of pending){const e=describe(op,'packet'),start=e?.property_range_start,end=e?.property_range_end;
+            if(!uint(start)||!uint(end)||start<row.range_start||end>row.range_start+raw.length||end<=start){rejected=true;break;}
+            const range={row:witness,start,end};let value=direct(range,op.key);if(value===READBACK_UNKNOWN)value=inherited(range,op.key);
+            if(mixedActual&&op.key==='Underline'){
+              const actual=mixedActual.get(op);
+              if(actual===undefined||!validValue(op.key,actual)||value!==READBACK_UNKNOWN&&!op.same(value,actual)){rejected=true;break;}
+              value=actual;
+            }
+            const entry={op,start,end,value};records.push(entry);if(!byKey.has(op.key))byKey.set(op.key,[]);byKey.get(op.key).push(entry);
+          }
+          if(rejected){packetReject('ranges');continue;}
+          // Plan every XML-known value first; only unknown native fields are
+          // read in source-homogeneous contiguous groups. No repeat field read
+          // is performed for rows admitted to the packet lane.
+          const aggregates=[];
+          for(const [key,rs] of byKey){const unknown=rs.filter(x=>x.value===READBACK_UNKNOWN).sort((a,b)=>a.start-b.start||a.end-b.end);if(!unknown.length)continue;
+            if(key==='Underline'){packetStats.unknown[key]=(packetStats.unknown[key]||0)+1;rejected=true;break;}
+            let last;
+            for(const x of unknown){const signature=signatures(groups,key,x.start,x.end);
+              // An unknown property over an internally mixed merged target
+              // range is not a truthful single original. Keep it native.
+              if(signature===undefined){const covered=groups.filter(g=>g.end>x.start&&g.position<x.end);
+                if(covered.length!==1||covered[0].unproven){rejected=true;break;}}
+              if(last&&signature!==undefined&&last.signature===signature&&last.end===x.start&&opSameTarget(last.entries[0].op,x.op)){last.end=x.end;last.entries.push(x);}
+              else {last={key,signature,start:x.start,end:x.end,entries:[x]};aggregates.push(last);}
+            }
+          }
+          if(rejected){packetReject('unknown_or_mixed_source');continue;}
+          const possible=records.filter(x=>x.value===READBACK_UNKNOWN||x.op.pinLocal||!x.op.same(x.value,x.op.value)).length;
+          if(possible<2){packetReject('small_delta');continue;}
+          // Reuse the exact binding already acquired for the mixed witness.
+          const p=localBinding?.p??item(doc.Paragraphs,batch.index),pr=localBinding?.pr??p.Range;
+          demand(pr.Start===row.range_start&&pr.End===row.range_end&&pr.Text===raw+'\r',"WPS_NATIVE_PARAGRAPH_CHANGED");const id=localBinding?.id??p.ParaID;
+          if(!uint(id)||!id){packetReject('id');continue;}
+          const nativeRange=boundedRange(doc,row.range_start,row.range_start+raw.length,raw);
+          if(typeof nativeRange.InsertXML!=="function"){packetReject('method');continue;}
+          const fontByRange=new Map();
+          for(const a of aggregates){let value;const rangeKey=a.start+":"+a.end;
+            try{let font=fontByRange.get(rangeKey);if(!font){const text=raw.slice(a.start-row.range_start,a.end-row.range_start);font=(a.start===row.range_start&&a.end===row.range_start+raw.length?nativeRange:boundedRange(doc,a.start,a.end,text)).Font;fontByRange.set(rangeKey,font);}value=font[a.key];packetStats.aggregates++;const keyStats=(packetStats.aggregateByKey ||= {})[a.key] ||= {getter:0,covered:0};keyStats.getter++;keyStats.covered+=a.entries.length;packetStats.aggregateCovered=(packetStats.aggregateCovered||0)+a.entries.length;}catch(_){rejected=true;break;}
+            if(!validValue(a.key,value)){rejected=true;break;}
+            for(const x of a.entries)x.value=value;
+          }
+          if(rejected){packetReject('aggregate_mixed');continue;}
+          const changed=records.filter(x=>x.op.pinLocal||!x.op.same(x.value,x.op.value));
+          if(changed.length<2){packetReject('small_delta');continue;}
+          const bounds=[...new Set([row.range_start,row.range_start+raw.length,...records.flatMap(x=>[x.start,x.end])])].sort((a,b)=>a-b),spans=[],masks=[];
+          for(let i=1;i<bounds.length;i++){const start=bounds[i-1],end=bounds[i],change={},targets={};
+            for(const x of records){if(x.start>start||x.end<end)continue;const k=x.op.key;if(own(targets,k)&&!x.op.same(targets[k],x.op.value)){rejected=true;break;}targets[k]=x.op.value;if(x.op.pinLocal||!x.op.same(x.value,x.op.value))change[k]=x.op.value;}
+            if(rejected)break;if(own(change,'Superscript')||own(change,'Subscript')){if(!own(targets,'Superscript')||!own(targets,'Subscript')){rejected=true;break;}change.Superscript=targets.Superscript;change.Subscript=targets.Subscript;}
+            spans.push({start:start-row.range_start,end:end-row.range_start,change});
+            masks.push({start:start-row.range_start,end:end-row.range_start,keys:Object.keys(targets)});
+          }
+          if(rejected){packetReject('overlap');continue;}
+          if(!template)template=nativeRange.WordOpenXML;
+          const paraId=id.toString(16).padStart(8,"0").toUpperCase(),sourceShape=packetSourceRows[row.source_index]?exactBodyShape(packetSourceRows[row.source_index]):null;
+          if(!sourceShape||packetOriginalIds[row.source_index]!==paraId||
+              packetSourceRows[row.source_index].getAttributeNS(TITLE_BLANK_WORD14,"paraId")?.toUpperCase()!==paraId){packetReject("source_shape");continue;}
+          const metadata=packetPreservationSignature(packetSourceRows[row.source_index],witness,masks);
+          if(metadata===null){packetReject("source_metadata");continue;}
+          proposals.push({source_index:row.source_index,host_paragraph_index:row.host_paragraph_index,para_id:paraId,text:raw,spans});
+          entries.set(row.source_index,{row,raw,id,paraId,pending,changed,role,sourceShape,witness,masks,metadata});
+        }
+        closeLocalStage();
+        if(!proposals.length||!template)return;
+        if(!context.styles)return;
+        packetStylesShape=exactBodyShape(context.styles);packetResumedRows=null;
+        // Compilation awaits the local Control service. No packet may be consumed
+        // unless the same live target, UndoRecord and stage snapshot survive.
+        cancelIfRequested();
+        if(interactive&&(!ownsRecord()||!editGuard||editGuard.changed))fail("WPS_NATIVE_DOCUMENT_CHANGED");
+        ownershipLost=true;
+        if(editGuard)editGuard.writing=false;
+        let reply,compileError;
+        try{reply=await compilePackets({wordOpenXml:xml,templateXml:template,rows:proposals,stage:role});}
+        catch(error){compileError=error;}
+        await check("between_batches",false);
+        const resumed=snapshotXml();
+        demand(doc.FullName===path&&(!editGuard||!editGuard.changed)&&(!interactive||ownsRecord())&&
+          sameLive(resumed,xml)&&(!localStagePending||resumed===xml),"WPS_NATIVE_DOCUMENT_CHANGED");
+        if(localStagePending){closeLocalStage();localStagePending=false;}
+        ownershipLost=false;
+        if(editGuard)editGuard.writing=true;
+        cancelIfRequested();
+        if(compileError||resumed!==xml||!Array.isArray(reply)){packetReject("compiler");return;}
+        const seen=new Set();
+        for(const fragment of reply){
+          const entry=entries.get(fragment?.index);
+          if(!entry||seen.has(fragment.index)||fragment.host_paragraph_index!==entry.row.host_paragraph_index||fragment.para_id!==entry.paraId){
+            packetByRow.clear();packetReject("receipt");return;
+          }
+          seen.add(fragment.index);
+          if(typeof fragment.xml==="string"&&!fragment.unsupported){
+            packetByRow.set(entry.row.host_paragraph_index,{...entry,xml:fragment.xml});
+            packetStats.eligible++;packetStats.byRole[entry.role].eligible++;
+          } else packetReject("compiler");
+        }
+        if(seen.size!==entries.size){packetByRow.clear();packetReject("receipt");}
+        } finally {
+          if(localStagePending&&!ownershipLost){
+            ownershipLost=true;closeLocalStage();
+            demand(snapshotXml()===xml,"WPS_NATIVE_DOCUMENT_CHANGED",{property_action:"local_mixed_underline_declined_snapshot"});
+            localStagePending=false;ownershipLost=false;
+          }
+        }
+      };
+      function opSameTarget(a,b){return a.key===b.key&&a.same(a.value,b.value);}
+      const applyWholePacket=(index)=>{
+        const entry=packetByRow.get(index);if(!entry)return false;packetByRow.delete(index);
+        if(packetResumedRows){
+          const current=packetResumedRows[entry.row.source_index];
+          if(!current||exactBodyShape(current)!==entry.sourceShape)return false;
+        }
+        cancelIfRequested();demand(doc.FullName===path&&(!editGuard||!editGuard.changed),"WPS_NATIVE_DOCUMENT_CHANGED");
+        const {row,raw,id,pending,changed,xml}=entry;const p=item(doc.Paragraphs,index);demand(p.ParaID===id,"WPS_NATIVE_PARAGRAPH_CHANGED");
+        const r=boundedRange(doc,row.range_start,row.range_start+raw.length,raw);if(typeof r.InsertXML!=="function")return false;
+        const count=collectionCount(doc.Paragraphs),limit=doc.Content.End;
+        if(fontCursor)fontCursor.owner=fontCursor.font=fontCursor.range=null;
+        if(!recordOpen)startRecord();attempted=true;undo.push(...pending);
+        try{r.InsertXML(xml);}catch(_){fail("WPS_NATIVE_HOST_FAILURE",{property_action:'mark_free_font_insert',host_paragraph_index:index});}
+        demand(collectionCount(doc.Paragraphs)===count&&doc.Content.End===limit&&item(doc.Paragraphs,index).ParaID===id&&boundedRange(doc,row.range_start,row.range_start+raw.length,raw).Text===raw,"WPS_NATIVE_PARAGRAPH_CHANGED");
+        const changedOps=new Set(changed.filter(x=>!x.op.pinLocal&&!x.op.same(x.value,x.op.value)).map(x=>x.op));
+        packetCommittedRows.set(row.source_index,{witness:entry.witness,masks:entry.masks,metadata:entry.metadata,hostIndex:index});
+        for(const op of pending){packetDone.add(op);skippedWriteProof.add(op);op.packetWritten=true;op.packetChanged=changedOps.has(op);op.packetParaId=entry.paraId;} // independent final native verification of all packet obligations
+        writes+=changed.length;packetStats.changedFields+=changed.length;packetStats.calls++;packetStats.byRole[entry.role].calls++;packetStats.byRole[entry.role].changed+=changed.length;
+        return true;
+      };
       let lastBatchMetrics = null;
       const writeBatch = (sequence, start, end, present, deferProgress = false, batchMeta) => {
         const paragraph = sequence[start].visibleParagraph;
@@ -3455,7 +4114,9 @@
         let changed = 0, fontWrites = 0, cursor = {};
         const batchStart = now();
         for (let i = start; i < end; i++) {
-          const op = sequence[i], actual = beforeSet(op, cursor);
+          const op=sequence[i];
+          if(packetDone.has(op)||op.binding&&packetPrebound.has(op)||op.group==="paragraph"&&packetPrewrittenParagraphs.has(op))continue;
+          const actual = beforeSet(op, cursor);
           if (!op.pinLocal && op.same(actual, op.value)) continue;
           put(op, actual, null, null, cursor);
           cursor = {};
@@ -3486,8 +4147,8 @@
         writeProof = null;
         if (fontCursor) fontCursor.owner = fontCursor.font = fontCursor.range = null;
         if (editGuard) editGuard.writing = false;
-        const baseline = editGuard ? null : snapshotXml();
-        const snapshotBeforeMs = editGuard ? 0 : now() - snapshotBeforeStarted;
+        const baseline=editGuard&&!packetEnabled?null:snapshotXml();
+        const snapshotBeforeMs=baseline===null?0:now()-snapshotBeforeStarted;
         ownershipLost = true;
         let reason = "event_loop_yield", eventLoopYieldMs = 0, snapshotAfterMs = 0, safetyCheckMs = 0;
         let hostCheckMs = 0, hostCheckPerformed = false;
@@ -3512,16 +4173,18 @@
           const recordCheckStarted = now();
           demand(recordOpen && ownsRecord(), "WPS_NATIVE_DOCUMENT_CHANGED");
           reason = "source_changed_between_batches";
-          if (editGuard) {
-            demand(doc.FullName === path && unchanged(), "WPS_NATIVE_DOCUMENT_CHANGED");
-            editGuard.writing = true;
-          } else {
-            // Hosts without WPS edit events still need proof of record ownership.
-            const snapshotAfterStarted = now();
-            const current = snapshotXml();
-            snapshotAfterMs = now() - snapshotAfterStarted;
-            demand(doc.FullName === path && sameLive(current, baseline), "WPS_NATIVE_DOCUMENT_CHANGED");
+          if(editGuard)demand(doc.FullName===path&&unchanged(),"WPS_NATIVE_DOCUMENT_CHANGED");
+          // Packet writes need actual before/after snapshots even with edit events.
+          // Establish ownership before honoring cancellation or scheduling errors:
+          // a direct-format edit may arrive without an event in the same turn.
+          if(baseline!==null){
+            const snapshotAfterStarted=now();
+            const current=snapshotXml();
+            snapshotAfterMs=now()-snapshotAfterStarted;
+            demand(doc.FullName===path&&sameLive(current,baseline),"WPS_NATIVE_DOCUMENT_CHANGED");
+            if(packetByRow.size)rebindPendingPackets(current);
           }
+          if(editGuard)editGuard.writing=true;
           safetyCheckMs = now() - recordCheckStarted - snapshotAfterMs;
           ownershipLost = false;
           if (schedulingFailed) {
@@ -3763,6 +4426,62 @@
               writeProofRows = new Set();
               writeProofSkipped = writeProofNative = 0;
             }
+            if(packetEnabled&&(stage==="body_base"||stage==="headings")&&!needsStaging){
+              if(stage==="body_base"){
+                // Complete only already-planned body style
+                // bindings before the fresh snapshot, keeping each binding's op in
+                // final/Undo obligations and skipping its duplicate write visit.
+                for(const batch of batches){
+                  const row=prepared.bodyRows.get(batch.index)?.row;
+                  if(!row||!packetAuthorized.has(row.source_index))continue;
+                  for(const op of batch.ops.filter(op=>op.binding)){
+                    writeOps([op],false);packetPrebound.add(op);
+                  }
+                  const pause=batchBoundary(batch.index);if(pause)await pause;
+                }
+                // After exact existing style bindings, finish
+                // ordinary body paragraph setters before taking font witness.
+                // Keep exceptional dual-zero / preservation rows in old order.
+                if(useWideBodyGroups){
+                  const eligible=batch=>{
+                    const data=prepared.bodyRows.get(batch.index);
+                    return data && packetAuthorized.has(data.row.source_index) && !batch.ops.some(op=>op.indentProof||op.indentCharacterProof) &&
+                      !(data.row.format.FirstLineIndent===0&&data.row.format.CharacterUnitFirstLineIndent===0);
+                  };
+                  for(let i=0;i<batches.length;i++){
+                    const batch=batches[i];if(!eligible(batch))continue;
+                    const group=bodyGroup(doc,batches,i,prepared.bodyRows,useWideBodyGroups);
+                    if(group?.span&&group.items.every(x=>eligible(x.batch))){
+                      writeGroup(group);
+                      for(const item of group.items)for(const op of item.fields)packetPrewrittenParagraphs.add(op);
+                      i+=group.items.length-1;
+                    } else {
+                      const fields=batch.ops.filter(op=>op.group==="paragraph");
+                      writeOps(fields,false);for(const op of fields)packetPrewrittenParagraphs.add(op);
+                    }
+                    const pause=batchBoundary(batch.index);if(pause)await pause;
+                  }
+                  prewroteBodyParagraphs=packetPrewrittenParagraphs.size>0;
+                }
+              }
+              if(stage==='headings'){
+                // Preserve heading stage, bind only its own existing operations and
+                // compile its character package after these bindings are effective.
+                for(const batch of batches){
+                  const row=packetPlanRows.get(batch.index);if(!row||!packetAuthorized.has(row.source_index)||row.protected_attachment_page_break||row.terminal_section_break||batch.ops.some(op=>op.indentProof||op.indentCharacterProof||!op.binding&&op.group!=='paragraph'&&op.group!=='font'))continue;
+                  const p=item(doc.Paragraphs,batch.index),r=p.Range,raw=typeof r.Text==='string'&&r.Text.endsWith('\r')?r.Text.slice(0,-1):null;
+                  if(raw===null||!PACKET_TEXT.test(raw)||raw.length!==row.text_length_utf16||r.Start!==row.range_start||r.End!==row.range_end)continue;
+                  for(const op of batch.ops.filter(op=>op.binding)){writeOps([op],false);packetPrebound.add(op);}
+                  const paragraphOps=batch.ops.filter(op=>op.group==='paragraph');writeOps(paragraphOps,false);for(const op of paragraphOps)packetPrewrittenParagraphs.add(op);
+                  headingPacketRows.set(batch.index,{row,raw});
+                  const pause=batchBoundary(batch.index);if(pause)await pause;
+                }
+              }
+              if((stage==="body_base"&&prewroteBodyParagraphs)||(stage==="headings"&&headingPacketRows.size)){
+                try {await prepareWholePackets(snapshotXml(),batches,stage==="body_base"?stages.body_detail:[],stage);}
+                catch(error){if(error instanceof NativeIssue||ownershipLost)throw error;packetByRow.clear();packetReject("compiler");}
+              }
+            }
             try {
               let nextGroup = 0;
               for (let i = 0; i < batches.length; i++) {
@@ -3772,7 +4491,8 @@
                   // Without a planned mutation no UndoRecord is opened. Skip
                   // the setter pass only; all final properties are still read.
                   if (!knownMutation) continue;
-                  const group = stage === "body_base" && i >= nextGroup && bodyGroup(doc, batches, i, prepared.bodyRows, useWideBodyGroups);
+                  if((stage==="body_base"||stage==="headings")&&applyWholePacket(batch.index)){const pending=batchBoundary(batch.index);if(pending)await pending;continue;}
+                  const group = stage === "body_base" && !prewroteBodyParagraphs && i >= nextGroup && bodyGroup(doc, batches, i, prepared.bodyRows, useWideBodyGroups);
                   // A failed broad probe falls back once for the whole candidate.
                   // Do not retry every overlapping suffix on a limited bridge.
                   if (group) nextGroup = i + group.items.length;
@@ -3834,6 +4554,7 @@
               }
             } finally {
               writeProof = null;
+              packetByRow.clear();packetStylesShape=null;packetResumedRows=null;
               writeProofRows.clear();
             }
             completeStage(stage,before,stages[stage].length,stageStarted,
@@ -3898,6 +4619,12 @@
         });
         for (const sample of refreshTrace) note("paragraph_refresh_completed", sample);
       }
+      if(packetEnabled){
+        note("native_packet_summary",{packet_count:packetStats.calls, packet_changed_property_count:packetStats.changedFields,
+          packet_eligible_count:packetStats.eligible, paragraph_count:packetStats.considered});
+        for(const [reason,count] of Object.entries(packetStats.fallback))
+          note("native_packet_fallback",{reason,paragraph_count:count});
+      }
       if (animated || traceCount) note("paragraph_refresh_completed", {
         stage: "paragraph_refresh_summary", write_mode: "paragraph_batch",
         paragraph_count: animated ? animationTotals.paragraph_count : progressTotal,
@@ -3931,6 +4658,7 @@
       // dual-zero pairs already authorized by the Engine, inside our Undo.
       const styleIndentResets = ops.filter(op => op.styleIndentReset);
       if (attempted && styleIndentResets.length) {
+        for(const op of styleIndentResets)packetPrewrittenParagraphs.delete(op);
         writeOps(styleIndentResets, false);
         for (const op of styleIndentResets) verifyField(op, "value");
       }
@@ -3940,6 +4668,76 @@
       if (sharedAlignmentSettled) {
         writeOps(ops.filter(op => op.key === "Alignment" && Number.isSafeInteger(op.visibleParagraph) &&
           describe(op, "order")?.property_origin === "native_paragraph"), false);
+      }
+      // 30321 cannot always materialize a child style's explicit zero
+      // over an untouched nonzero parent using live scalar setters. Recover
+      // only the actual remaining conflicts, without touching the parent or
+      // a real paragraph. The same style's own detached paragraph bag is
+      // the measured write interface; unknown builds retain the old checks.
+      if(attempted&&recordOpen&&plan.scope_mode==="whole"){
+        let exactBuild;
+        for(const [index,def] of plan.styles.entries()){
+          const pairs=[["before","LineUnitBefore","SpaceBefore"],["after","LineUnitAfter","SpaceAfter"]]
+            .filter(([,line,point])=>def.format?.[line]===0&&def.format?.[point]===0);
+          if(!pairs.length)continue;
+          const resolve=()=>resolveStyle(doc,def.style_id,def.name).style;
+          const style=resolve(), source=style.ParagraphFormat;
+          const pending=pairs.filter(([,line,point])=>[line,point].some(key=>{
+            const value=source[key];return validValue(key,value)&&value>0;
+          }));
+          if(!pending.length)continue;
+          if(exactBuild===undefined){
+            try{exactBuild=doc.Application?.Build==="12.1.0.30321";}catch(_){exactBuild=false;}
+          }
+          if(!exactBuild)break;
+          const fields=ops.filter(op=>op.group==="paragraph"&&describe(op,"order")?.style_index===index);
+          if(!fields.length)continue;
+          const keys=pending.flatMap(([,line,point])=>[line,point]), sides=pending.map(([side])=>side);
+          const wanted=keys.map(key=>fields.filter(op=>op.key===key));
+          const loc={property_origin:"native_style",style_index:index,property_group:"paragraph",
+            property_name:"ParagraphFormat",property_action:"style_zero_spacing_duplicate"};
+          demand(wanted.every(matches=>matches.length===1)&&ownsRecord()&&doc.FullName===path&&
+            (!editGuard||unchanged()),"WPS_NATIVE_PROPERTY_UNAVAILABLE",loc);
+          const zeroOps=wanted.map(matches=>matches[0]);
+          // Even a failing whole-object dispatch may invalidate the old bag.
+          // Retain original/expected values but use current owner for Undo.
+          for(const op of fields)op.read=()=>resolve().ParagraphFormat[op.key];
+          cancelIfRequested();
+          const nativeBefore=fields.map(op=>source[op.key]), beforeXml=snapshotXml(), savedBefore=on(doc.Saved);
+          const beforeState=styleZeroSpacingState(beforeXml,def.name,sides);
+          // A contradictory native/XML witness is not evidence for this repair.
+          if(beforeState.zeroSides.length)continue;
+          let duplicate;
+          try{duplicate=source.Duplicate;}catch(_){fail("WPS_NATIVE_PROPERTY_UNAVAILABLE",loc);}
+          demand(duplicate&&typeof duplicate==="object","WPS_NATIVE_PROPERTY_UNAVAILABLE",loc);
+          demand(duplicate!==source&&duplicate.Application?.ActiveDocument?.FullName===path&&ownsRecord(),
+            "WPS_NATIVE_PRESERVATION_MISMATCH",loc);
+          // Journal before touching the clone: a broken implementation could
+          // alias the live source or throw after dispatch. Never retry it.
+          undo.push(...zeroOps);
+          try{
+            for(const key of keys)duplicate[key]=0;
+          }catch(_){fail("WPS_NATIVE_HOST_FAILURE",loc);}
+          const afterDetached=snapshotXml(), fresh=resolve().ParagraphFormat;
+          demand(ownsRecord()&&doc.FullName===path&&(!editGuard||unchanged())&&
+            on(doc.Saved)===savedBefore&&afterDetached===beforeXml&&
+            fields.every((op,i)=>op.same(fresh[op.key],nativeBefore[i])),
+            "WPS_NATIVE_PRESERVATION_MISMATCH",loc);
+          demand(zeroOps.every(op=>op.same(duplicate[op.key],op.value)),
+            "WPS_NATIVE_READBACK_MISMATCH",loc);
+          cancelIfRequested();
+          try{resolve().ParagraphFormat=duplicate;}catch(_){fail("WPS_NATIVE_HOST_FAILURE",loc);}
+          writes++;
+          const applied=resolve().ParagraphFormat, actualXml=snapshotXml();
+          const observed=styleZeroSpacingState(actualXml,def.name,sides);
+          demand(ownsRecord()&&doc.FullName===path&&(!editGuard||unchanged())&&
+            observed.packageShape===beforeState.packageShape,
+            "WPS_NATIVE_PRESERVATION_MISMATCH",loc);
+          demand(observed.zero&&zeroOps.every(op=>op.same(applied[op.key],op.value)),
+            "WPS_NATIVE_READBACK_MISMATCH",loc);
+          styleZeroSpacingReceipts.push({name:def.name,sides,shape:observed.styleShape,loc});
+          note("native_style_zero_spacing_repaired",{...loc,property_op_count:keys.length,change_count:1});
+        }
       }
       if (fontCursor) fontCursor.owner = fontCursor.font = fontCursor.range = null;
       if (editGuard || documentBatch) {
@@ -3962,8 +4760,8 @@
       // WPS may finalize objects or font metadata at EndCustomRecord or its
       // first serialization. Bind the finalized snapshot before yielding.
       if (editGuard) editGuard.writing = false;
-      if (!editGuard || needsStructureCheck || batchProof ||
-          (currentStyleReadback && ops.some(op => op.key === "Underline" && op.writeFontReadback))) ownedXml = snapshotXml();
+      if (!editGuard || needsStructureCheck || batchProof || styleZeroSpacingReceipts.length ||
+          (currentStyleReadback && ops.some(op => op.packetWritten || op.key === "Underline" && op.writeFontReadback))) ownedXml = snapshotXml();
       if (!editGuard && recordWasOpened) {
         const next = snapshotXml();
         if (!sameLive(next, ownedXml)) {
@@ -3974,6 +4772,11 @@
           ownedXml = next;
         }
       }
+      for(const receipt of styleZeroSpacingReceipts){
+        const state=styleZeroSpacingState(ownedXml,receipt.name,receipt.sides);
+        demand(state.zero&&state.styleShape===receipt.shape,"WPS_NATIVE_PRESERVATION_MISMATCH",receipt.loc);
+      }
+      if(packetCommittedRows.size)verifyPacketPreservation(ownedXml);
       if (needsStructureCheck) {
         const structureStarted = now();
         phase = "verify_structure";
@@ -3982,14 +4785,52 @@
         } : {});
         ownershipLost = true;
         let verified, verifyError;
-        try { verified = await verifyStructure({ wordOpenXml: ownedXml }); }
+        const literalRows=new Map(),literalOps=new Map();
+        let literalUnits=0;
+        // Conservative UTF-16 budget; JSON escaping cannot exceed six bytes
+        // per code unit. Leave ample room for the 16 MiB HTTP body and ref.
+        if(packetEnabled&&measuredLiteralFontOptions(doc)){
+          for(const op of ops){
+            if(!op.packetWritten||op.packetChanged||!packetLiteralKeys.has(op.key)||!op.packetParaId)continue;
+            const witness=op.packetFontWitness||op.writeFontReadback;if(!witness)continue;
+            let row=literalRows.get(witness.row.index);
+            if(!row){
+              row={source_index:witness.row.index,host_paragraph_index:op.visibleParagraph,para_id:op.packetParaId,text:witness.row.text,checks:[]};
+              const rowUnits=JSON.stringify(row).length+2;
+              if(literalRows.size>=2048||literalUnits+rowUnits>2*1024*1024)break;
+              literalUnits+=rowUnits;literalRows.set(witness.row.index,row);
+            }
+            const id=literalOps.size;
+            const request={id,start:witness.start-witness.row.start,end:witness.end-witness.row.start,key:op.key,expected:op.value};
+            const units=JSON.stringify(request).length+1;
+            if(id>=100000||literalUnits+units>2*1024*1024)break;
+            literalUnits+=units;literalOps.set(id,op);row.checks.push(request);
+          }
+        }
+        try { verified = await verifyStructure({ wordOpenXml: ownedXml,...(literalRows.size?{
+          packetLiteralRows:[...literalRows.values()],
+          ...(currentReadbackBuild==="12.1.0.30321"?{packetEffectiveBuild:currentReadbackBuild}:{})
+        }:{}) }); }
         catch (e) { verifyError = e; }
         await check("before_commit", false);
         demand(doc.FullName === path && (editGuard ? unchanged() : sameLive(snapshotXml(), ownedXml)),
           "WPS_NATIVE_DOCUMENT_CHANGED");
         ownershipLost = false;
         if (verifyError) throw verifyError;
-        demand(verified === true, "WPS_NATIVE_PRESERVATION_MISMATCH");
+        demand(verified===true || (literalRows.size>0&&verified?.verified===true), "WPS_NATIVE_PRESERVATION_MISMATCH");
+        if(literalRows.size&&verified?.packetLiteralValues&&typeof verified.packetLiteralValues==="object"&&
+            !Array.isArray(verified.packetLiteralValues)&&measuredLiteralFontOptions(doc)){
+          // A new actual snapshot, independently verified by the server. A guard
+          // event alone cannot establish equality after an asynchronous wait.
+          ownershipLost=true;
+          demand(sameLive(snapshotXml(),ownedXml),"WPS_NATIVE_DOCUMENT_CHANGED");
+          ownershipLost=false;
+          packetLiteralXml=ownedXml;
+          for(const [id,value] of Object.entries(verified.packetLiteralValues)){
+            if(!/^(0|[1-9]\d*)$/.test(id))continue;
+            const op=literalOps.get(Number(id));if(op&&validValue(op.key,value))packetLiteralValues.set(op,value);
+          }
+        }
         note("structure_passed", { total_duration_ms: now() - structureStarted });
       }
       if (!saveToDisk) {
@@ -4105,10 +4946,32 @@
               if (op.set && !op.same(op.read(), op.original)) op.set(op.original);
             } catch (_) { rollback.rollback_setter_failed = true; }
           }
-          const restored = rollbackXml();
-          rollback.rollback_snapshot_matches = sameLive(restored, originalXml);
-          rollback.rollback_saved_matches = on(doc.Saved) === initiallySaved;
+          // Native grid origins are independent of serialized XML and may
+          // stay stale after Undo. Observe them before the first restored
+          // export and again after the ordinary property getters.
+          rollback.rollback_snapshot_matches = false;
+          rollback.rollback_saved_matches = false;
+          rollback.rollback_saved_state_stable = false;
           rollback.rollback_property_readback_matches = false;
+          rollback.rollback_standard_property_readback_matches = false;
+          const savedImmediately = doc.Saved;
+          const sampleGrid = () => {
+            if (!textGrid) return;
+            let result;
+            try { result=textGrid.verifyOriginal(); }
+            catch (_) { result={drawingFailure:"unavailable",textFailure:"unavailable"}; }
+            const drawOK=result.drawingFailure===null, textOK=result.textFailure===null;
+            rollback.rollback_drawing_grid_readback_matches =
+              rollback.rollback_drawing_grid_readback_matches!==false&&drawOK;
+            rollback.rollback_text_grid_readback_matches =
+              rollback.rollback_text_grid_readback_matches!==false&&textOK;
+            if (!drawOK&&!rollback.rollback_drawing_grid_failed_property)
+              rollback.rollback_drawing_grid_failed_property=result.drawingFailure;
+            if (!textOK&&!rollback.rollback_text_grid_failed_property)
+              rollback.rollback_text_grid_failed_property=result.textFailure;
+          };
+          sampleGrid();
+          const restored = rollbackXml();
           // Only narrow a clean user cancellation after byte-identical restoration.
           // A paragraph binding may affect every inherited field in that row.
           // Shared style setters, host failures and equivalent-only XML need the full check.
@@ -4124,13 +4987,32 @@
           if (rollbackFontCursor) rollbackFontCursor.owner = rollbackFontCursor.font = rollbackFontCursor.range = null;
           const verifyStart = now();
           initialProtected = originalProtected;
-          try { verify("original", selected); }
-          finally { timing.safety_check_ms = now() - verifyStart; }
-          rollback.rollback_property_readback_matches = true;
-          // Undo can leave WPS marked dirty after restoring every byte and property.
-          // Do not set Saved (which could hide pre-existing user edits) or block live-only work on this flag.
-          demand(!rollback.rollback_setter_failed && rollback.rollback_snapshot_matches &&
-            (!saveToDisk || rollback.rollback_saved_matches),
+          try {
+            try {
+              verify("original", selected);
+              rollback.rollback_standard_property_readback_matches = true;
+            } catch (_) { /* Collect the final snapshot; the failed proof stays false. */ }
+            demand(doc.FullName===path&&(!editGuard||!editGuard.changed), "WPS_NATIVE_DOCUMENT_CHANGED");
+            sampleGrid();
+          } finally { timing.safety_check_ms = now() - verifyStart; }
+          // A verification getter may itself materialize package metadata.
+          // Do not report the earlier pre-getter snapshot as the final state.
+          const finalized = rollbackXml();
+          const savedFinally = doc.Saved;
+          const validSaved = value=>on(value)||off(value);
+          rollback.rollback_snapshot_matches = sameLive(restored,originalXml)&&
+            sameLive(finalized,originalXml)&&sameLive(restored,finalized);
+          rollback.rollback_saved_state_stable = validSaved(savedImmediately)&&validSaved(savedFinally)&&
+            on(savedImmediately)===on(savedFinally);
+          rollback.rollback_saved_matches = rollback.rollback_saved_state_stable&&on(savedFinally)===initiallySaved;
+          rollback.rollback_property_readback_matches = rollback.rollback_standard_property_readback_matches&&
+            (!textGrid||rollback.rollback_drawing_grid_readback_matches===true&&rollback.rollback_text_grid_readback_matches===true);
+          // Keep the specifically observed live-only dirty warning: Undo can
+          // leave a previously clean document consistently dirty. Never hide
+          // a prior dirty edit, an unavailable flag, or a new getter change.
+          const stableLiveDirty = !saveToDisk&&initiallySaved&&rollback.rollback_saved_state_stable&&off(savedFinally);
+          demand(!rollback.rollback_setter_failed&&rollback.rollback_snapshot_matches&&
+            rollback.rollback_property_readback_matches&&(rollback.rollback_saved_matches||stableLiveDirty),
             "WPS_NATIVE_ROLLBACK_FAILED");
           await check("after_rollback", true);
           note("rollback_passed", { ...rollback, ...timing, total_duration_ms: now() - rollbackStart });
@@ -4162,8 +5044,8 @@
       }
     }
   }
-  const formatter = Object.freeze({ version: "58", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
-    supportsParagraphYield: true, capturePhysicalRows, capturePartialPhysicalRows, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
+  const formatter = Object.freeze({ version: "59", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
+    supportsFontPackets: true, supportsMixedUnderlinePackets: true, supportsParagraphYield: true, capturePhysicalRows, capturePartialPhysicalRows, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
   const script = window.document?.currentScript;
   if (typeof script?.docxToolRegisterFormatter === "function") script.docxToolRegisterFormatter(formatter);
   else window.DocxToolNativeFormatter = formatter;

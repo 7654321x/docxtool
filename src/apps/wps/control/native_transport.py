@@ -21,7 +21,7 @@ PREVIEW_SNAPSHOT_ROUTES = frozenset(("/v1/recognize/snapshot-start", "/v1/recogn
 NATIVE_ROUTE_PREFIX = "/v1/format/native/"
 NATIVE_ROUTES = frozenset(NATIVE_ROUTE_PREFIX + action for action in (
     "snapshot-start", "snapshot-chunk", "prepare", "verify-start", "verify-chunk", "verify-finish",
-    "start-commit", "finish",
+    "start-commit", "finish", "packet-start", "packet-chunk", "packet-finish", "packet-abort",
 ))
 _MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 _MAX_CHUNK_BYTES = 2 * 1024 * 1024
@@ -120,10 +120,11 @@ def _validate_host(application, body, request_id, *, state):
     return generation
 
 
-def _snapshot_ref(application, body, request_id, generation):
+def _snapshot_ref(application, body, request_id, generation, *, packet=False):
     snapshot = application._native_snapshots.get(request_id)
     if (snapshot is None or snapshot.request_id != request_id or snapshot.generation != generation
-            or snapshot.token != body.get("snapshot_id")):
+            or snapshot.token != body.get("snapshot_id")
+            or (getattr(snapshot, "packet_binding", None) is not None) != packet):
         raise DocumentTransactionError("WPS_NATIVE_SNAPSHOT_NOT_FOUND")
     return snapshot
 

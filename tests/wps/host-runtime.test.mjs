@@ -3443,3 +3443,100 @@ test("a fresh Ribbon request uses the current document without a previous-run pr
   assert.equal(prepare.body.recovery_confirmed,undefined);
   assert.equal(confirmations,0);
 });
+
+for (const scenario of ["old-server","old-formatter","accepted","wrong-digest","chunk-failed"]) test(`packet compiler negotiation, identity and cleanup: ${scenario}`,async()=>{
+  const calls=[], digest=value=>createHash("sha256").update(value,"utf8").digest("hex");
+  const sourceXml="<snapshot>source</snapshot>",stageXml="<snapshot>stage</snapshot>",templateXml="<template>mark-free</template>";
+  const rows=[{source_index:0,host_paragraph_index:1,para_id:"12345678",text:"sample",spans:[{start:0,end:6,change:{Color:0}}]}];
+  let originalRef,packetRef,envelope;
+  const h=makeHostHarness({
+    routeOverride:async({path,body})=>{
+      if(!path.startsWith("/v1/format/native/"))return null;
+      const action=path.split("/").at(-1);calls.push(action);
+      const reply=data=>({payload:{ok:true,data}});
+      if(action==="snapshot-start"){originalRef={document_identity:body.document_identity,document_revision:body.document_revision,host_generation:body.host_generation};return reply({snapshot_id:"original",received_chunks:1});}
+      if(action==="prepare"){
+        assert.equal(body.font_packets,true);
+        return reply({operation_id:"operation",paragraph_count:1,plan:originalRef,...(scenario==="old-server"?{}:{font_packets:true,font_packet_rows:[0]})});
+      }
+      if(action==="packet-start"){
+        assert.equal(body.operation_id,"operation");
+        for(const k of Object.keys(originalRef))assert.equal(body[k],originalRef[k],k);
+        assert.equal(body.stage,"body_base");assert.equal(body.stage_revision,digest(stageXml));
+        envelope=JSON.parse(body.first_chunk);
+        assert.equal(body.envelope_revision,digest(body.first_chunk));
+        assert.deepEqual(envelope,{snapshot_xml:stageXml,template_xml:templateXml,rows});
+        packetRef=body;
+        return reply({snapshot_id:"packet",received_chunks:scenario==="chunk-failed"?0:1});
+      }
+      if(action==="packet-chunk")throw new Error("mock packet chunk disconnected");
+      if(action==="packet-finish"){
+        assert.equal(body.snapshot_id,"packet");assert.equal(body.chunk_count,1);
+        assert.equal(body.stage_revision,packetRef.stage_revision);assert.equal(body.envelope_revision,packetRef.envelope_revision);
+        return reply({stage:"body_base",stage_revision:scenario==="wrong-digest"?"not-the-stage":body.stage_revision,
+          envelope_revision:body.envelope_revision,fragments:[{index:0,host_paragraph_index:1,para_id:"12345678",xml:"<actual-packet/>"}]});
+      }
+      if(action==="packet-abort"){
+        assert.equal(body.snapshot_id,"packet");assert.equal(body.stage_revision,packetRef.stage_revision);
+        return reply({discarded:true});
+      }
+      if(action==="finish")return reply({state:"applied"});
+      assert.fail(action);
+    }
+  });
+  h.document.WordOpenXML=sourceXml;
+  h.context.DocxToolNativeFormatter={supportsAsyncBatches:true,supportsStagedBatches:true,supportsParagraphYield:true,
+    supportsDocumentBatch:true,supportsFontPackets:true,supportsMixedUnderlinePackets:scenario!=="old-formatter",async apply({compilePackets,mixedUnderlinePackets}){
+      assert.equal(mixedUnderlinePackets,scenario!=="old-server"&&scenario!=="old-formatter");
+      if(scenario==="old-server")assert.equal(compilePackets,undefined);
+      else if(scenario==="accepted"||scenario==="old-formatter"){
+        const fragments=await compilePackets({wordOpenXml:stageXml,templateXml,rows,stage:"body_base"});
+        assert.equal(fragments[0].xml,"<actual-packet/>");
+      }else await assert.rejects(compilePackets({wordOpenXml:stageXml,templateXml,rows,stage:"body_base"}));
+      return {applied:true,saved:false,paragraph_count:1};
+    }};
+  h.runtime.start();await h.waitForBridgeReady();
+  await h.runtime.runCommand("apply",requestContext("apply","packet-"+scenario));
+  assert.equal(h.runtime.getStateSnapshot().active_request.request_status,"PASS");
+  const expected={ "old-server":["snapshot-start","prepare","finish"],
+    accepted:["snapshot-start","prepare","packet-start","packet-finish","finish"],
+    "old-formatter":["snapshot-start","prepare","packet-start","packet-finish","finish"],
+    "wrong-digest":["snapshot-start","prepare","packet-start","packet-finish","packet-abort","finish"],
+    "chunk-failed":["snapshot-start","prepare","packet-start","packet-chunk","packet-abort","finish"]};
+  assert.deepEqual(calls,expected[scenario]);
+});
+
+for(const match of [true,false])for(const build of [undefined,"12.1.0.30321","12.1.0.99999"])test(`packet literal proof uses the existing post-write snapshot receipt (match=${match}, build=${build})`,async()=>{
+  const source="<snapshot>source</snapshot>",actual="<snapshot>post</snapshot>",calls=[];
+  const digest=value=>createHash("sha256").update(value,"utf8").digest("hex");
+  const rows=[{source_index:0,host_paragraph_index:0,para_id:"12345678",text:"sample",checks:[{id:0,start:0,end:6,key:"Bold",expected:false}]}];
+  let originalRef;
+  const h=makeHostHarness({routeOverride:async({path,body})=>{
+    if(!path.startsWith("/v1/format/native/"))return null;
+    const action=path.split("/").at(-1);calls.push(action);
+    const reply=data=>({payload:{ok:true,data}});
+    if(action==="snapshot-start"){originalRef={document_identity:body.document_identity,document_revision:body.document_revision,host_generation:body.host_generation};return reply({snapshot_id:"source",received_chunks:1});}
+    if(action==="prepare")return reply({operation_id:"op",plan:originalRef,font_packets:true,font_packet_rows:[0],paragraph_count:1});
+    if(action==="verify-start"){assert.equal(body.first_chunk,actual);assert.equal(body.proposed_revision,digest(actual));return reply({snapshot_id:"actual",received_chunks:1});}
+    if(action==="verify-finish"){
+      assert.deepEqual(body.packet_literal_rows,rows);
+      assert.equal(body.packet_literal_font_options,true);
+      assert.equal(body.packet_effective_build,build==="12.1.0.30321"?build:undefined);
+      return reply({verified:true,revision:match?digest(actual):"bad",packet_literal_values:{"0":false}});
+    }
+    if(action==="finish")return reply({state:"applied"});
+    assert.fail(action);
+  }});
+  h.document.WordOpenXML=source;
+  h.context.DocxToolNativeFormatter={supportsAsyncBatches:true,supportsStagedBatches:true,supportsParagraphYield:true,
+    supportsDocumentBatch:true,supportsFontPackets:true,async apply({document,verifyStructure}){
+      document.WordOpenXML=actual;
+      const proof=await verifyStructure({wordOpenXml:actual,packetLiteralRows:rows,packetEffectiveBuild:build});
+      if(match){assert.equal(proof.verified,true);assert.equal(proof.packetLiteralValues["0"],false);}
+      else assert.equal(proof,false);
+      return {applied:true,saved:false,paragraph_count:1};
+    }};
+  h.runtime.start();await h.waitForBridgeReady();
+  await h.runtime.runCommand("apply",requestContext("apply","literal-"+match));
+  assert.deepEqual(calls,["snapshot-start","prepare","verify-start","verify-finish","finish"]);
+});

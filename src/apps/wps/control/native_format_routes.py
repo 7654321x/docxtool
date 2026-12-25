@@ -32,6 +32,9 @@ def dispatch_native_format(application, path, body, request_id):
         operation_id = str(body.get("operation_id", ""))
         application._require_apply_operation(request_id, operation_id, command="apply")
         pending = application._authorized_requests[request_id]
+        if action in {"packet-start", "packet-chunk", "packet-finish", "packet-abort"}:
+            from .native_packet_routes import packet_request
+            return packet_request(application, pending, body, request_id, generation, operation_id, action)
         expected = pending["native_structure_expectation"]
         needs_structure = expected.requires_structure
         if action in {"verify-start", "verify-chunk", "verify-finish"}:
@@ -68,6 +71,9 @@ def dispatch_native_format(application, path, body, request_id):
                 pending["native_verified_revision"] != body.get("proposed_revision")
             ):
                 raise DocumentTransactionError("WPS_NATIVE_PLAN_SECTION_STRUCTURE_UNSUPPORTED")
+            packet = application._native_snapshots.get(request_id)
+            if getattr(packet, "packet_binding", None) is not None:
+                discard_native_snapshot(application, request_id)
             state = application.transactions.finish_native(
                 operation_id, request_id=request_id, outcome=body.get("outcome"),
                 save_called=body.get("save_called"), verified=body.get("verified") is True,
@@ -77,7 +83,8 @@ def dispatch_native_format(application, path, body, request_id):
             pending.pop("preflight_watch", None)
             pending.pop("preflight_sequence", None)
             if retry and state == "rolled_back":
-                for key in ("operation_id", "native_structure_expectation", "native_verified_revision"):
+                for key in ("operation_id", "native_structure_expectation", "native_verified_revision", "native_packet_authority",
+                            "native_packet_compiled_rows", "native_packet_compiled_changes"):
                     pending.pop(key, None)
                 pending.update(state="authorized", native_retry_source=(operation.source_path, operation.document_identity))
             log_event("INFO" if outcome in ("applied", "committed") else "WARNING", "transaction",
@@ -110,6 +117,9 @@ def _verify_page_boxes(application, pending, body, request_id, generation, opera
         if (not isinstance(proposed, str) or not _SHA256.fullmatch(proposed)
                 or (expected.page_boxes and proposed == original_revision)):
             raise DocumentTransactionError("WPS_NATIVE_SNAPSHOT_REVISION_MISMATCH")
+        packet = application._native_snapshots.get(request_id)
+        if getattr(packet, "packet_binding", None) is not None:
+            discard_native_snapshot(application, request_id)
         if request_id in application._native_snapshots:
             raise DocumentTransactionError("WPS_NATIVE_SNAPSHOT_ALREADY_STARTED")
         snapshot = NativeSnapshot(request_id, source_path, generation, identity, proposed, operation.source_sha256)
@@ -123,7 +133,8 @@ def _verify_page_boxes(application, pending, body, request_id, generation, opera
         context = {"request_id": request_id, "operation_id_short": operation_id[:12], "stage": "verify_structure",
                    "raw_length": snapshot.byte_count, "chunk_count": snapshot.chunk_count}
         log_event("DEBUG", "format", "native.verify.started", "开始核验 WPS 应用后快照的网格、页脚和受保护部件", context)
-        proposed = Document(BytesIO(flat_opc_to_docx(snapshot.read_verified(body.get("chunk_count")))))
+        verified_data = snapshot.read_verified(body.get("chunk_count"))
+        proposed = Document(BytesIO(flat_opc_to_docx(verified_data)))
         original_bytes = operation.snapshot_path.read_bytes()
         if sha256(original_bytes).hexdigest() != operation.snapshot_sha256:
             raise DocumentTransactionError("WPS_TRANSACTION_RECOVERY_REQUIRED")
@@ -148,11 +159,34 @@ def _verify_page_boxes(application, pending, body, request_id, generation, opera
             verify_native_structure(original_bytes, proposed, expected, observe=observe)
         except NativeTitleBlankProjectionError as exc:
             raise DocumentTransactionError(exc.code) from exc
+        literal_values = None
+        if "packet_literal_rows" in body:
+            from .native_font_packets import PacketInputError
+            from .native_packet_literal import verify_packet_literals
+
+            authority = pending.get("native_packet_authority")
+            compiled = pending.get("native_packet_compiled_rows", set())
+            rows = body["packet_literal_rows"]
+            if not authority or not isinstance(rows, list) or any(
+                not isinstance(row, dict) or type(row.get("source_index")) is not int
+                or row["source_index"] not in compiled for row in rows
+            ):
+                raise DocumentTransactionError("WPS_NATIVE_PACKET_NOT_AUTHORIZED")
+            try:
+                literal_values = verify_packet_literals(
+                    verified_data, rows, authority,
+                    literal_font_options=body.get("packet_literal_font_options") is True,
+                    effective_build=body.get("packet_effective_build"),
+                    packet_changes=pending.get("native_packet_compiled_changes"),
+                )
+            except (PacketInputError, UnicodeError, RecursionError) as exc:
+                raise DocumentTransactionError("WPS_NATIVE_PACKET_INVALID") from exc
         pending["native_verified_revision"] = snapshot.revision
         log_event("INFO", "format", "native.verify.completed", "页脚与受保护部件核验通过，尚未调用保存", {
             **context, "duration_ms": int((monotonic() - started) * 1000),
         })
-        return {"verified": True, "revision": snapshot.revision}
+        return {"verified": True, "revision": snapshot.revision,
+                **({"packet_literal_values": literal_values} if literal_values is not None else {})}
     except Exception as exc:
         log_event("ERROR", "format", "native.verify.failed", "应用后快照核验未通过；请核对失败阶段和原包保护项", {
             **context, "duration_ms": int((monotonic() - started) * 1000),
@@ -209,6 +243,13 @@ def _prepare(application, body, request_id):
     with TemporaryDirectory(prefix="wps-native-format-") as workspace:
         source = Path(workspace) / "snapshot.docx"
         conversion_started = monotonic()
+        packet_source_ids = None
+        if body.get("font_packets") is True:
+            from .native_font_packets import PacketInputError, source_packet_ids
+            try:
+                packet_source_ids = source_packet_ids(data)
+            except PacketInputError:
+                pass  # Optional optimization; continue the existing native planner.
         source.write_bytes(flat_opc_to_docx(data))
         flat_opc_ms = round((monotonic() - conversion_started) * 1000, 1)
         del data
@@ -257,6 +298,10 @@ def _prepare(application, body, request_id):
                           "native.prepare.default_language", "已核对东亚排版语言的来源及处理方式",
                           {"request_id": request_id, "stage": "prepare", "property_action": locale_state})
             structure_expectation = freeze_native_structure(plan, preservation_records=preservation)
+            packet_authority = None
+            if packet_source_ids is not None:
+                from .native_font_packets import freeze_authority
+                packet_authority = freeze_authority(plan, packet_source_ids)
             retained = structure_expectation.retained_rows
             if retained:
                 log_event("WARNING", "format", "native.prepare.inline_anchors",
@@ -339,6 +384,8 @@ def _prepare(application, body, request_id):
                 application._bind_apply_operation(request_id, operation.operation_id)
                 application._authorized_requests[request_id]["native_in_place"] = True
                 application._authorized_requests[request_id]["native_structure_expectation"] = structure_expectation
+                if packet_authority:
+                    application._authorized_requests[request_id]["native_packet_authority"] = packet_authority
             except Exception:
                 application.transactions.finish_native(
                     operation.operation_id, request_id=request_id,
@@ -355,6 +402,7 @@ def _prepare(application, body, request_id):
     })
     return {
         "operation_id": operation.operation_id, "state": operation.state, "plan": plan,
+        **({"font_packets": True, "font_packet_rows": sorted(packet_authority)} if packet_authority else {}),
         "native_log_batch_limit": NATIVE_LOG_BATCH_LIMIT,
         "planned_paragraph_count": len(plan["paragraphs"]),
         "east_asia_language_state": locale_state,

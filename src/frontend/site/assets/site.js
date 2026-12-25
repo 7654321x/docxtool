@@ -1,6 +1,6 @@
 /* Shared navigation and data helpers. */
 (function () {
-  const FRONTEND_ASSET_VERSION='ce2d64e3a71221d3';
+  const FRONTEND_ASSET_VERSION='4c34b9b291630f23';
   function versionedAssetUrl(url){
     const separator=String(url).includes('?')?'&':'?';
     return `${url}${separator}v=${encodeURIComponent(FRONTEND_ASSET_VERSION)}`;

@@ -4106,13 +4106,19 @@ function directFixtureDom() {
   const w=(...args)=>element(wp,...args), p=(...args)=>element(pkg,...args);
   return class {
     parseFromString(xml) {
-      const {rows,paragraphProps,styleProps}=JSON.parse(xml);
+      const {rows,paragraphProps,styleProps,paraIds,runMeta}=JSON.parse(xml);
       const props=spec=>w("pPr",(spec??[]).map(([name,attrs])=>w(name,[],attrs??{})));
       const paragraphs=rows.map((row,i)=>
         w("p",[...(paragraphProps?.[i]?[props(paragraphProps[i])]:[]),...row.map(([letter,size,rgb,underline,slots])=>
           w("r",[w("rPr",[w("sz",[],"val",String(size*2)), ...(rgb ? [w("color",[],rgb)] : []),
-            ...(underline ? [w("u",[],underline)] : []), ...(slots ? [w("rFonts",[],slots)] : [])]),
+            ...(underline ? [w("u",[],underline)] : []), ...(slots ? [w("rFonts",[],slots)] : []), ...(runMeta?.[i]?[w("lang",[],{val:runMeta[i]})]:[])]),
             {...w("t",[{nodeType:3,nodeValue:letter}]),textContent:letter}]))]));
+      for(let i=0;i<paragraphs.length;i++)if(paraIds?.[i]){
+        const node=paragraphs[i],ns="http://schemas.microsoft.com/office/word/2010/wordml";
+        const previous=node.getAttributeNS;
+        node.attributes.push({namespaceURI:ns,localName:"paraId",value:paraIds[i]});
+        node.getAttributeNS=(uri,key)=>uri===ns&&key==="paraId"?paraIds[i]:previous(uri,key);
+      }
       return {documentElement:p("package",[
         p("part",[p("xmlData",[w("document",[w("body",paragraphs)])])],"name","/word/document.xml"),
         p("part",[p("xmlData",[w("styles",styleProps?[w("style",[props(styleProps)],{type:"paragraph",styleId:"Normal",default:"1"})]:[])])],"name","/word/styles.xml")])};
@@ -5043,3 +5049,719 @@ for(const slot of ["NameAscii","NameFarEast","NameOther"])
     assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
     assert.equal(f.doc.WordOpenXML,init);
   });
+
+for(const mode of ["packet-success","internal-goback","ordinary-bookmark","partial-authority","stale-receipt","compile-inactive","cancel-during-compile","edit-during-compile","host-switch-during-compile","edit-without-event-at-yield","edit-and-cancel-at-yield","edit-and-failed-yield","literal-preserved","literal-mismatch","edit-without-event-at-literal","alter-metadata","alter-final-paraid"]) test(`native whole-row packets preserve ownership: ${mode}`,async()=>{
+  const texts=Array(100).fill("甲"),f=documentFixture(texts,"plain",directFixtureDom());
+  let cancelled=false,compiled=0,inserted=0,dispatched=false,literalCalls=0;
+  const literalMode=["literal-preserved","literal-mismatch","edit-without-event-at-literal"].includes(mode);
+  f.opts.batchFontReadback=true;f.opts.writeFastPath=false;
+  f.doc.Application.Build="12.1.0.30321";
+  f.doc.Application.Options={ApplyFarEastFontsToAscii:true,ConvertHighAnsiToFarEast:true};
+  f.doc.TrackRevisions=0;
+  for(const k of ["Tables","InlineShapes","Lists","Bookmarks","Comments","Fields","Revisions","ContentControls"])f.doc[k]=coll([]);
+  for(let i=0;i<f.paragraphs.length;i++)f.paragraphs[i].ParaID=i+1;
+  if(["internal-goback","ordinary-bookmark"].includes(mode))f.doc.Bookmarks=coll([{Name:mode==="internal-goback"?"_GoBack":"user-bookmark",Range:{Start:0,End:0,Text:""}}]);
+  for(const row of f.body){row.format={Alignment:1};row.runs[0].font={Size:16,Bold:true,...(literalMode?{Color:0}:{})};}
+  for(const font of f.fonts.values()){font.Size=12;font.Bold=literalMode;if(literalMode)font.Color=255;}
+  if(mode==="alter-metadata")f.fonts.get(0).Meta="zh-CN";
+  for(let i=0;i<texts.length;i++)f.fonts.get(i*2).XmlId=(i+1).toString(16).padStart(8,"0").toUpperCase();
+  if(mode==="alter-final-paraid"){
+    const record=f.doc.Application.UndoRecord,finish=record.EndCustomRecord.bind(record);
+    record.EndCustomRecord=()=>{finish();f.fonts.get(0).XmlId="FF00AA00";};
+  }
+
+  if(literalMode)f.body.at(-1).verify_source_layout=true;
+  const range=f.doc.Range.bind(f.doc);
+  f.doc.Range=(start,end)=>{
+    const result=range(start,end);
+    if(!result.Text.includes("\r")){
+      result.WordOpenXML="<mark-free/>";
+      result.InsertXML=xml=>{
+        const spec=JSON.parse(xml);assert.equal(spec.start,start);assert.equal(spec.end,end);
+        for(let at=start;at<end;at++){f.fonts.get(at).Size=16;f.fonts.get(at).Bold=true;if(literalMode)f.fonts.get(at).Color=0;}
+        if(mode==="alter-metadata"&&start===0)f.fonts.get(0).Meta="en-US";
+        inserted++;
+      };
+    }
+    return result;
+  };
+  const xml=()=>JSON.stringify({rows:texts.map((t,i)=>[[t,f.fonts.get(i*2).Size,literalMode?(f.fonts.get(i*2).Color===0?"000000":"FF0000"):null,null,null]]),
+    paragraphProps:f.paragraphs.map(p=>[["jc",{val:String(p.Range.ParagraphFormat.Alignment)}]]),
+    paraIds:texts.map((_,i)=>f.fonts.get(i*2).XmlId),
+    runMeta:texts.map((_,i)=>f.fonts.get(i*2).Meta||null),
+    userEdit:f.model.userEdit||""});
+  Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+  const before=xml(),editGuard={writing:false,changed:false};
+  if(["cancel-during-compile","edit-during-compile","host-switch-during-compile","edit-without-event-at-yield","edit-and-cancel-at-yield","edit-and-failed-yield","edit-without-event-at-literal"].includes(mode)){
+    f.opts.animation={isCancelled:()=>cancelled};
+    f.opts.boundSnapshotXml=before;
+    f.opts.snapshotAccess={editGuard,readSnapshot:xml};
+    f.opts.assertCurrent=({phase})=>!(mode==="host-switch-during-compile"&&dispatched&&phase==="between_batches");
+  }else f.opts.animation=undefined;
+  f.opts.packetAuthorizedRows=Array.from({length:texts.length},(_,i)=>i).filter(i=>mode!=="partial-authority"||i%2===0);
+  if(literalMode)f.opts.verifyStructure=({wordOpenXml,packetLiteralRows,packetEffectiveBuild})=>{
+    assert.equal(packetEffectiveBuild,"12.1.0.30321");
+    assert.equal(wordOpenXml,xml());assert.ok(packetLiteralRows.length>0);
+    const result={};for(const row of packetLiteralRows)for(const check of row.checks){
+      assert.equal(check.key,"Bold");assert.equal(check.expected,true);
+      result[check.id]=mode==="literal-mismatch"?false:true;literalCalls++;
+    }
+    if(mode==="edit-without-event-at-literal")f.fonts.get(2).Size=15;
+    return {verified:true,packetLiteralValues:result};
+  };
+
+  const externalYield=["edit-without-event-at-yield","edit-and-cancel-at-yield","edit-and-failed-yield"].includes(mode);
+  if(externalYield){
+    f.win.performance={now:()=>inserted>0?300:0};
+    f.win.setTimeout=(cb)=>{
+      if(inserted>0){
+        f.fonts.get(2).Size=15;
+        if(mode==="edit-and-cancel-at-yield")cancelled=true;
+        if(mode==="edit-and-failed-yield")throw Error("scheduler failed after unobserved edit");
+      }
+      setImmediate(cb);
+    };
+  }
+  f.opts.compilePackets=mode==="compile-inactive"?undefined:async({rows,stage,wordOpenXml,templateXml})=>{
+    compiled++;dispatched=true;
+    assert.equal(stage,"body_base");assert.equal(wordOpenXml,xml());assert.equal(templateXml,"<mark-free/>");
+    if(mode==="cancel-during-compile")cancelled=true;
+    if(mode==="edit-during-compile"){editGuard.changed=true;f.model.userEdit="unowned";}
+    return rows.map((r,i)=>({index:r.source_index,host_paragraph_index:r.host_paragraph_index,
+      para_id:mode==="stale-receipt"&&i===0?"0000DEAD":r.para_id,
+      xml:JSON.stringify({start:r.host_paragraph_index*2,end:r.host_paragraph_index*2+1})}));
+  };
+  if(mode==="alter-metadata"||mode==="alter-final-paraid"){
+    await assert.rejects(f.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_PRESERVATION_MISMATCH");
+    assert.equal(f.events.filter(e=>e==="undo-ours").length,1);assert.equal(xml(),before);
+  }else if(mode==="cancel-during-compile"){
+    await assert.rejects(f.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_FORMAT_CANCELLED");
+    assert.equal(f.events.filter(e=>e==="undo-ours").length,1);assert.equal(xml(),before);
+  }else if(mode==="edit-during-compile"||mode==="host-switch-during-compile"||externalYield||mode==="edit-without-event-at-literal"){
+    await assert.rejects(f.run(),e=>e.recoveryRequired&&e.nativeEvidence.ownership_lost);
+    assert.equal(f.events.filter(e=>e==="undo-ours").length,0);
+    if(mode==="edit-during-compile")assert.equal(f.model.userEdit,"unowned");
+    if(externalYield||mode==="edit-without-event-at-literal")assert.equal(f.fonts.get(2).Size,15);
+  }else{
+    assert.equal((await f.run()).applied,true);
+    for(const font of f.fonts.values()){assert.equal(font.Size,16);assert.equal(font.Bold,true);if(literalMode)assert.equal(font.Color,0);}
+    assert.equal(f.doc.Undo(1),true);assert.equal(xml(),before);
+  }
+  assert.equal(compiled,mode==="compile-inactive"||mode==="ordinary-bookmark"?0:1,mode);
+  assert.equal(inserted,["packet-success","internal-goback","alter-metadata","alter-final-paraid"].includes(mode)?100:mode==="partial-authority"?50:externalYield?1:literalMode?99:0,mode);
+  if(literalMode)assert.equal(literalCalls,99);
+});
+
+
+// Strict short-document fixture for the real 30321 inherited-zero failure:
+// live scalar 0 setters are ignored, detached own-format assignment works.
+function zeroStyleSpacingFixture(mode="existing"){
+  const W="http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  const P="http://schemas.microsoft.com/office/2006/xmlPackage";
+  const el=(namespaceURI,localName,attrs={},childNodes=[])=>({nodeType:1,namespaceURI,localName,childNodes,
+    attributes:Object.entries(attrs).map(([localName,value])=>({namespaceURI,localName,value})),
+    getAttributeNS:(ns,key)=>ns===namespaceURI&&Object.hasOwn(attrs,key)?attrs[key]:null});
+  const w=(...args)=>el(W,...args), p=(...args)=>el(P,...args);
+  const text=value=>({nodeType:3,nodeValue:JSON.stringify(value)});
+  class Parser{
+    parseFromString(xml){
+      const x=JSON.parse(xml);
+      const style=(id,name,spacing,tab,alignment)=>w("style",{type:"paragraph",styleId:id},[
+        w("name",{val:name}),w("pPr",{},[
+          w("spacing",spacing),w("tabs",{},[w("tab",{pos:tab})]),w("jc",{val:String(alignment)})])]);
+      return {documentElement:p("package",{},[
+        p("part",{name:"/word/document.xml"},[p("xmlData",{},[w("document",{},[w("body",{},[text(x.body)])])])]),
+        p("part",{name:"/word/styles.xml"},[p("xmlData",{},[w("styles",{},[
+          style("1","Normal",{before:"100",after:"200"},"1100",0),
+          ...(x.exists?[style("164","Docxtool Title",x.spacing,x.tab,x.alignment)]:[])])])]),
+        p("part",{name:"/word/footer1.xml"},[p("xmlData",{},[w("ftr",{},[text("dirty-footer")])])])])};
+    }
+  }
+  const f=asyncFixture({texts:["甲乙","丙丁"],parser:Parser}),name="Docxtool Title";
+  const normal=f.styles.get(-1), fields=["LineUnitBefore","SpaceBefore","LineUnitAfter","SpaceAfter"];
+  let values={SpaceBefore:5,LineUnitBefore:0,SpaceAfter:10,LineUnitAfter:0,Alignment:0};
+  let spacing={line:"480",lineRule:"exact"}, tab="1100", assignments=0, clones=0, bag;
+  if(mode==="already-correct"){values.SpaceBefore=values.SpaceAfter=0;spacing={...spacing,before:"0",after:"0"};}
+  const cloneApp=()=>f.doc.Application;
+  function cloneFrom(target){
+    clones++;
+    if(mode==="alias")return bag;
+    if(mode==="opaque-alias")return new Proxy({...target,Application:cloneApp()},{set(o,k,v){o[k]=v;target[k]=v;return true;}});
+    if(mode==="unsupported")return undefined;
+    if(mode==="wrong-owner")return {...target,Application:{ActiveDocument:{FullName:"foreign.docx"}}};
+    return {...target,Application:cloneApp()};
+  }
+  function nativeBag(target){
+    return new Proxy(target,{get(o,k){if(k==="Duplicate")return cloneFrom(o);return o[k];},
+      set(o,k,v){if(!fields.includes(k)||v!==0)o[k]=v;return true;}});
+  }
+  function makeTitle(){
+    const title={NameLocal:name,BuiltIn:0,Type:1,Font:{},BaseStyle:normal};
+    bag=nativeBag(values);
+    Object.defineProperty(title,"ParagraphFormat",{
+      get:()=>bag,
+      set(copy){
+        assignments++;
+        values=Object.fromEntries(Object.keys(values).map(k=>[k,copy[k]]));
+        if(mode!=="wrong-xml"){
+          if(values.SpaceBefore===0&&values.LineUnitBefore===0)spacing={...spacing,before:"0",beforeLines:"0"};
+          if(values.SpaceAfter===0&&values.LineUnitAfter===0)spacing={...spacing,after:"0",afterLines:"0"};
+        }
+        if(mode==="unplanned")tab="9999";
+        bag=nativeBag(values);
+        if(mode==="throw")throw Error("mutated then failed");
+      }
+    });
+    return title;
+  }
+  const isNew=mode==="new", title=makeTitle();
+  f.styles.set(name,title);
+  if(isNew)f.styles.delete(name);
+  const oldAdd=f.doc.Styles.Add;
+  f.doc.Styles.Add=(key,type)=>{
+    if(key!==name)return oldAdd(key,type);
+    f.styles.set(key,title);return title;
+  };
+  f.doc.Application.Build=mode==="unknown"?"12.1.0.30200":"12.1.0.30321";
+  f.doc.Application.ActiveDocument=f.doc;
+  f.opts.plan.styles=[{style_id:"DCT-Title",name,source_exists:!isNew,source_name:isNew?null:name,
+    ...(isNew?{create_native:true}:{}),based_on:"Normal",
+    format:{Alignment:1,...(mode==="partial"?{SpaceAfter:0}:mode==="only-after"?
+      {SpaceAfter:0,LineUnitAfter:0}:Object.fromEntries(fields.map(k=>[k,0])))},
+    font:{},gallery:{}}];
+  Object.assign(f.opts.plan.paragraphs[0],{style_id:"DCT-Title",style_name:name});
+  f.opts.refreshParagraphs=false;f.opts.animation=undefined;f.opts.documentBatch=true;
+  f.opts.batchFontReadback=false;f.opts.writeFastPath=false;
+  Object.defineProperty(f.doc,"WordOpenXML",{get:()=>JSON.stringify({body:f.state(),exists:f.styles.has(name),
+    spacing,tab,alignment:values.Alignment,styleValues:values})});
+  const initial={values:{...values},spacing:{...spacing},tab,object:values,bag};
+  const undo=f.doc.Undo;
+  f.doc.Undo=n=>{const ok=undo(n);Object.assign(initial.object,initial.values);values=initial.object;
+    spacing={...initial.spacing};tab=initial.tab;bag=initial.bag;return ok;};
+  const close=f.doc.Application.UndoRecord.EndCustomRecord;
+  f.doc.Application.UndoRecord.EndCustomRecord=()=>{
+    close();if(mode==="final-zero-lost"&&assignments)delete spacing.afterLines,delete spacing.after;
+  };
+  const notes=[];f.opts.onCheckpoint=e=>notes.push(e);
+  f.opts.plan.document_revision=hash(f.doc.WordOpenXML);
+  return {...f,notes,counts:()=>({assignments,clones}),values:()=>values};
+}
+for(const mode of ["existing","new","only-after","already-correct","unknown","partial","alias","opaque-alias","unsupported",
+  "wrong-owner","throw","unplanned","wrong-xml","final-zero-lost"])
+test("native style zero spacing "+mode,async()=>{
+  const f=zeroStyleSpacingFixture(mode),before=f.doc.WordOpenXML;
+  if(["existing","new","only-after","already-correct"].includes(mode)){
+    assert.ok((await f.run()).applied);
+    assert.equal(f.values().SpaceBefore,mode==="only-after"?5:0);
+    assert.equal(f.values().SpaceAfter,0);
+    assert.equal(f.counts().assignments,mode==="already-correct"?0:1);
+    assert.equal(f.counts().clones,mode==="already-correct"?0:1);
+    assert.equal(f.notes.filter(n=>n.checkpoint==="native_style_zero_spacing_repaired").length,
+      mode==="already-correct"?0:1);
+    assert.ok(f.doc.Undo(1));
+  }else{
+    await assert.rejects(f.run(),e=>e.rolledBack&&!e.recoveryRequired&&
+      /WPS_NATIVE_(READBACK_MISMATCH|PRESERVATION_MISMATCH|HOST_FAILURE|PROPERTY_UNAVAILABLE)/.test(e.message),mode);
+    if(["unknown","partial"].includes(mode))assert.equal(f.counts().clones,0);
+    if(["alias","opaque-alias","unsupported","wrong-owner","unknown","partial"].includes(mode))
+      assert.equal(f.counts().assignments,0);
+  }
+  assert.equal(f.doc.WordOpenXML,before);
+  assert.equal(f.labels.length,1);
+  assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+  assert.equal(f.model.callCount,0);
+});
+
+// Private candidate cases: serialized docGrid/part equality deliberately does
+// not prove hidden native drawing origins or active grid count caches.
+function rollbackGridWitnessFixture({ sourceMode=0, fault="", clean=true, targetMode=1 }={}) {
+  const f=fixture(["ordinary body"]), doc=f.doc, page=f.page, normal=f.styles.get(-1), model=f.model;
+  model.saved=clean;
+  const nativeSource={LayoutMode:sourceMode,CharsLine:[1,3].includes(sourceMode)?40:undefined,
+    LinesPage:sourceMode?35:undefined};
+  const nativePage={...nativeSource};
+  const drawingSource={GridDistanceHorizontal:9,GridDistanceVertical:8,
+    GridSpaceBetweenHorizontalLines:1,GridSpaceBetweenVerticalLines:1,GridOriginHorizontal:15,
+    GridOriginVertical:20,GridOriginFromMargin:true,SnapToGrid:true};
+  const drawing={...drawingSource}, readAfterUndo=[];
+  let postUndo=false, undoCount=0, recording=false, recordName="", faultFired=false, size=12;
+  let serial={type:sourceMode,pitch:360,charSpace:0};
+  const originalSerial={...serial};
+  Object.assign(page,{PageHeight:841.9,TopMargin:104.9,BottomMargin:99.2});
+  const target={layout_mode:targetMode};
+  if(targetMode)Object.assign(target,{lines:22,line_pitch:560});
+  if([1,3].includes(targetMode))Object.assign(target,{chars:28,char_space:-842});
+  const afterRead=key=>{
+    if(!postUndo)return;
+    readAfterUndo.push(key);
+    if(key==="normal.Size"&&!faultFired&&fault==="getter-xml"){
+      model.rev="unplanned metadata from a verification getter";faultFired=true;
+    }
+    if(key==="normal.Size"&&!faultFired&&fault==="getter-saved"){
+      model.saved=false;faultFired=true;
+    }
+    if(key==="GridOriginHorizontal"&&!faultFired&&fault==="grid-getter-xml"){
+      model.rev="native grid getter materialized settings";faultFired=true;
+    }
+  };
+  for(const key of Object.keys(nativePage))Object.defineProperty(page,key,{configurable:true,enumerable:true,
+    get(){afterRead(key);return nativePage[key];},
+    set(value){
+      assert.equal(postUndo,false,"no native grid setter after Undo");
+      nativePage[key]=value;
+      if(key==="LayoutMode")serial.type=value;
+      if(key==="CharsLine"){serial.charSpace=-842;drawing.GridSpaceBetweenHorizontalLines=2;}
+      if(key==="LinesPage"){serial.pitch=Math.round((page.PageHeight-page.TopMargin-page.BottomMargin)*20/value);
+        drawing.GridDistanceVertical=14;}
+    }});
+  for(const key of Object.keys(drawing))Object.defineProperty(doc,key,{configurable:true,
+    get(){
+      afterRead(key);
+      if(postUndo&&key==="GridOriginVertical"&&fault==="grid-unknown")return undefined;
+      if(postUndo&&key==="GridOriginHorizontal"&&fault==="grid-throw")throw new Error("unavailable private getter");
+      if(postUndo&&key==="GridOriginHorizontal"&&fault==="grid-immediate-only"&&
+         readAfterUndo.filter(v=>v===key).length===1)return 30;
+      return drawing[key];
+    },
+    set(value){assert.equal(postUndo,false,"no drawing grid setter after Undo");drawing[key]=value;}});
+  Object.defineProperty(normal.Font,"Size",{configurable:true,enumerable:true,
+    get(){afterRead("normal.Size");return size;},
+    set(value){assert.equal(postUndo,false,"no ordinary property setter after Undo");size=value;}});
+  Object.defineProperty(doc,"WordOpenXML",{configurable:true,get(){
+    return JSON.stringify([model.userEdit,model.rev,size,serial])+
+      '<pkg:part pkg:name="/word/document.xml"><w:docGrid'+
+      (serial.type? ' w:type="'+["default","linesAndChars","lines","snapToChars"][serial.type]+'"':'')+
+      ' w:linePitch="'+serial.pitch+'" w:charSpace="'+serial.charSpace+'"/></pkg:part>';
+  }});
+  doc.Application={UndoRecord:{
+    get IsRecordingCustomRecord(){return recording;},get CustomRecordLevel(){return Number(recording);},
+    get CustomRecordName(){return recordName;},
+    StartCustomRecord(label){assert.equal(recording,false);recording=true;recordName=label;f.events.push("record-start");},
+    EndCustomRecord(){assert.equal(recording,true);recording=false;recordName="";f.events.push("record-end");}
+  }};
+  doc.Undo=count=>{
+    assert.equal(count,1);assert.equal(recording,false);undoCount++;
+    assert.equal(undoCount,1,"never a second Undo");
+    Object.assign(nativePage,nativeSource);Object.assign(drawing,drawingSource);serial={...originalSerial};
+    size=12;postUndo=true;
+    if(fault==="origin")drawing.GridOriginHorizontal=79.4;
+    if(fault==="active-chars")nativePage.CharsLine=41;
+    if(fault==="active-lines")nativePage.LinesPage=36;
+    if(fault==="source-mode")nativePage.LayoutMode=3;
+    if(fault==="inactive-chars")nativePage.CharsLine=9999999;
+    if(fault==="inactive-lines")nativePage.LinesPage=9999999;
+    if(fault==="stable-dirty"||fault==="getter-saved")model.saved=fault==="stable-dirty"?false:true;
+    if(fault==="dirty-became-clean")model.saved=true;
+    return true;
+  };
+  Object.assign(f.opts.plan,{paragraphs:[],styles:[{style_id:"Normal",name:"Normal",source_exists:true,
+    based_on:null,font:{Size:16},format:{},gallery:{}}],sections:[{section_index:0,format:{},text_grid:target}],
+    document_revision:hash(doc.WordOpenXML)});
+  f.opts.saveToDisk=false;
+  f.opts.verifyStructure=()=>false; // independent late fault forces the owned Undo
+  const before=doc.WordOpenXML, notes=[];
+  f.opts.onCheckpoint=e=>notes.push({...e});
+  return {...f,readAfterUndo,before,notes,get undoCount(){return undoCount;}};
+}
+
+test("rollback native grid: identical serialized content cannot prove stale origin, missing or throwing getters",async()=>{
+  for(const fault of ["origin","grid-unknown","grid-throw","grid-immediate-only"]){
+    const f=rollbackGridWitnessFixture({fault});
+    await assert.rejects(apply(f.opts), e=>{
+      assert.equal(e.message,"WPS_NATIVE_RECOVERY_REQUIRED");
+      assert.equal(e.recoveryRequired,true);
+      assert.equal(e.rolledBack,false);
+      assert.equal(e.nativeEvidence.failure_reason,"WPS_NATIVE_PRESERVATION_MISMATCH");
+      assert.equal(e.nativeEvidence.rollback_snapshot_matches,true);
+      assert.equal(e.nativeEvidence.rollback_standard_property_readback_matches,true);
+      assert.equal(e.nativeEvidence.rollback_text_grid_readback_matches,true);
+      assert.equal(e.nativeEvidence.rollback_drawing_grid_readback_matches,false);
+      assert.equal(e.nativeEvidence.rollback_property_readback_matches,false);
+      assert.equal(e.nativeEvidence.rollback_drawing_grid_failed_property,
+        fault==="grid-unknown"?"GridOriginVertical":"GridOriginHorizontal");
+      return true;
+    });
+    assert.equal(f.doc.WordOpenXML,f.before);
+    assert.equal(f.undoCount,1);
+    assert.equal(f.model.callCount,0);
+    assert.ok(f.notes.some(n=>n.checkpoint==="rollback_unconfirmed"&&n.rollback_drawing_grid_readback_matches===false));
+  }
+});
+
+test("rollback native grid: verify actual source mode and only its active axes",async()=>{
+  for(const [sourceMode,fault,key] of [[1,"active-chars","CharsLine"],[2,"active-lines","LinesPage"],[3,"active-lines","LinesPage"],[0,"source-mode","LayoutMode"]]){
+    const f=rollbackGridWitnessFixture({sourceMode,fault});
+    await assert.rejects(apply(f.opts),e=>e.recoveryRequired&&!e.rolledBack&&
+      e.nativeEvidence.rollback_snapshot_matches===true&&
+      e.nativeEvidence.rollback_drawing_grid_readback_matches===true&&
+      e.nativeEvidence.rollback_text_grid_readback_matches===false&&
+      e.nativeEvidence.rollback_text_grid_failed_property===key);
+    assert.equal(f.undoCount,1);
+  }
+  for(const [sourceMode,fault] of [[0,"inactive-chars"],[0,"inactive-lines"],[2,"inactive-chars"]]){
+    const f=rollbackGridWitnessFixture({sourceMode,fault,targetMode:0});
+    await assert.rejects(apply(f.opts),e=>e.rolledBack&&!e.recoveryRequired&&
+      e.nativeEvidence.rollback_drawing_grid_readback_matches===true&&
+      e.nativeEvidence.rollback_text_grid_readback_matches===true&&
+      e.nativeEvidence.rollback_property_readback_matches===true);
+    assert.equal(f.readAfterUndo.includes("CharsLine"),false);
+    assert.equal(f.readAfterUndo.includes("LinesPage"),sourceMode!==0);
+    assert.equal(f.undoCount,1);
+  }
+});
+
+test("rollback native grid: clean source, original grid enabled or disabled, complete receipt",async()=>{
+  for(const sourceMode of [0,1,2,3]){
+    const f=rollbackGridWitnessFixture({sourceMode,targetMode:0});
+    await assert.rejects(apply(f.opts), e=>e.message==="WPS_NATIVE_PRESERVATION_MISMATCH"&&e.rolledBack&&
+      e.nativeEvidence.rollback_snapshot_matches===true&&e.nativeEvidence.rollback_saved_matches===true&&
+      e.nativeEvidence.rollback_saved_state_stable===true&&e.nativeEvidence.rollback_standard_property_readback_matches===true&&
+      e.nativeEvidence.rollback_drawing_grid_readback_matches===true&&e.nativeEvidence.rollback_text_grid_readback_matches===true);
+    assert.equal(f.undoCount,1);
+    assert.equal(f.doc.WordOpenXML,f.before);
+    assert.equal(f.model.callCount,0);
+    assert.ok(f.notes.some(n=>n.checkpoint==="rollback_passed"&&n.rollback_text_grid_readback_matches===true));
+  }
+});
+
+test("rollback native grid: fresh post-getter snapshot and Saved state must still match",async()=>{
+  for(const fault of ["getter-xml","grid-getter-xml","getter-saved","dirty-became-clean"]){
+    const f=rollbackGridWitnessFixture({fault,clean:fault!=="dirty-became-clean"});
+    await assert.rejects(apply(f.opts),e=>{
+      assert.equal(e.message,"WPS_NATIVE_RECOVERY_REQUIRED");
+      assert.equal(e.recoveryRequired,true);
+      assert.equal(e.rolledBack,false);
+      assert.equal(e.nativeEvidence.rollback_property_readback_matches,true);
+      if(fault.includes("xml"))assert.equal(e.nativeEvidence.rollback_snapshot_matches,false);
+      else {
+        assert.equal(e.nativeEvidence.rollback_snapshot_matches,true);
+        assert.equal(e.nativeEvidence.rollback_saved_matches,false);
+        if(fault==="getter-saved")assert.equal(e.nativeEvidence.rollback_saved_state_stable,false);
+      }
+      return true;
+    });
+    assert.equal(f.undoCount,1);
+  }
+  const f=rollbackGridWitnessFixture({fault:"stable-dirty"});
+  await assert.rejects(apply(f.opts),e=>e.rolledBack&&!e.recoveryRequired&&
+    e.nativeEvidence.rollback_snapshot_matches===true&&
+    e.nativeEvidence.rollback_saved_matches===false&&e.nativeEvidence.rollback_saved_state_stable===true);
+  assert.equal(f.undoCount,1);
+});
+
+test("rollback without a text-grid plan must not acquire drawing-grid readback APIs",async()=>{
+  const f=pageBoxApplyFixture();f.opts.saveToDisk=false;f.opts.verifyStructure=()=>false;
+  for(const key of ["GridOriginHorizontal","GridSpaceBetweenHorizontalLines"])
+    Object.defineProperty(f.doc,key,{get(){assert.fail("unscoped drawing getter");}});
+  const before=f.doc.WordOpenXML;
+  await assert.rejects(apply(f.opts),e=>e.rolledBack&&!e.recoveryRequired&&
+    e.nativeEvidence.rollback_property_readback_matches===true&&
+    !Object.hasOwn(e.nativeEvidence,"rollback_drawing_grid_readback_matches"));
+  assert.equal(f.doc.WordOpenXML,before);
+  assert.equal(f.events.filter(e=>e==="undo").length,1);
+});
+
+// Source native/XML and current-stage Underline witnesses share the existing
+// physical row/Undo plan. A one-glyph wrong write must never be authenticated
+// by the previously captured source evidence.
+for(const mode of ["mixed-packet","capability-off","source-getter-disagrees","stage-getter-unavailable",
+    "stage-new-mixed","stage-unowned-edit","stage-unknown-unowned-edit","source-unowned-edit","packet-fault","unproved-build",
+    "source-paraid-unavailable","source-story-unavailable","stage-story-unavailable","stage-record-unavailable","stage-record-level-unavailable","stage-record-empty","stage-record-foreign","font-options-off"])test(`local mixed Underline packet exact binding: ${mode}`,async()=>{
+  const texts=Array(100).fill("ABCD"),f=documentFixture(texts,"plain",directFixtureDom());
+  let inserted=0,compiled=0,sourceNative=0,stageNative=0,locale=1033,changed=false;
+  const normal=f.styles.get(-1);
+  Object.defineProperty(normal,"LanguageIDFarEast",{get:()=>locale,set:v=>{
+    locale=v;
+    if(mode==="stage-new-mixed"&&v===2052&&!changed){changed=true;f.fonts.get(1).Underline=1;}
+  }});
+  f.opts.plan.normal_language={source_locale:"en-US",source_lcid:1033,target_locale:"zh-CN",target_lcid:2052};
+  f.opts.animation=undefined;f.opts.batchFontReadback=true;f.opts.writeFastPath=false;f.opts.mixedUnderlinePackets=mode!=="capability-off";
+  f.opts.packetAuthorizedRows=[0];
+  f.doc.Application.Build=mode==="unproved-build"?"12.1.0.99999":"12.1.0.30321";
+  f.doc.Application.Options={ApplyFarEastFontsToAscii:true,ConvertHighAnsiToFarEast:mode!=="font-options-off"};
+  f.doc.TrackRevisions=0;
+  for(const key of ["Tables","InlineShapes","Lists","Bookmarks","Comments","Fields","Revisions","ContentControls"])f.doc[key]=coll([]);
+  const rec=f.doc.Application.UndoRecord,nameGet=Object.getOwnPropertyDescriptor(rec,"CustomRecordName").get,
+    levelGet=Object.getOwnPropertyDescriptor(rec,"CustomRecordLevel").get;
+  Object.defineProperty(rec,"CustomRecordName",{get(){
+    if(rec.IsRecordingCustomRecord&&!changed&&["stage-record-unavailable","stage-record-empty","stage-record-foreign"].includes(mode)){
+      changed=true;return mode==="stage-record-unavailable"?undefined:mode==="stage-record-empty"?"":"outside record";
+    }
+    return nameGet.call(rec);
+  }});
+  Object.defineProperty(rec,"CustomRecordLevel",{get(){
+    if(rec.IsRecordingCustomRecord&&!changed&&mode==="stage-record-level-unavailable"){changed=true;return null;}
+    return levelGet.call(rec);
+  }});
+  for(let i=0;i<f.paragraphs.length;i++){
+    const p=f.paragraphs[i],range=Object.getOwnPropertyDescriptor(p,"Range").get;
+    Object.defineProperty(p,"ParaID",{get(){if(i===0&&locale===1033&&mode==="source-paraid-unavailable")throw Error("unsupported ParaID");return i+1;}});
+    Object.defineProperty(p,"Range",{get:()=>({...range.call(p),StoryType:i===0&&locale===1033&&mode==="source-story-unavailable"?undefined:1})});
+    f.body[i].format={Alignment:1};f.body[i].runs[0].font={Size:16,Bold:true,Underline:0};
+  }
+  for(const font of f.fonts.values()){font.Size=12;font.Bold=false;font.Underline=0;}
+  f.fonts.get(2).Underline=f.fonts.get(3).Underline=1;
+  const xml=()=>JSON.stringify({locale,rows:texts.map((str,i)=>Array.from(str,(c,j)=>{
+    const font=f.fonts.get(i*5+j);return [c,font.Size,null,{val:font.Underline===0?"none":"single"}];
+  })),paragraphProps:f.paragraphs.map(p=>[["jc",{val:String(p.Range.ParagraphFormat.Alignment)}]]),
+  styleProps:[],paraIds:texts.map((_,i)=>(i+1).toString(16).padStart(8,"0").toUpperCase()),userEdit:f.model.userEdit||""});
+  Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+  // The shared fixture restores all paragraph and Font values; this test's
+  // additional document-wide locale must be restored by that same Undo call.
+  let undo=f.doc.Undo;Object.defineProperty(f.doc,"Undo",{get:()=>undo,set:fn=>{undo=count=>{const ok=fn(count);locale=1033;return ok;};}});
+  const range=f.doc.Range.bind(f.doc);
+  f.doc.Range=(start,end)=>{
+    const result=range(start,end);
+    if(result.Text.includes("\r"))return result;
+    result.StoryType=1;result.WordOpenXML="<mark-free/>";
+    if(mode==="stage-story-unavailable"&&locale===2052&&rec.IsRecordingCustomRecord&&end<=4&&!changed){changed=true;result.StoryType=undefined;}
+    const bag=result.Font;
+    result.Font=new Proxy(bag,{get(obj,key){
+      if(key==="Underline"&&start>=0&&end<=4){
+        if(locale===1033&&!f.doc.Application.UndoRecord.IsRecordingCustomRecord){
+          sourceNative++;
+          if(mode==="source-getter-disagrees"&&start===2&&end===4&&!changed){changed=true;return 0;}
+          if(mode==="source-unowned-edit"&&!changed){changed=true;f.model.userEdit="outside source read";}
+        }else if(locale===2052&&f.doc.Application.UndoRecord.IsRecordingCustomRecord){
+          stageNative++;
+          if(mode==="stage-getter-unavailable"&&!changed){changed=true;return undefined;}
+          if(["stage-unowned-edit","stage-unknown-unowned-edit"].includes(mode)&&!changed){changed=true;f.model.userEdit="outside stage read";if(mode==="stage-unknown-unowned-edit")return undefined;}
+        }
+      }
+      return obj[key];
+    },set(obj,key,value){obj[key]=value;return true;}});
+    result.InsertXML=packet=>{
+      const spec=JSON.parse(packet);assert.equal(spec.start,start);assert.equal(spec.end,end);
+      for(let at=start;at<end;at++){const font=f.fonts.get(at);font.Size=16;font.Bold=true;font.Underline=0;}
+      if(mode==="packet-fault")f.fonts.get(end-1).Underline=1;
+      inserted++;
+    };
+    return result;
+  };
+  f.opts.compilePackets=async({rows,stage,wordOpenXml,templateXml})=>{
+    assert.equal(wordOpenXml,xml());assert.equal(templateXml,"<mark-free/>");assert.equal(stage,"body_base");
+    compiled++;assert.equal(rows.length,1);assert.equal(rows[0].source_index,0);assert.equal(rows[0].para_id,"00000001");
+    return [{index:0,host_paragraph_index:0,para_id:"00000001",xml:JSON.stringify({start:0,end:4})}];
+  };
+  const before=xml();
+  if(mode==="packet-fault"){
+    await assert.rejects(f.run(),e=>e.message==="WPS_NATIVE_READBACK_MISMATCH"&&e.rolledBack);
+    assert.equal(inserted,1);assert.equal(f.events.filter(e=>e==="undo-ours").length,1);assert.equal(xml(),before);
+  }else if(mode==="source-unowned-edit"){
+    await assert.rejects(f.run(),/WPS_NATIVE_DOCUMENT_CHANGED/);assert.equal(inserted,0);assert.equal(compiled,0);assert.equal(f.events.filter(e=>e==="undo-ours").length,0);
+  }else if(["stage-unowned-edit","stage-unknown-unowned-edit","stage-record-foreign"].includes(mode)){
+    await assert.rejects(f.run(),e=>e.recoveryRequired&&e.nativeEvidence.ownership_lost);
+    assert.equal(inserted,0);assert.equal(f.events.filter(e=>e==="undo-ours").length,0);
+    if(mode!=="stage-record-foreign")assert.equal(f.model.userEdit,"outside stage read");
+    if(mode==="stage-unknown-unowned-edit")assert.equal(compiled,0);
+  }else{
+    assert.equal((await f.run()).applied,true,mode);
+    assert.equal(inserted,mode==="mixed-packet"?1:0,mode);assert.equal(compiled,inserted,mode);
+    for(const font of f.fonts.values()){assert.equal(font.Size,16);assert.equal(font.Underline,0);}
+    assert.equal(f.doc.Undo(1),true);assert.equal(xml(),before);
+  }
+  if(mode==="mixed-packet"){assert.ok(sourceNative>=2);assert.ok(stageNative>=2);}
+});
+
+
+
+// Full writer transaction regression for the ordinary preserved-packet final
+// proof. The deterministic DOM/COM fixture is not a WPS performance witness.
+function ordinaryPreservedPacketFixture(mode) {
+  const W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  const element = (localName, val) => ({
+    nodeType:1, namespaceURI:W, localName, childNodes:[],
+    attributes:[{namespaceURI:W,localName:"val",value:val}],
+    getAttributeNS:(ns,key)=>ns===W&&key==="val"?val:null,
+  });
+  const BaseParser = directFixtureDom();
+  class Parser extends BaseParser {
+    parseFromString(xml) {
+      const state=JSON.parse(xml), result=super.parseFromString(xml);
+      const body=result.documentElement.childNodes[0].childNodes[0].childNodes[0].childNodes[0];
+      for (const [i,p] of body.childNodes.entries()) {
+        const runs=p.childNodes.filter(x=>x.localName==="r");
+        for (const [j,r] of runs.entries()) {
+          const font=state.fonts[i][j],pr=r.childNodes[0];
+          pr.childNodes.push(element("b",font.Bold?"1":"0"));
+          if (font.Italic!==null) pr.childNodes.push(element("i",font.Italic?"1":"0"));
+        }
+      }
+      if(state.styleBi){
+        const styles=result.documentElement.childNodes[1].childNodes[0].childNodes[0];
+        const style=styles.childNodes[0];
+        style.childNodes.push({nodeType:1,namespaceURI:W,localName:"rPr",attributes:[],
+          childNodes:[element("szCs","24"),element("bCs","1")],getAttributeNS:()=>null});
+      }
+      return result;
+    }
+  }
+  const texts=Array(100).fill("\u7532\u4e59"), f=documentFixture(texts,"plain",Parser);
+  const receiptModes=["server-match","server-conflict","server-conflict-fault","server-missing"];
+  const needsReceipt=receiptModes.includes(mode), styleBi=mode==="inherited";
+  let final=false, readback=false, compileXml, structureXml, compiled=0, inserted=0, undoCount=0;
+  const finalReads=[], serverChecks=[], packetChanges=[];
+  Object.assign(f.opts,{animation:undefined, batchFontReadback:true, writeFastPath:false, packetAuthorizedRows:[0]});
+  f.doc.Application.Build="12.1.0.30321";
+  f.doc.Application.Options={ApplyFarEastFontsToAscii:true,ConvertHighAnsiToFarEast:true};
+  for(const k of ["Tables","InlineShapes","Lists","Bookmarks","Comments","Fields","Revisions","ContentControls"]) f.doc[k]=coll([]);
+  f.doc.TrackRevisions=0;
+  for(const [i,p] of f.paragraphs.entries()) {
+    p.ParaID=i+1;
+    f.body[i].format={Alignment:1};
+    f.body[i].runs[0].font=i===0?{Size:16,Bold:true,Italic:false,Color:0,Underline:0,...(styleBi?{SizeBi:12,BoldBi:true}:{})}:{Size:12};
+    for(let j=0;j<2;j++) Object.assign(f.fonts.get(i*3+j),{
+      Size:12,Bold:true,Italic:mode==="changed"&&i===0,Color:255,Underline:0,...(styleBi?{SizeBi:12,BoldBi:true}:{}),
+    });
+  }
+  if(needsReceipt) f.body.at(-1).verify_source_layout=true;
+  const rgb=value=>[value&255,(value>>8)&255,(value>>16)&255]
+    .map(n=>n.toString(16).padStart(2,"0")).join("");
+  const xml=()=>JSON.stringify({
+    ...(styleBi?{styleProps:[],styleBi:true}:{}),
+    rows:texts.map((t,i)=>Array.from(t,(ch,j)=>{
+      const font=f.fonts.get(i*3+j);
+      return [ch,font.Size,{val:rgb(font.Color)},{val:font.Underline===0?"none":"single"}];
+    })),
+    fonts:texts.map((t,i)=>Array.from(t,(_ch,j)=>{
+      const font=f.fonts.get(i*3+j);
+      return {
+        Bold:final&&i===0&&mode==="server-conflict-fault"?true:font.Bold,
+        Italic:final&&i===0&&mode==="unknown"?null:font.Italic,
+      };
+    })),
+    paragraphProps:f.paragraphs.map(p=>[["jc",{val:p.Range.ParagraphFormat.Alignment===1?"center":"left"}]]),
+    paraIds:f.paragraphs.map(p=>p.ParaID.toString(16).padStart(8,"0").toUpperCase()),
+  });
+  Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+  const before=xml(), originalText=f.doc.Content.Text;
+  const originalIds=f.paragraphs.map(p=>p.ParaID);
+  const range=f.doc.Range.bind(f.doc);
+  f.doc.Range=(start,end)=>{
+    const r=range(start,end);
+    if(!r.Text.includes("\r")) {
+      r.Font=new Proxy(r.Font,{
+        get(t,key){
+          if(readback&&start<2&&["Size","Bold","Italic","Color","Underline","SizeBi","BoldBi"].includes(key)) finalReads.push([key,start,end]);
+          const value=t[key];
+          // The real 30321 fault: a mixed broad Underline getter falsely reports none.
+          return mode==="late-underline"&&key==="Underline"&&value===9999999?0:value;
+        },
+        set(t,key,value){t[key]=value;return true;},
+      });
+      r.WordOpenXML="<mark-free/>";
+      r.InsertXML=fragment=>{
+        assert.equal(f.doc.Application.UndoRecord.IsRecordingCustomRecord,true);
+        const spec=JSON.parse(fragment);
+        assert.deepEqual([start,end],[0,2]);
+        assert.equal(spec.text,texts[0]);
+        for(const span of spec.spans) {
+          for (const [key,value] of Object.entries(span.change)) {
+            packetChanges.push(key);
+            for(let at=start+span.start;at<start+span.end;at++) f.fonts.get(at)[key]=value;
+          }
+        }
+        inserted++;
+      };
+    }
+    return r;
+  };
+  f.opts.compilePackets=async({rows,stage,wordOpenXml,templateXml})=>{
+    compiled++;
+    assert.equal(stage,"body_base");
+    assert.equal(wordOpenXml,xml());
+    assert.equal(templateXml,"<mark-free/>");
+    assert.equal(rows.length,1);
+    const row=rows[0];
+    assert.deepEqual([row.source_index,row.host_paragraph_index,row.para_id],[0,0,"00000001"]);
+    assert.equal(row.text,texts[0]);
+    compileXml=wordOpenXml;
+    return [{index:0,host_paragraph_index:0,para_id:row.para_id,xml:JSON.stringify(row)}];
+  };
+  const record=f.doc.Application.UndoRecord, endRecord=record.EndCustomRecord;
+  record.EndCustomRecord=()=>{
+    endRecord();
+    final=true;
+    if(mode==="late-italic")f.fonts.get(1).Italic=true;
+    if(mode==="late-underline")f.fonts.get(1).Underline=1;
+    if(mode==="server-conflict-fault")for(let i=0;i<2;i++)f.fonts.get(i).Bold=false;
+  };
+  if(needsReceipt) f.opts.verifyStructure=async({wordOpenXml,packetLiteralRows,packetEffectiveBuild})=>{
+    assert.equal(final,true);
+    assert.equal(wordOpenXml,xml());
+    assert.notEqual(wordOpenXml,compileXml);
+    assert.equal(packetEffectiveBuild,"12.1.0.30321");
+    assert.equal(packetLiteralRows.length,1);
+    const row=packetLiteralRows[0];
+    assert.deepEqual([row.source_index,row.para_id,row.text],[0,"00000001",texts[0]]);
+    assert.equal(row.checks.length,1);
+    assert.deepEqual([row.checks[0].key,row.checks[0].expected],["Bold",true]);
+    serverChecks.push(...row.checks);
+    structureXml=wordOpenXml;
+    return {verified:true,packetLiteralValues:mode==="server-missing"?{}:{[row.checks[0].id]:mode==="server-match"}};
+  };
+  const note=f.opts.onCheckpoint;
+  f.opts.onCheckpoint=e=>{
+    note(e);
+    if(e.checkpoint==="native_format_readback_started")readback=true;
+  };
+  const run=async()=>{
+    // documentFixture captures the entire original state and installs one Undo.
+    // Wrap that installation before the first packet compiler call.
+    const compile=f.opts.compilePackets;
+    f.opts.compilePackets=(request)=>{
+      if(compiled===0){
+        const undo=f.doc.Undo;
+        f.doc.Undo=count=>{undoCount++;final=readback=false;return undo(count);};
+      }
+      return compile(request);
+    };
+    return f.run();
+  };
+  return {...f,before,xml,originalText,originalIds,run,finalReads,serverChecks,packetChanges,
+    get compiled(){return compiled;},get inserted(){return inserted;},get undoCount(){return undoCount;},
+    get compileXml(){return compileXml;},get structureXml(){return structureXml;}};
+}
+for(const mode of ["preserved","inherited","changed","unknown","server-match","server-missing","server-conflict",
+                   "late-italic","late-underline","server-conflict-fault"]) {
+  test("ordinary preserved packet: independent final transaction "+mode,async()=>{
+    const f=ordinaryPreservedPacketFixture(mode);
+    const fault=["late-italic","late-underline","server-conflict-fault"].includes(mode);
+    if(fault){
+      await assert.rejects(f.run(),e=>e.rolledBack&&!e.recoveryRequired&&
+        ["WPS_NATIVE_READBACK_MISMATCH","WPS_NATIVE_PROPERTY_UNAVAILABLE"].includes(e.message)&&
+        e.nativeEvidence.property_name===({"late-italic":"Italic","late-underline":"Underline","server-conflict-fault":"Bold"})[mode]);
+      assert.equal(f.notes.some(e=>e.checkpoint==="live_readback_passed"),false);
+    }else{
+      assert.equal((await f.run()).applied,true);
+      const proof=f.notes.find(e=>e.checkpoint==="live_readback_passed");
+      assert.ok(proof.xml_readback_property_count>0);
+      assert.equal(proof.xml_readback_property_count+proof.native_readback_property_count,proof.property_op_count);
+      assert.notEqual(f.xml(),f.compileXml);
+      if(mode==="server-conflict")assert.ok(proof.xml_readback_disagreement_count>=1);
+      assert.equal(f.undoCount,0);
+      assert.equal(f.doc.Undo(1),true);
+    }
+    assert.deepEqual([f.compiled,f.inserted,f.undoCount],[1,1,1]);
+    assert.deepEqual([...f.packetChanges].sort(),mode==="changed"?["Color","Italic","Size"]:["Color","Size"]);
+    assert.equal(f.model.callCount,0);
+    assert.equal(f.xml(),f.before);
+    assert.equal(f.doc.Content.Text,f.originalText);
+    assert.deepEqual(f.paragraphs.map(p=>p.ParaID),f.originalIds);
+    if(!fault){
+      for(const key of ["Bold","Italic","Underline",...(mode==="inherited"?["SizeBi","BoldBi"]:[])]){
+        if((key==="Italic"&&["changed","unknown"].includes(mode))||(key==="Bold"&&mode==="server-conflict"))continue;
+        assert.ok(!f.finalReads.some(r=>r[0]===key),key);
+      }
+    }
+    if(mode==="late-underline") {
+      assert.deepEqual(f.finalReads.filter(r=>r[0]==="Underline"),[["Underline",0,1],["Underline",1,2]]);
+    } else if(mode==="late-italic"||mode==="changed"||mode==="unknown") {
+      assert.ok(f.finalReads.some(r=>r[0]==="Italic"),mode);
+    } else if(mode==="server-conflict"||mode==="server-conflict-fault") {
+      assert.ok(f.finalReads.some(r=>r[0]==="Bold"),mode);
+    }
+
+    if(mode.startsWith("server-"))assert.equal(f.serverChecks.length,1);
+  });
+}

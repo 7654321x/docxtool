@@ -1107,6 +1107,7 @@ def create_server(
             is_paper_profile_route = route_path in PAPER_PROFILE_POST_ROUTES
             is_quiet_route = is_log_route or is_bridge_route or route_path in {
                 "/v1/format/native/snapshot-chunk", "/v1/recognize/snapshot-chunk",
+                "/v1/format/native/packet-chunk",
             }
             if not is_quiet_route:
                 log_event("INFO", "control", "request.start", "WPS Control 请求开始", {"method": "POST", "path": self._safe_path(), "request_id": request_id})
