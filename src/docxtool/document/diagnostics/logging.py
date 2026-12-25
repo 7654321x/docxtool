@@ -14,6 +14,7 @@ import sys
 import time
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
+from threading import RLock
 from typing import Any, Mapping, Optional
 
 from docxtool.logging_evidence import exception_chain, failure_description, failure_facts
@@ -77,6 +78,7 @@ _FILE_HANDLER: Optional[logging.Handler] = None
 _CONTEXT_FILE_HANDLER: Optional[logging.Handler] = None
 _CURRENT_LOG_PATH: Optional[str] = None
 _CONTEXT_LOG_PATH = contextvars.ContextVar("docx_tool_context_log_path", default="")
+_CONTEXT_LOG_SINK = contextvars.ContextVar("docx_tool_context_log_sink", default=None)
 _MAX_LOG_BYTES = 5 * 1024 * 1024
 _LOG_BACKUP_COUNT = 5
 
@@ -446,6 +448,55 @@ def make_document_log_path(
     return _build_document_log_path(filepath, log_dir=log_dir, suffix=suffix)
 
 
+def _append_context_line(log_path: str, message: str) -> None:
+    _os.makedirs(_os.path.dirname(log_path), exist_ok=True)
+    with open(log_path, "a", encoding="utf-8") as file:
+        file.write(message + "\n")
+
+
+class _ContextLogSink:
+    """One immediately flushed file per document operation.
+
+    Copied contexts may share this operation, so serialize writes and close.
+    A copied context that outlives its owner still uses the original one-shot
+    append path; it cannot retain or reopen the closed operation handle.
+    """
+
+    def __init__(self, path: str):
+        self.path = path
+        self._stream = None
+        self._closed = False
+        self._lock = RLock()
+
+    def write(self, message: str) -> None:
+        with self._lock:
+            if self._closed:
+                _append_context_line(self.path, message)
+                return
+            if self._stream is None:
+                _os.makedirs(_os.path.dirname(self.path), exist_ok=True)
+                self._stream = open(self.path, "a", encoding="utf-8")
+            try:
+                self._stream.write(message + "\n")
+                self._stream.flush()
+            except (OSError, ValueError):
+                # Let the existing handler report the original failure. Do
+                # not replay an uncertain write or keep an unusable stream.
+                stream, self._stream = self._stream, None
+                try:
+                    stream.close()
+                except (OSError, ValueError):
+                    _report_log_output_failure("文档日志关闭")
+                raise
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            stream, self._stream = self._stream, None
+            if stream is not None:
+                stream.close()
+
+
 class _ContextFileHandler(logging.Handler):
     """Write records to the log path stored in the current execution context."""
 
@@ -459,9 +510,11 @@ class _ContextFileHandler(logging.Handler):
             return
         try:
             msg = self.format(record)
-            _os.makedirs(_os.path.dirname(log_path), exist_ok=True)
-            with open(log_path, "a", encoding="utf-8") as file:
-                file.write(msg + "\n")
+            sink = _CONTEXT_LOG_SINK.get()
+            if sink is not None and sink.path == log_path:
+                sink.write(msg)
+            else:
+                _append_context_line(log_path, msg)
         except Exception:
             _report_log_output_failure("文档日志")
 
@@ -590,13 +643,22 @@ def start_document_log(filepath: str, suffix: str = "") -> str:
 
 
 def set_context_log_path(log_path: str):
-    """Route logs emitted in this execution context to log_path."""
-    return _CONTEXT_LOG_PATH.set(log_path or "")
+    """Route this operation's logs; return an opaque restoration token."""
+    path = log_path or ""
+    sink = _ContextLogSink(path) if path else None
+    return _CONTEXT_LOG_PATH.set(path), _CONTEXT_LOG_SINK.set(sink), sink
 
 
 def reset_context_log_path(token) -> None:
-    """Restore the previous context log path."""
-    _CONTEXT_LOG_PATH.reset(token)
+    """Restore the previous context and close only this operation's sink."""
+    path_token, sink_token, sink = token
+    _CONTEXT_LOG_SINK.reset(sink_token)
+    _CONTEXT_LOG_PATH.reset(path_token)
+    if sink is not None:
+        try:
+            sink.close()
+        except (OSError, ValueError):
+            _report_log_output_failure("文档日志关闭")
 
 
 def close_file_log() -> None:

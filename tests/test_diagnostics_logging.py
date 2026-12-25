@@ -258,3 +258,124 @@ def test_web_log_filename_uses_one_click_product_name(tmp_path, monkeypatch) -> 
         assert diagnostics_logging._CURRENT_LOG_PATH == str(tmp_path / "一键排版工具.log")
     finally:
         diagnostics_logging.close_file_log()
+
+
+def test_document_context_reuses_one_flushed_handle_and_closes_on_reset(tmp_path, monkeypatch):
+    import builtins
+    from contextvars import copy_context
+
+    path = str(tmp_path / "document.log")
+    opened = []
+    original_open = builtins.open
+
+    def tracking_open(file, *args, **kwargs):
+        result = original_open(file, *args, **kwargs)
+        if str(file) == path:
+            opened.append(result)
+        return result
+
+    monkeypatch.setattr(builtins, "open", tracking_open)
+    handler = diagnostics_logging._ContextFileHandler()
+    token = diagnostics_logging.set_context_log_path(path)
+    copied = copy_context()
+    try:
+        for i in range(3):
+            handler.emit(logging.LogRecord("docx_tool", logging.INFO, __file__, 1,
+                                          "document-step-%s", (i,), None))
+            # Readers can see every line immediately during formatting.
+            assert len((tmp_path / "document.log").read_text(encoding="utf-8").splitlines()) == i + 1
+        assert len(opened) == 1
+        assert not opened[0].closed
+    finally:
+        diagnostics_logging.reset_context_log_path(token)
+    assert opened[0].closed
+    # A copied operation context cannot retain its owner's closed handle.
+    copied.run(handler.emit, logging.LogRecord("docx_tool", logging.INFO, __file__, 1,
+                                               "late-copied-context", (), None))
+    assert len(opened) == 2 and opened[1].closed
+    assert len((tmp_path / "document.log").read_text(encoding="utf-8").splitlines()) == 4
+    handler.close()
+
+
+def test_nested_document_contexts_and_copied_threads_keep_logs_separate(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+
+    handler = diagnostics_logging._ContextFileHandler()
+    outer = diagnostics_logging.set_context_log_path(str(tmp_path / "outer.log"))
+    try:
+        contexts = [copy_context(), copy_context()]
+
+        def write_many(label):
+            for i in range(20):
+                handler.emit(logging.LogRecord("docx_tool", logging.INFO, __file__, 1,
+                                              "outer-task-%s-%s", (label, i), None))
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            futures = [pool.submit(context.run, write_many, label)
+                       for label, context in enumerate(contexts)]
+            for future in futures:
+                future.result()
+        inner = diagnostics_logging.set_context_log_path(str(tmp_path / "inner.log"))
+        try:
+            handler.emit(logging.LogRecord("docx_tool", logging.INFO, __file__, 1,
+                                          "inner-only", (), None))
+        finally:
+            diagnostics_logging.reset_context_log_path(inner)
+        handler.emit(logging.LogRecord("docx_tool", logging.INFO, __file__, 1,
+                                      "outer-final", (), None))
+    finally:
+        diagnostics_logging.reset_context_log_path(outer)
+        handler.close()
+    outer_lines = (tmp_path / "outer.log").read_text(encoding="utf-8").splitlines()
+    inner_lines = (tmp_path / "inner.log").read_text(encoding="utf-8").splitlines()
+    assert len(outer_lines) == 41 and len(inner_lines) == 1
+    import re
+    for label in range(2):
+        for i in range(20):
+            assert sum(bool(re.search(rf"outer-task-{label}-{i}(?:\s|$)", line)) for line in outer_lines) == 1
+    assert all("inner-only" not in line for line in outer_lines)
+    assert "inner-only" in inner_lines[0]
+
+
+def test_document_context_stream_failure_reports_and_reopens_without_replay(tmp_path, monkeypatch, capsys):
+    import builtins
+
+    path = str(tmp_path / "context.log")
+    real_open = builtins.open
+    attempts = []
+
+    class BrokenStream:
+        closed = False
+
+        def write(self, message):
+            raise PermissionError("private-path-and-message")
+
+        def close(self):
+            self.closed = True
+
+    broken = BrokenStream()
+
+    def flaky_open(file, *args, **kwargs):
+        if str(file) == path:
+            attempts.append(file)
+            if len(attempts) == 1:
+                return broken
+        return real_open(file, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "open", flaky_open)
+    handler = diagnostics_logging._ContextFileHandler()
+    token = diagnostics_logging.set_context_log_path(path)
+    try:
+        handler.emit(logging.LogRecord("docx_tool", logging.INFO, __file__, 1,
+                                      "private-failed-record", (), None))
+        handler.emit(logging.LogRecord("docx_tool", logging.INFO, __file__, 1,
+                                      "successful-next-record", (), None))
+    finally:
+        diagnostics_logging.reset_context_log_path(token)
+        handler.close()
+    assert broken.closed and len(attempts) == 2
+    lines = (tmp_path / "context.log").read_text(encoding="utf-8").splitlines()
+    assert len(lines) == 1 and "successful-next-record" in lines[0]
+    stderr = capsys.readouterr().err
+    assert "PermissionError" in stderr and "private-" not in stderr
