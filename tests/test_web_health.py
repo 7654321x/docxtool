@@ -1,8 +1,12 @@
+import logging
+
 from docxtool.web import app as server
 from docxtool.web.health import (
     database_ready,
+    dir_writable,
     health_payload,
     public_startup_urls,
+    public_version_payload,
     ready_payload,
     server_bind_address,
     startup_urls,
@@ -63,6 +67,17 @@ def test_version_payload_helper_preserves_public_contract() -> None:
     assert payload["queued"] == 2
     assert payload["processing"] == 1
 
+    public = public_version_payload(payload)
+    assert public == {
+        "version": "2.3",
+        "package_version": "2.3",
+        "build_version": "build-1",
+    }
+    assert "queued" not in public
+    assert "processing" not in public
+    assert "proxy_secret_configured" not in public
+    assert "max_workers" not in public
+
 
 def test_database_ready_executes_probe_and_closes_connection() -> None:
     """数据库探活模块传入连接器和锁后，应执行 SELECT 并关闭连接。"""
@@ -75,10 +90,28 @@ def test_database_ready_executes_probe_and_closes_connection() -> None:
     assert lock.entered is True
 
 
-def test_database_ready_returns_false_on_probe_error() -> None:
-    """数据库探活模块遇到连接或查询异常时，应返回 False 而不抛出。"""
-    assert database_ready(connect=lambda: (_ for _ in ()).throw(RuntimeError("boom")), sql_lock=_NoopLock()) is False
-    assert database_ready(connect=lambda: _ProbeConnection(raise_on_execute=True), sql_lock=_NoopLock()) is False
+def test_database_ready_returns_false_on_probe_error(caplog) -> None:
+    """数据库探活模块遇到连接或查询异常时，应返回 False 并记录安全诊断。"""
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.health"):
+        assert database_ready(connect=lambda: (_ for _ in ()).throw(RuntimeError("private database path")), sql_lock=_NoopLock()) is False
+        assert database_ready(connect=lambda: _ProbeConnection(raise_on_execute=True), sql_lock=_NoopLock()) is False
+
+    failures = [record for record in caplog.records if getattr(record, "event", "") == "web.health.database_probe.failed"]
+    assert len(failures) == 2
+    assert all(record.error_type == "RuntimeError" for record in failures)
+    assert "private database path" not in caplog.text
+
+
+def test_directory_write_probe_logs_failure_without_path(tmp_path, caplog) -> None:
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("file", encoding="utf-8")
+
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.health"):
+        assert dir_writable(str(blocked)) is False
+
+    failure = next(record for record in caplog.records if getattr(record, "event", "") == "web.health.directory_probe.failed")
+    assert failure.error_type == "FileExistsError"
+    assert str(blocked) not in caplog.text
 
 
 def test_startup_helpers_match_app_facade() -> None:

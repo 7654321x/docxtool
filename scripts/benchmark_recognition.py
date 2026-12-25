@@ -38,20 +38,31 @@ def _document(count: int):
 
 def run_once(count: int, diagnostics: bool) -> dict:
     data = _document(count)  # Deliberately outside the measured interval.
-    stamps = [perf_counter_ns()]
+    block_start = perf_counter_ns()
     blocks = extract_blocks(data)
-    stamps.append(perf_counter_ns())
+    block_end = perf_counter_ns()
     visible = [item for item in blocks if item.paragraph_index is not None]
+    feature_start = perf_counter_ns()
     features = [extract_features(item, visible[index - 1] if index else None, visible[index + 1] if index + 1 < len(visible) else None) for index, item in enumerate(visible)]
-    stamps.append(perf_counter_ns())
-    detect_mode(features, data.doc_mode)
-    stamps.append(perf_counter_ns())
+    feature_end = perf_counter_ns()
+    mode_start = perf_counter_ns()
+    detect_mode(features)
+    mode_end = perf_counter_ns()
     config = RecognitionConfig(enable_diagnostics=diagnostics)
+    apply_start = perf_counter_ns()
     apply_recognition(data, config)
-    stamps.append(perf_counter_ns())
-    names = ("block_extraction", "feature_extraction", "mode_detection", "decode_validate_structure")
-    timing = {name: (stamps[index + 1] - stamps[index]) / 1_000_000 for index, name in enumerate(names)}
-    timing["total"] = (stamps[-1] - stamps[0]) / 1_000_000
+    apply_end = perf_counter_ns()
+    apply_elapsed = (apply_end - apply_start) / 1_000_000
+    timing = {
+        "block_extraction": (block_end - block_start) / 1_000_000,
+        "feature_extraction": (feature_end - feature_start) / 1_000_000,
+        "mode_detection": (mode_end - mode_start) / 1_000_000,
+        # Backwards-compatible field: this has always measured the complete
+        # public entry point, including its own feature extraction.
+        "decode_validate_structure": apply_elapsed,
+        "apply_recognition": apply_elapsed,
+        "total": apply_elapsed,
+    }
     trace = data.recognition_diagnostics.get("candidate_trace", ())
     counts = [item["candidate_count"] for item in trace]
     return {"timing_ms": timing, "average_candidates": fmean(counts) if counts else None, "maximum_candidates": max(counts, default=None), "beam_width": config.beam_width}
@@ -86,7 +97,20 @@ def main() -> int:
     for count in (25, 200, 800):
         for diagnostics in (False, True):
             results.append(benchmark(count, diagnostics, args.repeats))
-    payload = {"benchmark": RECOGNITION_VERSION_TAG, "python": platform.python_version(), "platform": platform.system(), "results": results}
+    payload = {
+        "benchmark": RECOGNITION_VERSION_TAG,
+        "python": platform.python_version(),
+        "platform": platform.system(),
+        "timing_semantics": {
+            "block_extraction": "standalone microbenchmark",
+            "feature_extraction": "standalone microbenchmark",
+            "mode_detection": "standalone microbenchmark",
+            "decode_validate_structure": "deprecated alias of apply_recognition; includes feature extraction",
+            "apply_recognition": "complete public recognition entry point",
+            "total": "complete public recognition entry point; excludes standalone microbenchmarks",
+        },
+        "results": results,
+    }
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     return 0
 

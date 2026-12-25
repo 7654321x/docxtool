@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "docxtool"
-version = "5.8.9"
+version = "8.0.73"
 description = "DOCX official-document formatting web service"
 requires-python = ">=3.8,<3.11"
 dependencies = [
@@ -16,7 +16,9 @@ dependencies = [
     # rpds-py native extension, which cannot load on Windows 7.
     "jsonschema==4.17.3",
     "lxml==6.1.1",
+    "packaging==26.2",
     "pycparser==2.23",
+    "py-ip2region==3.0.4",
     "python-docx==1.1.2",
     "typing-extensions==4.13.2",
 ]
@@ -30,12 +32,34 @@ dev = [
     "ruff==0.11.0",
 ]
 
-[project.scripts]
-docxtool-recognize = "docxtool.sdk.cli:recognize_main"
-docxtool-sdk = "docxtool.sdk.cli:main"
-
+# Match only these named packages present in the build tree. The server
+# mirror deliberately omits the local Reader; desktop WPS stays separate.
 [tool.setuptools.packages.find]
 where = ["src"]
+namespaces = true
+exclude = ["apps.wps", "apps.wps.*", "frontend", "frontend.*"]
+include = [
+    "docxtool", "docxtool.application", "docxtool.application.formats", "docxtool.auth", "docxtool.document",
+    "docxtool.document.analysis", "docxtool.document.configuration",
+    "docxtool.document.diagnostics", "docxtool.document.engine", "docxtool.document.exporting",
+    "docxtool.document.importing", "docxtool.document.models",
+    "docxtool.document.normalization", "docxtool.document.pipeline",
+    "docxtool.document.recognition", "docxtool.document.recognition.context",
+    "docxtool.document.recognition.decoding", "docxtool.document.recognition.legacy",
+    "docxtool.document.recognition.providers", "docxtool.document.segmentation",
+    "docxtool.document.text", "docxtool.resources", "docxtool.resources.config",
+    "docxtool.resources.schemas", "docxtool.sdk", "docxtool.sdk.contracts", "docxtool.security",
+    "docxtool.storage", "docxtool.web", "docxtool.wps_server",
+    "apps.paper", "apps.paper.core", "apps.paper.engine", "apps.paper.engine.writing", "apps.paper.infra",
+    "apps.paper.recognition", "apps.paper.recognition.providers",
+    "apps.paper.resources", "apps.paper.resources.templates",
+    "apps.reader",
+]
+
+[tool.setuptools.package-dir]
+"" = "src"
+"apps.paper" = "src/apps/paper"
 
 [tool.setuptools.package-data]
 docxtool = ["resources/config/*.json", "resources/schemas/*.json"]
+"apps.paper" = ["resources/templates/*.json"]

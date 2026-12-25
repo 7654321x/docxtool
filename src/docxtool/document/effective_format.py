@@ -9,10 +9,19 @@ evidence without claiming that an unformatted run explicitly requested it.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import cached_property
+import logging
 from typing import Dict, Iterable, Optional, Tuple
 
 from docx.oxml.ns import qn
+from docx.text.run import Run
 from lxml import etree
+
+from docxtool.document.diagnostics.logging import log_event
+from docxtool.ooxml import parse_xml
+
+
+_LOGGER = logging.getLogger("docx_tool.document.effective_format")
 
 
 # Keep recognition policy in one place.  A partial run map is useful evidence,
@@ -91,7 +100,7 @@ def _theme_fonts(paragraph) -> Dict[str, str]:
         if not str(getattr(part, "partname", "")).endswith("/theme/theme1.xml"):
             continue
         try:
-            root = etree.fromstring(part.blob)
+            root = parse_xml(part.blob)
             scheme = root.find(".//{%s}fontScheme" % _DRAWING_NS)
             if scheme is None:
                 return {}
@@ -108,7 +117,17 @@ def _theme_fonts(paragraph) -> Dict[str, str]:
                 if east_asia is not None and east_asia.get("typeface"):
                     values[prefix + "EastAsia"] = east_asia.get("typeface")
             return values
-        except (AttributeError, TypeError, etree.XMLSyntaxError):
+        except (AttributeError, TypeError, etree.XMLSyntaxError) as exc:
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "document.import.theme_fonts.read.failed",
+                "读取 DOCX 主题字体失败，继续使用可用的直接及样式字体事实",
+                module="document",
+                component="import",
+                fields={"stage": "theme_fonts"},
+                error=exc,
+            )
             return {}
     return {}
 
@@ -156,7 +175,57 @@ def _first_value(candidates, getter):
     return None, ""
 
 
-def resolve_effective_run_format(run, paragraph) -> EffectiveRunFormat:
+class ParagraphFormatContext:
+    """Read shared formatting once during one immutable paragraph traversal."""
+
+    def __init__(self, paragraph):
+        self.paragraph = paragraph
+        self._characters = {}
+
+    @cached_property
+    def theme_fonts(self):
+        return _theme_fonts(self.paragraph)
+
+    @cached_property
+    def inherited(self):
+        fields = list(_style_chain(getattr(self.paragraph, "style", None), "paragraph_style"))
+        default = _doc_default_rpr(self.paragraph)
+        if default is not None:
+            fields.append(("doc_defaults", default))
+        return fields
+
+    def character(self, run):
+        # python-docx resolves the raw style ID (including None) against the
+        # same document part for all runs of this paragraph.
+        key = run._r.style if isinstance(run, Run) else object()
+        if key not in self._characters:
+            style = getattr(run, "style", None)
+            self._characters[key] = (
+                str(getattr(style, "name", "") or ""), tuple(_style_chain(style, "character_style"))
+            )
+        return self._characters[key]
+
+    def font_slot(self, run, name):
+        """Resolve a single font slot without falling back to another script."""
+        fields = [("direct_run", run._r.rPr), *self.character(run)[1], *self.inherited]
+        for source, props in fields:
+            if props is None:
+                continue
+            fonts = props.findall(qn("w:rFonts"))
+            if len(fonts) > 1:
+                return None, source
+            if not fonts:
+                continue
+            theme = fonts[0].get(qn("w:" + name + "Theme"))
+            if theme is not None:
+                return self.theme_fonts.get(theme), source
+            value = fonts[0].get(qn("w:" + name))
+            if value is not None:
+                return value or None, source
+        return None, None
+
+
+def resolve_effective_run_format(run, paragraph, context=None) -> EffectiveRunFormat:
     """Resolve effective text properties for a ``python-docx`` run.
 
     The function intentionally never mutates the document.  It is safe for
@@ -167,15 +236,13 @@ def resolve_effective_run_format(run, paragraph) -> EffectiveRunFormat:
     if direct_rpr is not None:
         candidates.append(("direct_run", direct_rpr))
 
-    character_style = getattr(run, "style", None)
-    character_style_name = str(getattr(character_style, "name", "") or "")
-    candidates.extend(_style_chain(character_style, "character_style"))
-    candidates.extend(_style_chain(getattr(paragraph, "style", None), "paragraph_style"))
-    default_rpr = _doc_default_rpr(paragraph)
-    if default_rpr is not None:
-        candidates.append(("doc_defaults", default_rpr))
+    if context is None or context.paragraph is not paragraph:
+        context = ParagraphFormatContext(paragraph)
+    character_style_name, character_fields = context.character(run)
+    candidates.extend(character_fields)
+    candidates.extend(context.inherited)
 
-    theme_fonts = _theme_fonts(paragraph)
+    theme_fonts = context.theme_fonts
     east_asia, east_source = _first_value(
         candidates,
         lambda rpr: _font_value(rpr, ("eastAsia", "cs", "ascii", "hAnsi"), theme_fonts),

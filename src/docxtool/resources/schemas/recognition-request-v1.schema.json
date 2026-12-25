@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://docxtool.local/schemas/recognition-request-v1.schema.json",
-  "title": "DocxTool RecognitionRequest v1",
+  "title": "一键排版工具 RecognitionRequest v1",
   "description": "Versioned request object for local DOCX recognition.",
   "type": "object",
   "required": [

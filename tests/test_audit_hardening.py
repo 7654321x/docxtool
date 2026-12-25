@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import io
+import ast
+import re
 import hashlib
 import logging
 import zipfile
@@ -8,6 +10,8 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 from docx import Document
 from docx.shared import Pt
 
@@ -539,25 +543,40 @@ def test_public_recognition_summary_contains_no_paragraph_text() -> None:
 def test_runtime_dependencies_and_hashed_lock_are_complete() -> None:
     root = Path(__file__).resolve().parents[1]
     pyproject = (root / "pyproject.toml").read_text(encoding="utf-8")
-    requirements = (root / "requirements.txt").read_text(encoding="utf-8")
     lock = (root / "requirements.lock").read_text(encoding="utf-8")
-
-    assert "argon2-cffi" in pyproject
-    assert "argon2-cffi" in requirements
-    assert "argon2-cffi==" in lock
-    assert "python-docx==" in lock
-    assert "--hash=sha256:" in lock
+    # Read the canonical list itself, not a second list of expected packages.
+    dependency_list = re.search(r"(?ms)^dependencies\s*=\s*(\[.*?^\])", pyproject)
+    assert dependency_list is not None
+    declared = [Requirement(value) for value in ast.literal_eval(dependency_list.group(1))]
+    locked = {}
+    for line in lock.replace("\\\n", " ").splitlines():
+        if not line or line.startswith((" ", "#")):
+            continue
+        requirement_text, hash_separator, _ = line.partition(" --hash=sha256:")
+        assert hash_separator, line
+        requirement = Requirement(requirement_text.strip())
+        locked[canonicalize_name(requirement.name)] = requirement
+    assert declared
+    for requirement in declared:
+        pinned = locked[canonicalize_name(requirement.name)]
+        assert pinned.specifier == requirement.specifier, requirement.name
+        assert str(pinned.marker) == str(requirement.marker), requirement.name
+    assert not (root / "requirements.txt").exists()
     assert "--trusted-host" not in lock
 
 
-def test_frontend_renders_sanitized_recognition_review_summary() -> None:
+def test_frontend_keeps_download_completion_without_recognition_review_card() -> None:
+    root = Path(__file__).resolve().parents[1]
     source = (
-        Path(__file__).resolve().parents[1]
-        / "resources" / "frontend" / "pages" / "index.html"
-    ).read_text(encoding="utf-8")
+        (root / "src" / "frontend" / "site" / "format.html").read_text(encoding="utf-8")
+        + (root / "src" / "frontend" / "site" / "assets" / "format.js").read_text(encoding="utf-8")
+    )
 
-    assert "需要人工复核" in source
-    assert "诊断结果未应用" in source
-    assert "识别结果已应用" in source
-    assert "renderRecognitionSummary(t.recognition_summary)" in source
-    assert "li.textContent=" in source
+    assert "recognitionSummary" not in source
+    assert "toggle-recognition-review" not in source
+    assert "需人工复核" not in source
+    assert "triggerDownload(lastDownloadUrl,lastDownloadName)" in source
+    assert "setTaskPhase('completed','下载完成','done')" in source
+    assert "lastDownloadName=name;" in source
+    assert "triggerDownload(lastDownloadUrl,name)" in source
+    assert "publishShell({result:{visible:true,retryDownload:false,downloadName:name}})" in source

@@ -127,7 +127,7 @@ class WpsHttpClient:
         headers = {
             "Accept": "application/json",
             "Cache-Control": "no-store",
-            "User-Agent": "DocxTool-WpsProtocolLoadTest/1.0 (authorized)",
+            "User-Agent": "WPSOneClickFormat-ProtocolLoadTest/1.0 (authorized)",
         }
         if payload is not None:
             body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(
@@ -517,7 +517,7 @@ def _register_user(
         "device": {
             "device_key": "wps-load-%s-%s-%s"
             % (run_label, user_index, secrets.token_hex(6)),
-            "device_name": "DocxTool Load Test %s" % user_index,
+            "device_name": "WPS一键排版工具压力测试 %s" % user_index,
             "platform": "windows",
             "app_version": APP_VERSION,
         },

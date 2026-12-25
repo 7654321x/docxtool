@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass
 import math
 
 from docx.opc.constants import RELATIONSHIP_TYPE as RT
@@ -23,9 +24,36 @@ from docxtool.document.engine.paragraph_styles import (
 )
 from docxtool.document.diagnostics.logging import logger
 from docxtool.document.errors import ExportError
+from docxtool.document.engine.style_catalog import _line_spacing_twips
+from docxtool.document.engine.typography import fit_mixed_runs_to_grid
 
 
 OFFICIAL_GRID_FONT_SIZE_PT = 16.0
+
+# Preserve the stored labels (including the historic 网络 spelling).
+_GRID_TYPES = {
+    "文字对齐字符网络": "linesAndChars", "文字对齐字符网格": "linesAndChars",
+    "指定行和字符网格": "linesAndChars", "只指定行网格": "lines",
+    "只指定字符网格": "snapToChars", "无网格": "default", "无": "default",
+}
+
+
+@dataclass
+class NativePageSettings(PageSettings):
+    """The native Writer's character pitch is relative to its final Normal size."""
+
+    grid_type: str = "linesAndChars"
+    grid_font_size_pt: float = OFFICIAL_GRID_FONT_SIZE_PT
+    preserve_section_layout: bool = False
+    format_story_distances: bool = False
+
+    @classmethod
+    def from_profile(cls, settings, rules):
+        grid_type = _GRID_TYPES.get(settings.grid_alignment)
+        if grid_type is None:
+            raise ValueError("WPS_FORMAT_CONFIG_FAILED")
+        size = rules[5].font_size_pt if len(rules) > 5 else OFFICIAL_GRID_FONT_SIZE_PT
+        return cls(**vars(settings), grid_type=grid_type, grid_font_size_pt=round(size * 2) / 2)
 
 
 def sectPr_with_preserved_header_footer_refs(sectPr, doc_part, source_parts, part_copier):
@@ -68,10 +96,20 @@ def sectPr_is_landscape(sectPr) -> bool:
         return False
     if pg_sz.get(qn("w:orient")) == "landscape":
         return True
-    try:
-        return int(pg_sz.get(qn("w:w"))) > int(pg_sz.get(qn("w:h")))
-    except (TypeError, ValueError):
+    raw_width = pg_sz.get(qn("w:w"))
+    raw_height = pg_sz.get(qn("w:h"))
+    if raw_width is None and raw_height is None:
         return False
+    if raw_width is None or raw_height is None:
+        raise ValueError("DOCX_SECTION_PAGE_SIZE_INCOMPLETE")
+    try:
+        width = int(raw_width)
+        height = int(raw_height)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("DOCX_SECTION_PAGE_SIZE_INVALID") from exc
+    if width <= 0 or height <= 0:
+        raise ValueError("DOCX_SECTION_PAGE_SIZE_INVALID")
+    return width > height
 
 
 def section_margins_cm(settings: PageSettings, is_landscape: bool) -> tuple[float, float, float, float]:
@@ -138,6 +176,84 @@ def _set_normal_style_font_size(document, font_size_pt: float) -> None:
             run_properties.remove(duplicate)
 
 
+def _matches_retained_grid(section, grid, settings, baseline):
+    """Use retained geometry only when it proves the requested character pitch."""
+    if (not isinstance(settings, NativePageSettings) or settings.chars_per_line <= 0
+            or grid.get(qn("w:type")) != settings.grid_type
+            or any(len(section.findall(qn("w:" + tag))) != 1 for tag in ("docGrid", "pgSz", "pgMar"))):
+        return False
+    size, margins = section.find(qn("w:pgSz")), section.find(qn("w:pgMar"))
+    try:
+        width = int(size.get(qn("w:w")))
+        left, right = (int(margins.get(qn("w:" + name))) for name in ("left", "right"))
+        count = int(grid.get(qn("w:charsPerLine"), settings.chars_per_line))
+        return (min(left, right) >= 0 and width > left + right and count == settings.chars_per_line
+                and int(margins.get(qn("w:gutter"), "0")) == 0
+                and int(grid.get(qn("w:charSpace"))) == doc_grid_char_space(width - left - right, count, baseline))
+    except (TypeError, ValueError, OverflowError):
+        return False
+
+
+def fit_mixed_body_paragraphs_to_grid(document, paragraph_elements: set, *, settings=None, retained=False) -> None:
+    """Apply run advance correction using each paragraph's final section grid.
+
+    A paragraph sectPr ends (rather than begins) its section. Walk backwards
+    after all section copying so landscape and retained source sections use
+    their own canonical charSpace, without recalculating the page geometry.
+    """
+    if not paragraph_elements:
+        return
+    baseline = _grid_baseline(settings)
+    section = document._element.body.sectPr
+    for paragraph in reversed(document.paragraphs):
+        properties = paragraph._p.pPr
+        if properties is not None and properties.sectPr is not None:
+            section = properties.sectPr
+        if paragraph._p not in paragraph_elements or section is None:
+            continue
+        grid = section.find(qn("w:docGrid"))
+        if grid is None or grid.get(qn("w:type")) not in ("linesAndChars", "snapToChars"):
+            continue
+        char_space = grid.get(qn("w:charSpace"))
+        if char_space is None or (retained and not _matches_retained_grid(section, grid, settings, baseline)):
+            continue
+        pitch_pt = baseline + int(char_space) / 4096
+        fit_mixed_runs_to_grid(paragraph, pitch_pt, baseline)
+
+
+def _grid_baseline(settings):
+    # charSpace is a delta from the document's Normal style, not a pitch.
+    return settings.grid_font_size_pt if isinstance(settings, NativePageSettings) else OFFICIAL_GRID_FONT_SIZE_PT
+
+
+def _append_doc_grid(sectPr, settings, content_width):
+    native = isinstance(settings, NativePageSettings)
+    kind = settings.grid_type if native else _GRID_TYPES.get(settings.grid_alignment, "linesAndChars")
+    baseline = _grid_baseline(settings)
+    doc_grid = OxmlElement("w:docGrid")
+    doc_grid.set(qn("w:type"), kind)
+    if kind in ("linesAndChars", "snapToChars"):
+        char_space = doc_grid_char_space(
+            round(content_width) if native else content_width, settings.chars_per_line, baseline,
+        )
+        doc_grid.set(qn("w:charsPerLine"), str(settings.chars_per_line))
+        doc_grid.set(qn("w:charSpace"), str(char_space))
+    if kind != "default":
+        doc_grid.set(qn("w:linesPerPage"), str(settings.lines_per_page))
+        doc_grid.set(qn("w:linePitch"), str(line_spacing_twips(settings)))
+    sectPr.append(doc_grid)
+    logger.debug(
+        "[网格] 类型=%s 基准字号=%spt 版心=%stwip charSpace=%s linePitch=%s",
+        kind, baseline, content_width, doc_grid.get(qn("w:charSpace")), doc_grid.get(qn("w:linePitch")),
+    )
+
+
+def set_story_distances(pg_mar, settings):
+    """Shared Web/native serialization of the two profile-owned story offsets."""
+    pg_mar.set(qn("w:header"), str(int(round(settings.header_top_cm * 567))))
+    pg_mar.set(qn("w:footer"), str(int(round(settings.footer_bottom_cm * 567))))
+
+
 def set_sectPr_page_layout(
     sectPr,
     settings: PageSettings,
@@ -179,36 +295,28 @@ def set_sectPr_page_layout(
     pg_mar.set(qn("w:bottom"), str(bottom_twips))
     pg_mar.set(qn("w:left"), str(left_twips))
     pg_mar.set(qn("w:right"), str(right_twips))
-    pg_mar.set(qn("w:header"), "0")
-    footer_twips = max(bottom_twips - int(round(0.7 * 567)), int(round(0.3 * 567)))
-    pg_mar.set(qn("w:footer"), str(footer_twips))
+    set_story_distances(pg_mar, settings)
 
     for old in sectPr.findall(qn("w:docGrid")):
         sectPr.remove(old)
     if settings.chars_per_line > 0 and settings.lines_per_page > 0 and doc_mode != "SCHEME":
         page_w = (29.7 if is_landscape else settings.page_width_cm) * 567
         if is_landscape and pg_sz is not None:
-            try:
-                page_w = int(pg_sz.get(qn("w:w"))) or page_w
-            except (TypeError, ValueError):
-                pass
+            raw_page_width = pg_sz.get(qn("w:w"))
+            if raw_page_width is not None:
+                try:
+                    parsed_page_width = int(raw_page_width)
+                except (TypeError, ValueError) as exc:
+                    raise ValueError("DOCX_SECTION_PAGE_WIDTH_INVALID") from exc
+                if parsed_page_width <= 0:
+                    raise ValueError("DOCX_SECTION_PAGE_WIDTH_INVALID")
+                page_w = parsed_page_width
         content_width = (
             page_w
             - int(pg_mar.get(qn("w:left")))
             - int(pg_mar.get(qn("w:right")))
         )
-        char_space = doc_grid_char_space(
-            content_width,
-            settings.chars_per_line,
-            OFFICIAL_GRID_FONT_SIZE_PT,
-        )
-        doc_grid = OxmlElement("w:docGrid")
-        doc_grid.set(qn("w:type"), "linesAndChars")
-        doc_grid.set(qn("w:charsPerLine"), str(settings.chars_per_line))
-        doc_grid.set(qn("w:linesPerPage"), str(settings.lines_per_page))
-        doc_grid.set(qn("w:charSpace"), str(char_space))
-        doc_grid.set(qn("w:linePitch"), str(line_spacing_twips(settings)))
-        sectPr.append(doc_grid)
+        _append_doc_grid(sectPr, settings, content_width)
 
 
 def write_doc_grid(section, settings: PageSettings, doc_mode: str = "") -> bool:
@@ -236,31 +344,7 @@ def write_doc_grid(section, settings: PageSettings, doc_mode: str = "") -> bool:
         page_w = round(settings.page_width_cm * twips_per_cm)
         left = round(settings.margin_left_cm * twips_per_cm)
         right = round(settings.margin_right_cm * twips_per_cm)
-    content_width = page_w - left - right
-    char_space = doc_grid_char_space(
-        content_width,
-        settings.chars_per_line,
-        OFFICIAL_GRID_FONT_SIZE_PT,
-    )
-    line_pitch = line_spacing_twips(settings)
-
-    logger.debug(
-        "[网格] 官方基准字号=%spt 版心=%stwip 每行=%s "
-        "charSpace=%s linePitch=%s",
-        OFFICIAL_GRID_FONT_SIZE_PT,
-        content_width,
-        settings.chars_per_line,
-        char_space,
-        line_pitch,
-    )
-
-    doc_grid = OxmlElement("w:docGrid")
-    doc_grid.set(qn("w:type"), "linesAndChars")
-    doc_grid.set(qn("w:charsPerLine"), str(settings.chars_per_line))
-    doc_grid.set(qn("w:linesPerPage"), str(settings.lines_per_page))
-    doc_grid.set(qn("w:charSpace"), str(char_space))
-    doc_grid.set(qn("w:linePitch"), str(line_pitch))
-    sectPr.append(doc_grid)
+    _append_doc_grid(sectPr, settings, page_w - left - right)
     return True
 
 
@@ -281,12 +365,13 @@ def apply_page_settings(
         STYLE_PROFILE_WPS_BUILTIN,
         STYLE_PROFILE_WPS_DOCXTOOL,
     }
+    styles_element = doc.styles._element
+    docDefaults = styles_element.find(qn("w:docDefaults"))
+    if docDefaults is None:
+        docDefaults = OxmlElement("w:docDefaults")
+        styles_element.insert(0, docDefaults)
+
     if not preserve_builtin_styles:
-        styles_element = doc.styles._element
-        docDefaults = styles_element.find(qn("w:docDefaults"))
-        if docDefaults is None:
-            docDefaults = OxmlElement("w:docDefaults")
-            styles_element.insert(0, docDefaults)
         rPrDefault = docDefaults.find(qn("w:rPrDefault"))
         if rPrDefault is None:
             rPrDefault = OxmlElement("w:rPrDefault")
@@ -301,13 +386,14 @@ def apply_page_settings(
             rPrDef.remove(old)
         for old in rPrDef.findall(qn("w:szCs")):
             rPrDef.remove(old)
-        for old_lang in rPrDef.findall(qn("w:lang")):
-            rPrDef.remove(old_lang)
-        lang = OxmlElement("w:lang")
-        lang.set(qn("w:val"), "en-US")
-        lang.set(qn("w:eastAsia"), "zh-CN")
-        lang.set(qn("w:bidi"), "ar-SA")
-        rPrDef.append(lang)
+        # Change the requested East Asian default only. Other slots or an absent explicit
+        # override are user data; do not inject English/Arabic into an unrelated profile.
+        if settings.east_asia_language != "preserve":
+            lang = rPrDef.find(qn("w:lang"))
+            if lang is None:
+                lang = OxmlElement("w:lang")
+                rPrDef.append(lang)
+            lang.set(qn("w:eastAsia"), settings.east_asia_language)
         df = OxmlElement("w:rFonts")
         df.set(qn("w:eastAsia"), "仿宋_GB2312")
         df.set(qn("w:ascii"), "仿宋_GB2312")
@@ -320,6 +406,26 @@ def apply_page_settings(
         szCs = OxmlElement("w:szCs")
         szCs.set(qn("w:val"), "32")
         rPrDef.append(szCs)
+
+    # python-docx 自带模板的 pPrDefault 带 w:after="200"（段后 10 磅）和 1.15 倍行距。
+    # 透传表格单元格绑定的 DCT-Preserved-* 源默认样式没有 basedOn 也不带 w:spacing，
+    # 会直接落到这里，因此默认值层必须与 Normal / DCT-* 对齐。
+    pPrDefault = docDefaults.find(qn("w:pPrDefault"))
+    if pPrDefault is None:
+        pPrDefault = OxmlElement("w:pPrDefault")
+        docDefaults.append(pPrDefault)
+    pPrDef = pPrDefault.find(qn("w:pPr"))
+    if pPrDef is None:
+        pPrDef = OxmlElement("w:pPr")
+        pPrDefault.append(pPrDef)
+    for old in pPrDef.findall(qn("w:spacing")):
+        pPrDef.remove(old)
+    default_spacing = OxmlElement("w:spacing")
+    default_spacing.set(qn("w:before"), "0")
+    default_spacing.set(qn("w:after"), "0")
+    default_spacing.set(qn("w:line"), str(_line_spacing_twips(settings)))
+    default_spacing.set(qn("w:lineRule"), "exact")
+    pPrDef.append(default_spacing)
 
     style = None
     if not preserve_builtin_styles:
@@ -349,25 +455,6 @@ def apply_page_settings(
 
     for section in doc.sections:
         set_sectPr_page_layout(section._sectPr, settings, doc_mode)
-        grid = section._sectPr.find(qn("w:docGrid"))
-        margins = section._sectPr.find(qn("w:pgMar"))
-        page_size = section._sectPr.find(qn("w:pgSz"))
-        if grid is not None and margins is not None and page_size is not None:
-            content_width = (
-                int(page_size.get(qn("w:w")))
-                - int(margins.get(qn("w:left")))
-                - int(margins.get(qn("w:right")))
-            )
-            logger.debug(
-                "[网格] profile=%s 官方基准字号=%spt 版心=%stwip "
-                "每行=%s charSpace=%s linePitch=%s",
-                resolved_style_profile,
-                OFFICIAL_GRID_FONT_SIZE_PT,
-                content_width,
-                settings.chars_per_line,
-                grid.get(qn("w:charSpace")),
-                grid.get(qn("w:linePitch")),
-            )
 
     logger.debug(
         "[页面] 边距 上%s 下%s 左%s 右%s cm",

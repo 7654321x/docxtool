@@ -13,7 +13,9 @@ class LayoutPolicy(str, Enum):
 
 
 _COLUMN_SEPARATOR_RE = re.compile(r"(?:\t+| {2,}|\u3000+|\u00a0+)")
-_OBJECT_TYPES = frozenset({"__table__", "__image__", "__object_caption__", "__letterhead__"})
+_OBJECT_TYPES = frozenset({
+    "__table__", "__image__", "__object_caption__", "__letterhead__", "__preserved_source__", "__preserved_block__",
+})
 
 
 def _column_count(text: str) -> int:

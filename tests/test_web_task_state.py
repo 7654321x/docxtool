@@ -63,6 +63,7 @@ def test_public_task_state_redacts_sensitive_fields_and_uses_queue_message() -> 
     )
 
     assert state["status"] == "queued"
+    assert state["phase"] == "queued"
     assert state["queue_position"] == 1
     assert "output_path" not in state
     assert "error" not in state
@@ -91,9 +92,41 @@ def test_public_task_state_falls_back_to_loader_when_memory_owner_mismatch() -> 
     )
 
     assert calls == [("task-a", "owner-b")]
-    assert state["owner_id"] == "owner-b"
+    assert "owner_id" not in state  # ownership checked internally, never disclosed
     assert state["message"] == "正在排版"
+    assert state["phase"] == "processing"
     assert "ua" not in state
+
+
+def test_public_task_v1_and_v2_never_include_unapproved_persistence_fields() -> None:
+    lock = threading.Lock()
+    payload = {
+        "owner_id": "owner-1", "status": "done", "phase": "completed",
+        "processing_options": '{"secret":"private"}', "original_filename": "secret.docx",
+        "output_path": r"C:\\sensitive\\secret.docx", "log_filename": "secret.log",
+        "new_database_column": "would-leak-with-blacklist",
+        "error_message": "secret document path",
+        "error_code": "OUTPUT_DOCX_INVALID", "paragraphs": 40,
+    }
+    for version in (1, 2):
+        result = public_task_state(
+            "task-1", "owner-1", tasks={"task-1": payload},
+            tasks_lock=lock, task_queue=OrderedDict(),
+            queue_cond=threading.Condition(), load_task=lambda *_: {},
+            version=version,
+        )
+        assert result["status"] == "done"
+        assert result["error_code"] == "OUTPUT_DOCX_INVALID"
+        assert result["paragraphs"] == 40
+        for key in ("owner_id", "processing_options", "original_filename",
+                    "output_path", "log_filename", "new_database_column",
+                    "error_message"):
+            assert key not in result
+    assert public_task_state(
+        "task-1", "other-owner", tasks={"task-1": payload}, tasks_lock=lock,
+        task_queue=OrderedDict(), queue_cond=threading.Condition(),
+        load_task=lambda *_: {}, version=2,
+    ) == {}
 
 
 def test_public_recognition_summary_contains_review_counts_without_text() -> None:

@@ -46,6 +46,8 @@ def _init_db(connect) -> None:
             processing_options TEXT,
             preset_id TEXT,
             owner_id TEXT,
+            web_device_id TEXT DEFAULT '',
+            format_mode TEXT NOT NULL DEFAULT '',
             created_at TEXT,
             started_at TEXT,
             done_at TEXT
@@ -71,6 +73,7 @@ def test_record_task_queued_inserts_and_upserts_metadata() -> None:
             "{}",
             "preset-a",
             "owner-a",
+            web_device_id="device_first123456",
             connect=connect,
             sql_lock=lock,
             now_func=lambda: "2026-08-02 01:00:00",
@@ -85,6 +88,7 @@ def test_record_task_queued_inserts_and_upserts_metadata() -> None:
             "{\"mode\":\"smart\"}",
             "preset-b",
             "owner-b",
+            web_device_id="device_second123456",
             connect=connect,
             sql_lock=lock,
             now_func=lambda: "2026-08-02 01:01:00",
@@ -96,11 +100,13 @@ def test_record_task_queued_inserts_and_upserts_metadata() -> None:
 
     assert row["status"] == "queued"
     assert row["ip"] == "203.0.113.10"
+    assert row["client_ip"] == "203.0.113.10"
     assert row["filename"] == "input2.docx"
     assert row["safe_download_filename"] == "formatted-input2.docx"
     assert row["processing_options"] == "{\"mode\":\"smart\"}"
     assert row["preset_id"] == "preset-b"
     assert row["owner_id"] == "owner-b"
+    assert row["web_device_id"] == "device_second123456"
     assert row["done_at"] == ""
 
 

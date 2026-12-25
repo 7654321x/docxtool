@@ -8,9 +8,9 @@
 from __future__ import annotations
 
 import copy
-import os
 from typing import Callable, List
 
+from docxtool.document.importing.physical_document import iter_physical_blocks
 from docxtool.document.importing.images import (
     is_object_caption,
     is_standalone_image_paragraph,
@@ -38,17 +38,20 @@ def open_docx_document(
     与旧 ``DocxImporter.load()`` 保持一致，调用方仍持有可 monkeypatch 的
     ``repair_broken_rels_func`` 边界。
     """
-    repaired_filepath = repair_broken_rels_func(filepath)
+    from .preflight import prepare_docx
+
     try:
-        return document_factory(repaired_filepath)
+        with prepare_docx(
+            filepath, repair_broken_rels_func=repair_broken_rels_func
+        ) as prepared:
+            doc = document_factory(str(prepared.path))
+            # Provenance belongs to this document object, not to a temporary
+            # path which may disappear after physical import.
+            setattr(doc, "_docxtool_preflight_actions", prepared.actions)
+            return doc
     except Exception as exc:
-        raise import_error_type(f"无法打开文件: {type(exc).__name__}") from exc
-    finally:
-        if repaired_filepath != filepath:
-            try:
-                os.unlink(repaired_filepath)
-            except OSError:
-                cleanup_warning("[修复] 临时 DOCX 清理失败")
+        error_code = getattr(exc, "code", type(exc).__name__)
+        raise import_error_type(f"无法打开文件: {error_code}") from exc
 
 
 def read_body_blocks(
@@ -77,7 +80,16 @@ def read_body_blocks(
     paragraph_index = 0
     numbering_ordinals: dict[tuple[int, int], int] = {}
     body_index = 0
-    for child in document._body._element.iterchildren():
+    # Plain text tokens cannot represent relationships, fields or math.
+    # A complex field can span several physical paragraphs.
+    semantic_tags = {qn(name) for name in (
+        "w:fldChar", "w:instrText", "w:fldSimple", "w:hyperlink", "w:sym",
+        "w:footnoteReference", "w:endnoteReference", "w:noBreakHyphen",
+        "w:softHyphen", "w:ptab", "w:sdt", "m:oMath", "m:oMathPara",
+    )}
+    field_depth = 0
+    for physical in iter_physical_blocks(document):
+        child = physical.element
         if child.tag == qn("w:p"):
             paragraph = DocxParagraph(child, document._body)
             paragraph_features = extract_features_func(paragraph, paragraph_index)
@@ -110,10 +122,22 @@ def read_body_blocks(
             sect_pr = extract_paragraph_sectPr(paragraph)
             collect_section_header_footer_parts(document, sect_pr, data)
             paragraph_index += 1
+            preserve_inline = field_depth > 0
+            for node in child.iter():
+                if node.tag in semantic_tags:
+                    preserve_inline = True
+                    if node.tag == qn("w:fldChar"):
+                        kind = node.get(qn("w:fldCharType"))
+                        if kind == "begin":
+                            field_depth += 1
+                        elif kind == "end":
+                            field_depth = max(0, field_depth - 1)
             if body_index in protected_letterhead_indexes:
                 raw_blocks.append(("letterhead_paragraph_xml", paragraph))
             elif paragraph_features.contains_image:
                 raw_blocks.append(("paragraph_xml", paragraph))
+            elif preserve_inline:
+                raw_blocks.append(("semantic_paragraph_xml", paragraph, paragraph_features))
             elif (
                 strict_preservation
                 or paragraph.text.strip()
@@ -123,6 +147,8 @@ def read_body_blocks(
                 raw_blocks.append(
                     ("paragraph", paragraph, paragraph_features, inline_tokens, sect_pr)
                 )
+        elif child.tag in {qn("w:sdt"), qn("m:oMathPara"), qn("m:oMath")}:
+            raw_blocks.append(("semantic_body_xml", child, document.part))
         elif child.tag == qn("w:tbl"):
             table = DocxTable(child, document._body)
             data.source_body_blocks.append(("table", None, table))
@@ -158,6 +184,9 @@ def read_body_blocks(
 
     format_scope = data.format_scope
     if format_scope is not None:
+        if any(block[0] == "semantic_body_xml" for block in raw_blocks):
+            from docxtool.document.errors import ExportError
+            raise ExportError("所选页包含无法按段定位的正文控件或公式，请改用全文排版")
         selected = format_scope.source_physical_paragraph_indexes
         source_index_by_element = {
             id(source_block[2]._element): source_block[1]
@@ -171,7 +200,7 @@ def read_body_blocks(
             and (
                 (
                     block[2].source_physical_paragraph_index
-                    if block[0] in {"paragraph", "protected_paragraph_xml"}
+                    if block[0] in {"paragraph", "protected_paragraph_xml", "semantic_paragraph_xml"}
                     else source_index_by_element[id(block[1]._element)]
                 )
                 in selected

@@ -420,3 +420,32 @@ def test_real_page_break_xml_is_detected_without_text_spacing():
     structure = analyze_document_structure(data)
     assert len(structure.attachments) == 1
     assert any(node.tag == qn("w:pageBreakBefore") for node in value._p.iter())
+
+
+@pytest.mark.parametrize("label, expected", [
+    ("附件2：问题整改记录表与示例图片。", [1, 2]),
+    ("请参见附件2：问题整改记录表。", [1]),
+    ("附件2：另一份不在目录的材料。", [1]),
+])
+@pytest.mark.parametrize("with_page_break", [True, False])
+def test_declared_attachment_title_in_protected_picture_paragraph(label, expected, with_page_break):
+    source = Document().add_paragraph(label)
+    data = DocumentData(paragraphs=[
+        paragraph("标题", "title"), paragraph("正文", "body"),
+        paragraph("附件：1. 公共服务核查清单", "attachment_note"),
+        paragraph("2. 问题整改记录表", "attachment_note_item"),
+        paragraph("附件1", "attachment_page_mark", tokens=[InlineToken("page_break")] if with_page_break else []),
+        paragraph("公共服务核查清单", "attachment_title"),
+        paragraph("附件正文", "attachment_body"),
+        paragraph("", "__image__", meta={"image_xml": source}),
+        paragraph("", "__table__"),
+    ])
+    result = analyze_document_structure(data)
+    assert [item.ordinal for item in result.attachments] == expected
+    assert data.paragraphs[7].type_id == "__image__"
+    assert source.text == label
+    if len(expected) == 2:
+        second = result.attachments[1]
+        assert second.title_elements[0].text == label
+        assert second.starts_after_page_break is False
+        assert any(item.kind == ElementKind.TABLE for item in second.content_elements)

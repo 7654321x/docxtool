@@ -1,6 +1,13 @@
 from __future__ import annotations
 
-from docxtool.web.server_runtime import print_cli_help, run_http_service
+import logging
+
+from docxtool.document.diagnostics import logging as diagnostics_logging
+from docxtool.web.server_runtime import (
+    DocxToolThreadingHTTPServer,
+    print_cli_help,
+    run_http_service,
+)
 
 
 def test_print_cli_help_writes_existing_usage_lines() -> None:
@@ -121,3 +128,162 @@ def test_run_http_service_starts_in_existing_order_and_closes_on_interrupt() -> 
         "Ctrl+C 停止",
         "\n已停止",
     ]
+
+
+def test_run_http_service_starts_and_stops_dev_reload_service() -> None:
+    """开发服务退出时应释放 live reload watcher。"""
+    calls: list[str] = []
+
+    class FakeSocket:
+        def setsockopt(self, *_args) -> None:
+            return None
+
+    class FakeServer:
+        socket = FakeSocket()
+
+        def __init__(self, _address, _handler) -> None:
+            return None
+
+        def serve_forever(self) -> None:
+            raise KeyboardInterrupt
+
+        def server_close(self) -> None:
+            calls.append("server_close")
+
+    run_http_service(
+        argv=["server.py"],
+        server_class=FakeServer,
+        handler_class=object,
+        bind_address=lambda: ("127.0.0.1", 9527),
+        startup_urls=lambda: {"tool": "http://127.0.0.1:9527", "admin_login": ""},
+        public_urls=lambda: {"frontend": "https://example.test", "admin_login": ""},
+        validate_secrets=lambda: None,
+        startup_cleanup=lambda: None,
+        init_database=lambda: None,
+        recover_inflight_tasks=lambda: None,
+        ensure_workers_started=lambda: None,
+        max_workers=1,
+        max_queue=1,
+        max_size=1,
+        rate_window=1,
+        production_mode=False,
+        dev_mode=True,
+        start_dev_reload=lambda _server: calls.append("reload_start"),
+        stop_dev_reload=lambda _server: calls.append("reload_stop"),
+        printer=lambda _line: None,
+    )
+
+    assert calls == ["reload_start", "reload_stop", "server_close"]
+
+
+def test_dev_reload_start_failure_is_logged_and_web_service_continues(caplog) -> None:
+    class FakeSocket:
+        def setsockopt(self, *_args) -> None:
+            return None
+
+    class FakeServer:
+        socket = FakeSocket()
+
+        def __init__(self, _address, _handler) -> None:
+            return None
+
+        def serve_forever(self) -> None:
+            raise KeyboardInterrupt
+
+        def server_close(self) -> None:
+            return None
+
+    messages = []
+
+    def fail_reload(_server):
+        raise RuntimeError("private watcher path")
+
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.server_runtime"):
+        run_http_service(
+            argv=["server.py"],
+            server_class=FakeServer,
+            handler_class=object,
+            bind_address=lambda: ("127.0.0.1", 9527),
+            startup_urls=lambda: {"tool": "http://127.0.0.1:9527", "admin_login": ""},
+            public_urls=lambda: {"frontend": "https://example.test", "admin_login": ""},
+            validate_secrets=lambda: None,
+            startup_cleanup=lambda: None,
+            init_database=lambda: None,
+            recover_inflight_tasks=lambda: None,
+            ensure_workers_started=lambda: None,
+            max_workers=1,
+            max_queue=1,
+            max_size=1,
+            rate_window=1,
+            production_mode=False,
+            dev_mode=True,
+            start_dev_reload=fail_reload,
+            stop_dev_reload=lambda _server: None,
+            printer=messages.append,
+        )
+
+    failure = next(record for record in caplog.records if getattr(record, "event", "") == "web.dev_reload.start.failed")
+    assert failure.error_type == "RuntimeError"
+    assert "private watcher path" not in caplog.text
+    assert "前端开发刷新 watcher 启动失败，Web 服务继续运行" in messages
+
+
+def test_http_server_handle_error_logs_redacted_failure_without_traceback(caplog):
+    error = RuntimeError("private request body and local path")
+
+    with caplog.at_level(logging.DEBUG, logger=diagnostics_logging.LOGGER_NAME):
+        try:
+            raise error
+        except RuntimeError:
+            DocxToolThreadingHTTPServer.handle_error(None, None, None)
+
+    failure = next(
+        record for record in caplog.records
+        if getattr(record, "event", "") == "web.http.request.failed"
+    )
+    assert failure.stage == "request_thread"
+    assert failure.exception_chain == "RuntimeError"
+    assert "private request body and local path" not in caplog.text
+    assert "Traceback" not in caplog.text
+
+
+def test_http_server_handle_error_does_not_duplicate_dispatch_diagnostic(caplog):
+    logger = logging.getLogger("docx_tool.web.http")
+    error = RuntimeError("private route error")
+
+    with caplog.at_level(logging.DEBUG, logger=diagnostics_logging.LOGGER_NAME):
+        diagnostics_logging.log_event(
+            logger,
+            logging.ERROR,
+            "web.http.request.failed",
+            "HTTP 请求处理发生未预期异常，当前请求未能完成",
+            module="web",
+            component="http",
+            fields={"stage": "request_dispatch"},
+            error=error,
+        )
+        try:
+            raise error
+        except RuntimeError:
+            DocxToolThreadingHTTPServer.handle_error(None, None, None)
+
+    assert sum(
+        getattr(record, "event", "") == "web.http.request.failed"
+        for record in caplog.records
+    ) == 1
+    assert "private route error" not in caplog.text
+
+
+def test_http_server_handle_error_ignores_expected_client_disconnect(caplog):
+    error = BrokenPipeError("private client detail")
+
+    with caplog.at_level(logging.DEBUG, logger=diagnostics_logging.LOGGER_NAME):
+        try:
+            raise error
+        except BrokenPipeError:
+            DocxToolThreadingHTTPServer.handle_error(None, None, None)
+
+    assert not any(
+        getattr(record, "event", "") == "web.http.request.failed"
+        for record in caplog.records
+    )

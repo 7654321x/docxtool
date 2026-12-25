@@ -8,19 +8,17 @@ from docxtool.document.recognition.document_mode import (
     has_doc_type_keyword,
     has_title_keyword,
 )
+from docxtool.document.role_shape import ROLE_HINT_RE
 from docxtool.document.recognition.colon import is_standalone_addressing_text
+from docxtool.document.text.title_shapes import contains_speech_title_marker
 
-_ROLE_KEYWORD_RE = re.compile(
-    r"局长|主任|书记|主席|部长|处长|科长|司长|厅长|市长|县长"
-    r"|区长|镇长|乡长|院长|校长|政委|总工|组长|队长|秘书长"
-    r"|委员|常委|召集人|负责人|联系人|审定人|审核人|签发人"
-)
-_SPEECH_TITLE_RE = re.compile(r"发言|讲话|致辞|主持词")
+# Compatibility alias: role vocabulary is canonical in document.role_shape.
+_ROLE_KEYWORD_RE = ROLE_HINT_RE
 _ROLE_NAME_WITH_GAP_RE = re.compile(r"[\u4e00-\u9fff、，,·]{2,28}\s{2,}[\u4e00-\u9fff·]{2,6}")
 _ROLE_KEYWORD_WITH_NAME_RE = re.compile(r"[\u4e00-\u9fff、，,·]{2,28}\s+[\u4e00-\u9fff·]{2,6}")
 _BARE_CHINESE_NAME_RE = re.compile(r"[\u4e00-\u9fff]{2,6}")
-_YEAR_LINE_RE = re.compile(r"\d{4}年")
-_YEAR_ANNUAL_RE = re.compile(r"\d{4}年度")
+_YEAR_LINE_RE = re.compile(r"\d{4}\s*年")
+_YEAR_ANNUAL_RE = re.compile(r"\d{4}\s*年度")
 _SENTENCE_END_RE = re.compile(r"[。！？；]$")
 _SENTENCE_MARK_RE = re.compile(r"[。！？；]")
 _SPACED_TEXT_RE = re.compile(r"\S\s{2,}\S")
@@ -146,8 +144,8 @@ def legacy_role_name_score(text: str, previous_title: str, *, contains_colon: bo
     if _ROLE_KEYWORD_RE.search(value) and role_keyword_match:
         return 110
     if _ROLE_KEYWORD_RE.search(value) and not re.search(r"\s", value):
-        return 95 if _SPEECH_TITLE_RE.search(previous_title or "") else 80
-    if _SPEECH_TITLE_RE.search(previous_title or "") and _BARE_CHINESE_NAME_RE.fullmatch(value):
+        return 95 if contains_speech_title_marker(previous_title or "") else 80
+    if contains_speech_title_marker(previous_title or "") and _BARE_CHINESE_NAME_RE.fullmatch(value):
         return 92
     if has_doc_type_keyword(previous_title) and len(value) < 20 and not contains_colon:
         return 75

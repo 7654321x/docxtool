@@ -28,9 +28,16 @@ _RESERVATIONS: dict[str, int] = {}
 _RESERVATIONS_LOCK = threading.RLock()
 
 
-def _normalized_roots(paths: Iterable[str | os.PathLike[str]]) -> list[Path]:
+def normalize_managed_storage_roots(
+    paths: Iterable[str | os.PathLike[str]],
+) -> list[Path]:
+    """Normalize lexical absolute paths without resolving away root symlinks."""
     candidates = sorted(
-        {Path(path).expanduser().resolve(strict=False) for path in paths if str(path)},
+        {
+            Path(os.path.abspath(os.fspath(Path(path).expanduser())))
+            for path in paths
+            if str(path)
+        },
         key=lambda item: (len(item.parts), str(item).lower()),
     )
     roots: list[Path] = []
@@ -77,7 +84,7 @@ def _path_size(path: Path) -> int:
 
 def managed_storage_usage_bytes(paths: Iterable[str | os.PathLike[str]]) -> int:
     """Return the total size of unique managed roots without following links."""
-    return sum(_path_size(path) for path in _normalized_roots(paths))
+    return sum(_path_size(path) for path in normalize_managed_storage_roots(paths))
 
 
 def _disk_probe_path(path: Path) -> Path:
@@ -91,10 +98,19 @@ def storage_capacity_status(
     policy: StorageCapacityPolicy,
     paths: Iterable[str | os.PathLike[str]],
     incoming_bytes: int = 0,
+    *,
+    managed_bytes: int | None = None,
 ) -> dict[str, int | bool]:
-    """Calculate managed-capacity and free-space admission for one write."""
-    roots = _normalized_roots(paths)
-    managed_bytes = managed_storage_usage_bytes(roots)
+    """Calculate managed-capacity and free-space admission for one write.
+
+    Admission callers omit managed_bytes and always receive a fresh measurement;
+    readiness may supply its short-lived monitoring snapshot.
+    """
+    roots = normalize_managed_storage_roots(paths)
+    if managed_bytes is None:
+        managed_bytes = managed_storage_usage_bytes(roots)
+    else:
+        managed_bytes = max(0, int(managed_bytes))
     with _RESERVATIONS_LOCK:
         reserved_bytes = sum(_RESERVATIONS.values())
     free_values = []

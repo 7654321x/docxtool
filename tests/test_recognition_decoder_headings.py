@@ -1,8 +1,11 @@
 """Tests split from test_recognition_decoder.py by responsibility."""
 
 from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+from typing import Optional
 
 from docx import Document
+import pytest
 from docxtool.document.engine import export_doc
 import docxtool.document.recognition.decoder as decoder
 from docxtool.document.recognition.candidates import Candidate
@@ -18,7 +21,51 @@ from docxtool.document.style_config import PageSettings
 
 
 
-from tests.support.recognition_helpers import _document, _paragraph, _rules
+from tests.support.recognition_helpers import (
+    _assert_lines_and_locators,
+    _document,
+    _paragraph,
+    _recognize_lines,
+    _rules,
+)
+
+
+@pytest.mark.parametrize("via_docx", (False, True), ids=("decoder", "docx"))
+@pytest.mark.parametrize("with_body_gap", (False, True), ids=("adjacent", "body-gap"))
+def test_explicit_skipped_heading_level_is_preserved_and_reviewed(
+    tmp_path, via_docx, with_body_gap
+) -> None:
+    lines = ["工作情况报告", "各项重点任务稳步推进，服务质量持续提升。", "一、工作安排"]
+    expected_types = ["title", "body", "heading1"]
+    if with_body_gap:
+        lines.append("具体工作内容说明如下，请各单位抓好落实。")
+        expected_types.append("body")
+    child_index = len(lines)
+    lines.extend(["1.组织保障", "下一步将继续加强监督管理，切实提高服务质量。"])
+    expected_types.extend(["heading3", "body"])
+
+    data = _recognize_lines(lines, tmp_path, via_docx=via_docx)
+
+    assert [item.type_id for item in data.paragraphs] == expected_types
+    diagnostic = data.recognition_diagnostics["paragraphs"][child_index]
+    assert "heading3" not in diagnostic["vetoed_candidate_types"]
+    assert "missing-parent-heading" in diagnostic["heading_context_evidence"]
+    assert diagnostic["review_level"] == "review"
+    assert diagnostic["review_reasons"] == ["HEADING_SEQUENCE_CONFLICT"]
+    _assert_lines_and_locators(data, lines)
+
+
+def test_legacy_import_keeps_its_existing_skipped_heading_repair(tmp_path) -> None:
+    lines = [
+        "工作情况报告", "各项重点任务稳步推进，服务质量持续提升。",
+        "一、工作安排", "1.组织保障",
+    ]
+
+    data = _recognize_lines(lines, tmp_path, via_docx=True, recognition_mode="legacy")
+
+    assert [item.type_id for item in data.paragraphs] == ["title", "body", "heading1", "heading2"]
+    assert data.recognition_diagnostics["result_applied"] is False
+    _assert_lines_and_locators(data, lines)
 
 
 def test_duplicate_heading_sequence_is_applied_but_marked_for_review() -> None:
@@ -424,6 +471,60 @@ def test_table_boundary_blocks_title_continuation():
     assert data.recognition_diagnostics["candidate_trace"][1]["boundary_before"] is True
     assert data.paragraphs[2].meta["recognition_type"] != "title_continuation"
 
+
+def _title_continuation_boundary_document(
+    *,
+    page_break_before: bool = False,
+    page_break_after: bool = False,
+    section_break: bool = False,
+    separator_type: Optional[str] = None,
+):
+    title = _paragraph("主标题", "title", 0, alignment="CENTER")
+    if page_break_after:
+        title.inline_tokens = [SimpleNamespace(kind="page_break")]
+    if section_break:
+        title.meta["sectPr"] = object()
+    continuation = _paragraph(
+        "补充说明",
+        "body",
+        2 if separator_type else 1,
+        alignment="CENTER",
+        page_break_before=page_break_before,
+    )
+    paragraphs = [title]
+    if separator_type:
+        paragraphs.append(_paragraph("", separator_type, 1))
+    paragraphs.append(continuation)
+    return _document(*paragraphs), continuation
+
+
+@pytest.mark.parametrize(
+    ("boundary_options", "expected_boundary"),
+    [
+        ({}, False),
+        ({"page_break_before": True}, True),
+        ({"page_break_after": True}, True),
+        ({"section_break": True}, True),
+        ({"separator_type": "__table__"}, True),
+        ({"separator_type": "__image__"}, True),
+    ],
+    ids=("no-boundary", "page-before", "page-after", "section", "table", "image"),
+)
+def test_physical_boundaries_control_title_continuation(
+    boundary_options,
+    expected_boundary,
+) -> None:
+    data, continuation = _title_continuation_boundary_document(**boundary_options)
+
+    apply_recognition(data)
+
+    trace = data.recognition_diagnostics["candidate_trace"][1]
+    assert trace["boundary_before"] is expected_boundary
+    if expected_boundary:
+        assert continuation.meta["recognition_type"] != "title_continuation"
+    else:
+        assert continuation.meta["recognition_type"] == "title_continuation"
+
 def test_wrong_legacy_and_docxtool_style_do_not_override_dispatch():
     paragraph = _paragraph("国发〔2026〕23号", "title", 0, style_name="DCT-Title", legacy_type_id="title")
     data = _document(paragraph)
@@ -621,9 +722,9 @@ def test_diagnostics_use_candidates_from_final_winning_beam(monkeypatch) -> None
             if context.index == 0:
                 return [
                     Candidate(ParagraphType.BODY, 0.60, self.name, ("start-body",), section_hint=SectionKind.BODY),
-                    Candidate(ParagraphType.ADDRESSING, 0.55, self.name, ("start-addressing",), section_hint=SectionKind.RECIPIENT),
+                    Candidate(ParagraphType.RECIPIENT, 0.55, self.name, ("start-addressing",), section_hint=SectionKind.RECIPIENT),
                 ]
-            if context.index == 1 and context.previous_type == ParagraphType.ADDRESSING:
+            if context.index == 1 and context.previous_type == ParagraphType.RECIPIENT:
                 return [
                     Candidate(ParagraphType.HEADING_1, 1.00, self.name, ("after-addressing",), section_hint=SectionKind.BODY),
                 ]
@@ -648,3 +749,29 @@ def test_diagnostics_use_candidates_from_final_winning_beam(monkeypatch) -> None
     assert diagnostics[1]["candidate_types"] == ["heading1"]
     assert diagnostics[1]["provider"].startswith("branching:after-addressing")
     assert diagnostics[1]["selected_candidate_score"] == 1.0
+
+
+def test_direct_meeting_context_line_closes_title_without_date() -> None:
+    data = _document(
+        _paragraph("严肃换届纪律专题谈话提纲", "title", 0, alignment="CENTER"),
+        _paragraph("在区政协第九届第一次会议主席团第一次会议上", "title", 1, alignment="CENTER"),
+        _paragraph("区政协党组书记、主席  邓文", "role_name", 2, alignment="CENTER"),
+        _paragraph("同志们：", "addressing", 3),
+    )
+
+    apply_recognition(data)
+
+    assert data.paragraphs[0].type_id == "title"
+    assert data.paragraphs[1].type_id == "location_line"
+    assert data.paragraphs[1].meta["recognition_provider"].startswith("front-metadata:")
+
+
+def test_standalone_meeting_context_line_is_main_title() -> None:
+    data = _document(
+        _paragraph("在区政协第九届第一次会议主席团第一次会议上", "body", 0, alignment="CENTER"),
+        _paragraph("同志们：", "body", 1),
+    )
+
+    apply_recognition(data)
+
+    assert data.paragraphs[0].type_id == "title"

@@ -1,3 +1,5 @@
+import logging
+
 import pytest
 
 from docxtool.web import app as server
@@ -17,7 +19,7 @@ from docxtool.web.config import (
 )
 
 
-def test_web_config_parse_helpers_are_stable() -> None:
+def test_web_config_parse_helpers_are_stable(caplog) -> None:
     """配置解析函数传入字符串或环境映射时，应返回稳定的布尔和整数。"""
     assert parse_bool("true", False) is True
     assert parse_bool("false", True) is False
@@ -27,7 +29,11 @@ def test_web_config_parse_helpers_are_stable() -> None:
     with pytest.raises(ValueError, match="PRODUCTION_MODE"):
         parse_strict_bool("unknown", "PRODUCTION_MODE")
     assert parse_int_env("COUNT", 3, {"COUNT": "8"}) == 8
-    assert parse_int_env("COUNT", 3, {"COUNT": "bad"}) == 3
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.config"):
+        assert parse_int_env("COUNT", 3, {"COUNT": "bad"}) == 3
+    failure = next(record for record in caplog.records if getattr(record, "event", "") == "web.config.integer_parse.failed")
+    assert failure.error_type == "ValueError"
+    assert "bad" not in caplog.text
 
 
 def test_frontend_origin_and_cookie_secure_helpers() -> None:
@@ -67,6 +73,7 @@ def test_direct_admin_console_origin_rejects_paths_and_secure_cookie_on_http() -
 def _load_security_config(monkeypatch, **overrides):
     values = {
         "PRODUCTION_MODE": "true",
+        "BIND_HOST": "0.0.0.0",
         "FRONTEND_ORIGIN": "https://docx.toolpp.cn",
         "ADMIN_CONSOLE_ORIGIN": "https://docx.toolpp.cn",
         "COOKIE_SECURE": "true",
@@ -74,6 +81,8 @@ def _load_security_config(monkeypatch, **overrides):
         "TRUST_PROXY_HEADERS": "true",
     }
     values.update(overrides)
+    if "BIND_HOST" not in overrides:
+        values["BIND_HOST"] = "0.0.0.0" if values["PRODUCTION_MODE"].strip().lower() == "true" else "127.0.0.1"
     for name, value in values.items():
         monkeypatch.setenv(name, value)
     return load_environment_config(lambda name, _default: f"test-{name}")
@@ -85,6 +94,20 @@ def test_production_mode_uses_strict_boolean_configuration(monkeypatch, value, e
     config = _load_security_config(monkeypatch, PRODUCTION_MODE=value)
 
     assert config.production_mode is expected
+
+
+def test_dev_mode_defaults_off_and_is_rejected_with_production(monkeypatch) -> None:
+    """开发刷新默认关闭，且不得随生产模式暴露。"""
+    monkeypatch.delenv("DOCXTOOL_DEV_MODE", raising=False)
+    config = load_environment_config(lambda name, _default: f"test-{name}")
+    assert config.dev_mode is False
+
+    monkeypatch.setenv("DOCXTOOL_DEV_MODE", "true")
+    config = load_environment_config(lambda name, _default: f"test-{name}")
+    assert config.dev_mode is True
+
+    with pytest.raises(SystemExit, match="DOCXTOOL_DEV_MODE"):
+        _load_security_config(monkeypatch, DOCXTOOL_DEV_MODE="true")
 
 
 @pytest.mark.parametrize(
@@ -122,3 +145,30 @@ def test_cors_config_module_matches_app_facade() -> None:
     assert server.cors_headers_for_request(origin, frontend_origin=origin) == expected
     assert expected["Access-Control-Allow-Origin"] == origin
     assert "X-CSRF-Token" in expected["Access-Control-Allow-Headers"]
+    assert "X-Format-Mode" in expected["Access-Control-Allow-Headers"]
+    assert "X-Paper-Template-Id" in expected["Access-Control-Allow-Headers"]
+    assert "X-DocxTool-Web-Device-ID" in expected["Access-Control-Allow-Headers"]
+
+
+def test_bind_host_defaults_to_loopback_in_development_and_public_in_production(monkeypatch) -> None:
+    monkeypatch.delenv("BIND_HOST", raising=False)
+    monkeypatch.delenv("PRODUCTION_MODE", raising=False)
+    development = load_environment_config(lambda name, _default: f"test-{name}")
+    assert development.bind_host == "127.0.0.1"
+
+    production = _load_security_config(monkeypatch)
+    assert production.bind_host == "0.0.0.0"
+    assert production.admin_session_ttl_seconds == 12 * 60 * 60
+    with pytest.raises(SystemExit, match="BIND_HOST"):
+        _load_security_config(monkeypatch, BIND_HOST="127.0.0.1")
+    monkeypatch.delenv("BIND_HOST", raising=False)
+    monkeypatch.delenv("PRODUCTION_MODE", raising=False)
+    with pytest.raises(SystemExit, match="BIND_HOST"):
+        monkeypatch.setenv("BIND_HOST", "0.0.0.0")
+        load_environment_config(lambda name, _default: f"test-{name}")
+
+
+def test_admin_session_ttl_must_be_a_positive_integer(monkeypatch) -> None:
+    for value in ("0", "-1", "invalid"):
+        with pytest.raises(SystemExit, match="ADMIN_SESSION_TTL_SECONDS"):
+            _load_security_config(monkeypatch, ADMIN_SESSION_TTL_SECONDS=value)

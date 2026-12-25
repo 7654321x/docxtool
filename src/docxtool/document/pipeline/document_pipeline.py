@@ -70,7 +70,7 @@ def run_document_pipeline(
                 "error_type": type(exc).__name__,
                 "duration_ms": int((time.monotonic() - import_started) * 1000),
             },
-            exc_info=True,
+            error=exc,
         )
         raise
     strict_preservation = resolved_options.strict_preservation
@@ -93,6 +93,8 @@ def run_document_pipeline(
             )
         data = compatibility.DocumentData(
             filepath=original_filepath,
+            source_document=doc,
+            preflight_actions=getattr(doc, "_docxtool_preflight_actions", ()),
             strict_preservation=strict_preservation,
             processing_strategy=processing_strategy,
             recognition_mode=recognition_mode,
@@ -136,7 +138,7 @@ def run_document_pipeline(
                 "error_type": type(exc).__name__,
                 "duration_ms": int((time.monotonic() - import_started) * 1000),
             },
-            exc_info=True,
+            error=exc,
         )
         raise
     log_event(
@@ -229,6 +231,9 @@ def run_document_pipeline(
             split_standalone_addressing_spans_func=(
                 compatibility._split_standalone_addressing_spans
             ),
+            split_terminal_signature_spans_func=(
+                compatibility._split_terminal_signature_spans
+            ),
         )
     except Exception as exc:
         log_event(
@@ -244,7 +249,7 @@ def run_document_pipeline(
                 "error_type": type(exc).__name__,
                 "duration_ms": int((time.monotonic() - segmentation_started) * 1000),
             },
-            exc_info=True,
+            error=exc,
         )
         raise
     log_event(
@@ -382,7 +387,7 @@ def run_document_pipeline(
                 "error_type": type(exc).__name__,
                 "duration_ms": int((time.monotonic() - recognition_started) * 1000),
             },
-            exc_info=True,
+            error=exc,
         )
         raise
     recognition_summary = getattr(data, "recognition_diagnostics", {}).get("summary", {})
@@ -476,7 +481,7 @@ def run_document_pipeline(
                 "error_type": type(exc).__name__,
                 "duration_ms": int((time.monotonic() - normalization_started) * 1000),
             },
-            exc_info=True,
+            error=exc,
         )
         raise
     log_event(

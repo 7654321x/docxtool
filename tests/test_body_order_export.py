@@ -224,6 +224,7 @@ def _section_summary(path):
 
 class BodyOrderExportTest(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(logger.setLevel, logger.level)
         logger.setLevel(logging.ERROR)
 
     def test_keeps_table_once_at_original_body_position(self):
@@ -370,6 +371,25 @@ class BodyOrderExportTest(unittest.TestCase):
             self.assertEqual(spacing.get(qn("w:after")), "0")
             self.assertEqual(spacing.get(qn("w:beforeLines")), "0")
             self.assertEqual(spacing.get(qn("w:afterLines")), "0")
+
+    def test_table_caption_keeps_inherited_source_font_when_normal_is_replaced(self):
+        from docxtool.document.effective_format import resolve_effective_run_format
+
+        with tempfile.TemporaryDirectory() as tmp:
+            source, output = Path(tmp) / "in.docx", Path(tmp) / "out.docx"
+            doc = Document()
+            doc.styles["Normal"].font.name = "Calibri"
+            doc.styles["Normal"].font.size = Pt(10.5)
+            doc.add_paragraph("正文内容。")
+            doc.add_table(rows=1, cols=1).cell(0, 0).text = "数据"
+            doc.add_paragraph("表1 测试表")
+            doc.save(source)
+            data = DocxImporter().load(str(source), _rules())
+            export_doc(data, _rules(), PageSettings(), str(output))
+            caption = Document(output).paragraphs[-1]
+            fmt = resolve_effective_run_format(caption.runs[0], caption)
+            self.assertEqual((caption.text, fmt.ascii_font_name, fmt.font_size_pt), ("表1 测试表", "Calibri", 10.5))
+            self.assertEqual(caption._p.xpath("./w:pPr/w:spacing/@w:before"), ["0"])
 
     def test_preserves_image_and_following_caption_xml_unchanged(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -662,7 +682,7 @@ class BodyOrderExportTest(unittest.TestCase):
                         section["margin_right"],
                         section["footer"],
                     ),
-                    ("2098", "1984", "1588", "1474", "1587"),
+                    ("2098", "1984", "1588", "1474", "1418"),
                 )
                 self.assertEqual(section["grid_char_space"], "-842")
             for section in landscape_sections:
@@ -674,7 +694,7 @@ class BodyOrderExportTest(unittest.TestCase):
                         section["margin_right"],
                         section["footer"],
                     ),
-                    ("1588", "1474", "1984", "2098", "1077"),
+                    ("1588", "1474", "1984", "2098", "1418"),
                 )
                 self.assertEqual(section["grid_char_space"], "27765")
             self.assertTrue(

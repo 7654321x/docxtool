@@ -95,5 +95,7 @@ def test_task_owner_isolation_at_sql_boundary(tmp_path, monkeypatch):
     server.record_task_queued(task_id, "127.0.0.1", "", "a.docx", owner_id=owner_a)
     with server.TASKS_LOCK:
         server.TASKS.pop(task_id, None)
-    assert server._public_task_state(task_id, owner_a)["id"] == task_id
+    owned = server._public_task_state(task_id, owner_a)
+    assert owned["status"] == "queued"
+    assert "id" not in owned and "owner_id" not in owned
     assert server._public_task_state(task_id, owner_b) == {}

@@ -3,6 +3,7 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 from docxtool.web.route_authorization import (
+    gateway_request_authorized,
     require_admin,
     require_admin_post,
     require_file_api,
@@ -151,6 +152,30 @@ def test_require_preset_mutation_rejects_private_origin_before_body() -> None:
     assert handler.errors == [("fields", ("ORIGIN", "来源不允许", 403))]
 
 
+def test_personal_preset_mutation_still_checks_user_csrf_with_admin_cookie() -> None:
+    handler = FakeHandler()
+    admin_calls = []
+    params = dict(
+        admin_request_context=lambda *_: {"authorized": True},
+        require_admin_post=lambda parsed: admin_calls.append(parsed) or True,
+        anonymous_template_origin_allowed=lambda _: True,
+        template_origin_error=lambda: ("ORIGIN", "来源不允许", 403),
+        request_params=lambda _: {},
+        principal=lambda *_: {"authenticated": True, "owner_id": "owner-personal"},
+        user_csrf_error=lambda: ("CSRF", "CSRF", 403),
+        preset_mutation_context=lambda owner_id, cookie: {
+            "owner_id": owner_id, "cookie_header": cookie, "public_only": False, "admin": False,
+        },
+    )
+    parsed = SimpleNamespace(path="/presets", query="scope=personal")
+    assert not require_preset_mutation(handler, parsed, auth_csrf_allowed=lambda *_: False, **params)
+    assert handler.errors == [("fields", ("CSRF", "CSRF", 403))]
+    assert require_preset_mutation(handler, parsed, auth_csrf_allowed=lambda *_: True, **params)
+    assert handler._preset_owner_id == "owner-personal"
+    assert handler._preset_admin is False
+    assert admin_calls == []
+
+
 def test_require_file_api_sends_proxy_error_when_denied() -> None:
     """文件 API 鉴权辅助应在失败时发送旧代理密钥错误。"""
     handler = FakeHandler()
@@ -159,3 +184,33 @@ def test_require_file_api_sends_proxy_error_when_denied() -> None:
 
     assert ok is False
     assert handler.errors == [("json", ("PROXY_REQUIRED", "缺少或无效的代理密钥", 403))]
+
+
+def test_gateway_bypasses_only_loopback_development_bindings() -> None:
+    compared = []
+
+    def compare(token, secret):
+        compared.append((token, secret))
+        return token == secret
+
+    assert gateway_request_authorized(
+        {}, "/health", production_mode=False, bind_host="127.0.0.1",
+        proxy_secret="secret", compare_secret=compare,
+    ) is True
+    assert compared == []
+    assert gateway_request_authorized(
+        {}, "/health", production_mode=False, bind_host="0.0.0.0",
+        proxy_secret="secret", compare_secret=compare,
+    ) is False
+    assert gateway_request_authorized(
+        {"X-Proxy-Secret": "secret"}, "/health", production_mode=False,
+        bind_host="0.0.0.0", proxy_secret="secret", compare_secret=compare,
+    ) is True
+    assert gateway_request_authorized(
+        {}, "/health", production_mode=True, bind_host="127.0.0.1",
+        proxy_secret="secret", compare_secret=compare,
+    ) is False
+    assert gateway_request_authorized(
+        {"X-Proxy-Secret": "secret"}, "/ready", production_mode=True,
+        bind_host="127.0.0.1", proxy_secret="secret", compare_secret=compare,
+    ) is True

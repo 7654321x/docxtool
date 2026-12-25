@@ -16,6 +16,11 @@ def test_preserves_numbering_marker_dots_in_chinese_text() -> None:
     assert normalize_punctuation_text(text) == "1.测试\n4.还需优化\n附件：2.材料\n正文，测试。"
 
 
+def test_chinese_heading_marker_survives_before_classification() -> None:
+    text = "二.存在的问题\n 十一.工作安排\n正文之一.继续执行.\n一.\n下一行"
+    assert normalize_punctuation_text(text) == "二.存在的问题\n 十一.工作安排\n正文之一。继续执行。\n一。\n下一行"
+
+
 def test_off_mode_returns_input_unchanged() -> None:
     text = '他说"你好,世界..."'
 

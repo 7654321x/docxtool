@@ -27,8 +27,11 @@ from docxtool.document.analysis.letterhead import (
     extract_letterhead_fields,
 )
 from docxtool.document.engine.style_catalog import ensure_letterhead_styles
+from docxtool.document.engine.typography import _rule_size
+from docxtool.document.engine.western_graphemes import western_spans
 from docxtool.document.letterhead_config import normalize_letterhead_config
 from docxtool.document.configuration.models import PageSettings, StyleRule
+from docxtool.ooxml import parse_xml
 
 
 _LETTERHEAD_STYLE_NAMES = {
@@ -40,7 +43,6 @@ _LETTERHEAD_STYLE_NAMES = {
 }
 WARNING_EXTERNAL = "LETTERHEAD_SKIPPED_EXISTING_EXTERNAL"
 WARNING_UNKNOWN = "LETTERHEAD_SKIPPED_EXISTING_UNKNOWN"
-_MARK_BASE_FONT_SIZE_PT = 32.0
 _MARK_MIN_SCALE_PERCENT = 55
 _MARK_TARGET_WIDTH_MAX_MM = 150.0
 _LETTERHEAD_SPACER_PITCH_PT = 28.0
@@ -136,25 +138,30 @@ def _estimate_mark_width_mm(
     font_size_pt: float,
     spacing_pt: float,
     scale_percent: int,
+    rules: list[StyleRule] | None,
 ) -> float:
-    glyph_units = sum(
-        1.0 if unicodedata.east_asian_width(character) in {"W", "F"} else 0.55
-        for character in text
-    )
-    glyph_width_pt = glyph_units * font_size_pt
+    # Account for the same explicit Latin/digit sizes as the final run split.
+    glyph_width_pt = 0.0
+    for part, index in western_spans(text):
+        size = font_size_pt
+        if rules and index is not None and index < len(rules):
+            size = _rule_size(rules[index]) or size
+        glyph_width_pt += size * sum(
+            1.0 if unicodedata.east_asian_width(c) in {"W", "F"} else 0.55 for c in part
+        )
     spacing_width_pt = max(0, len(text) - 1) * spacing_pt
     return (glyph_width_pt + spacing_width_pt) * scale_percent / 100 * 25.4 / 72
 
 
-def _mark_typography(text: str, settings: PageSettings) -> tuple[float, float, int]:
+def _mark_typography(text: str, settings: PageSettings, font_size_pt: float,
+                     rules: list[StyleRule] | None) -> tuple[float, float, int]:
     available_mm = (
         settings.page_width_cm - settings.margin_left_cm - settings.margin_right_cm
     ) * 10
     if available_mm <= 0:
         raise ValueError("LETTERHEAD_MARK_LAYOUT_INVALID")
     maximum_mm = min(_MARK_TARGET_WIDTH_MAX_MM, available_mm)
-    font_size_pt = _MARK_BASE_FONT_SIZE_PT
-    natural_mm = _estimate_mark_width_mm(text, font_size_pt, 0, 100)
+    natural_mm = _estimate_mark_width_mm(text, font_size_pt, 0, 100, rules)
     if natural_mm <= maximum_mm:
         return font_size_pt, 0.0, 100
     scale = int(maximum_mm / natural_mm * 100)
@@ -163,7 +170,7 @@ def _mark_typography(text: str, settings: PageSettings) -> tuple[float, float, i
     return font_size_pt, 0.0, scale
 
 
-def _add_mark_paragraphs(document, config: dict, settings: PageSettings) -> list:
+def _add_mark_paragraphs(document, config: dict, settings: PageSettings, rules: list[StyleRule] | None) -> list:
     paragraphs = _add_spacer_paragraphs(
         document,
         3,
@@ -175,20 +182,20 @@ def _add_mark_paragraphs(document, config: dict, settings: PageSettings) -> list
         paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
         visible_text = text + ("文件" if add_document else "")
         font_size_pt, spacing_pt, scale_percent = _mark_typography(
-            visible_text, settings
+            visible_text, settings, config["mark_font_size_pt"], rules
         )
         run = paragraph.add_run(text)
-        _set_run_font(run, "方正小标宋简体", font_size_pt, color="FF0000")
+        _set_run_font(run, config["mark_font_name"], font_size_pt, color=config["mark_color"])
         _set_run_spacing_and_scale(run, spacing_pt, scale_percent)
         if add_document:
             paragraph.paragraph_format.tab_stops.add_tab_stop(Cm(13.5), WD_TAB_ALIGNMENT.RIGHT)
             label = paragraph.add_run("\t文件")
-            _set_run_font(label, "方正小标宋简体", font_size_pt, color="FF0000")
+            _set_run_font(label, config["mark_font_name"], font_size_pt, color=config["mark_color"])
             _set_run_spacing_and_scale(label, spacing_pt, scale_percent)
         _set_paragraph_line_spacing(paragraph)
-        # The mark owns its line box: its exact line spacing follows the final
-        # adaptive font size and never falls back to the 28 pt body pitch.
-        paragraph.paragraph_format.line_spacing = Pt(font_size_pt)
+        # Keep the mark at 1.0x line spacing; neither the exact 42pt pitch nor
+        # the 28pt body grid should override its single-spacing rule.
+        paragraph.paragraph_format.line_spacing = 1.0
         paragraphs.append(paragraph)
     paragraphs.extend(
         _add_spacer_paragraphs(
@@ -222,7 +229,7 @@ def _add_number_paragraph(document, config: dict, settings: PageSettings):
     _set_paragraph_style(paragraph, "DCT-DocumentNumber")
     paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
     run = paragraph.add_run(_document_number(config))
-    _set_run_font(run, "仿宋_GB2312", 16)
+    _set_run_font(run, config["document_number_font_name"], config["document_number_font_size_pt"])
     _set_paragraph_line_spacing(paragraph)
     return paragraph
 
@@ -232,6 +239,7 @@ def _append_signers(
     signers: list[dict],
     settings: PageSettings,
     *,
+    config: dict,
     single_at_first_slot: bool = False,
 ) -> None:
     text_width_cm = (
@@ -252,9 +260,9 @@ def _append_signers(
     for signer in signers:
         paragraph.add_run("\t")
         label = paragraph.add_run(f"{signer['label']}：")
-        _set_run_font(label, "仿宋_GB2312", 16)
+        _set_run_font(label, config["document_number_font_name"], config["document_number_font_size_pt"])
         name = paragraph.add_run(signer["name"])
-        _set_run_font(name, "楷体_GB2312", 16)
+        _set_run_font(name, config["signer_font_name"], config["signer_font_size_pt"])
 
 
 def _add_number_and_signer_paragraphs(
@@ -279,11 +287,12 @@ def _add_number_and_signer_paragraphs(
         if final_row:
             paragraph.paragraph_format.left_indent = Pt(16)
             number = paragraph.add_run(_document_number(config))
-            _set_run_font(number, "仿宋_GB2312", 16)
+            _set_run_font(number, config["document_number_font_name"], config["document_number_font_size_pt"])
         _append_signers(
             paragraph,
             row_signers,
             settings,
+            config=config,
             single_at_first_slot=len(signers) > 1 and len(row_signers) == 1,
         )
         _set_paragraph_line_spacing(paragraph)
@@ -299,7 +308,7 @@ def _effective_line_pitch(settings: PageSettings) -> float:
     return value if value > 0 else 28.0
 
 
-def _add_separator(document, settings: PageSettings, style: str = "straight"):
+def _add_separator(document, settings: PageSettings, style: str, color: str):
     paragraph = document.add_paragraph()
     _set_paragraph_style(paragraph, "DCT-LetterheadSeparator")
     if style == "straight":
@@ -315,7 +324,7 @@ def _add_separator(document, settings: PageSettings, style: str = "straight"):
         bottom.set(qn("w:val"), "single")
         bottom.set(qn("w:sz"), "12")
         bottom.set(qn("w:space"), "0")
-        bottom.set(qn("w:color"), "FF0000")
+        bottom.set(qn("w:color"), color)
     elif style == "star":
         paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
         text_width_pt = min(
@@ -337,7 +346,7 @@ def _add_separator(document, settings: PageSettings, style: str = "straight"):
             line = etree.SubElement(group, f"{{{_VML_NS}}}line")
             line.set("from", start)
             line.set("to", end)
-            line.set("strokecolor", "#FF0000")
+            line.set("strokecolor", "#" + color)
             line.set("strokeweight", "1.5pt")
         # WPS renders the VML lines but can omit a filled ``v:polyline``.
         # A closed ``v:shape`` path is supported by both Word and WPS and
@@ -357,8 +366,8 @@ def _add_separator(document, settings: PageSettings, style: str = "straight"):
         )
         star.set("filled", "t")
         star.set("stroked", "t")
-        star.set("fillcolor", "#FF0000")
-        star.set("strokecolor", "#FF0000")
+        star.set("fillcolor", "#" + color)
+        star.set("strokecolor", "#" + color)
         star.set("strokeweight", "0.5pt")
         pict.append(group)
         run._r.append(pict)
@@ -483,7 +492,7 @@ def _set_managed_property(document) -> None:
         )
         package.relate_to(custom_part, RT.CUSTOM_PROPERTIES)
     else:
-        root = etree.fromstring(custom_part.blob)
+        root = parse_xml(custom_part.blob)
     existing = None
     max_pid = 1
     for prop in root.findall(f"{{{_CUSTOM_NS}}}property"):
@@ -549,11 +558,14 @@ def apply_letterhead(
     normalized = normalize_letterhead_config(config)
     detection = detection or detect_letterhead(document)
     if not normalized["enabled"]:
-        if _can_fill_missing_separator(document, detection):
+        # Source detection indexes must never be applied to the rebuilt output.
+        # Re-detect the current body and use only that index space for placement.
+        placement_detection = detect_letterhead(document)
+        if _can_fill_missing_separator(document, placement_detection):
             resolved_settings = settings or PageSettings()
             ensure_letterhead_styles(document, rules, resolved_settings)
-            separator = _add_separator(document, resolved_settings)
-            last_header_index = max(detection.protected_body_indexes)
+            separator = _add_separator(document, resolved_settings, "straight", normalized["separator_color"])
+            last_header_index = max(placement_detection.protected_body_indexes)
             if _move_after_body_index([separator._p], document, last_header_index):
                 return LetterheadResult(
                     "separator-added",
@@ -609,16 +621,17 @@ def apply_letterhead(
     # Calculate all deterministic layout values before deleting an existing
     # block. A validation or over-width failure therefore leaves it untouched.
     for text, add_document in _mark_lines(normalized):
-        _mark_typography(text + ("文件" if add_document else ""), resolved_settings)
+        _mark_typography(text + ("文件" if add_document else ""), resolved_settings,
+                         normalized["mark_font_size_pt"], rules)
     if detection.status != "none":
         remove_detected_letterhead(document, detection)
-    ensure_letterhead_styles(document, rules, resolved_settings)
-    paragraphs = _add_mark_paragraphs(document, normalized, resolved_settings)
+    ensure_letterhead_styles(document, rules, resolved_settings, mark_format=normalized)
+    paragraphs = _add_mark_paragraphs(document, normalized, resolved_settings, rules)
     paragraphs.extend(
         _add_number_and_signer_paragraphs(document, normalized, resolved_settings)
     )
     paragraphs.append(
-        _add_separator(document, resolved_settings, normalized["separator_style"])
+        _add_separator(document, resolved_settings, normalized["separator_style"], normalized["separator_color"])
     )
     elements = [paragraph._p for paragraph in paragraphs]
     _move_before(elements, _first_title_element(document))

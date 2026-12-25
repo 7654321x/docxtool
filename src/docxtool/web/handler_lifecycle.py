@@ -6,9 +6,15 @@
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlparse
+
+from docxtool.document.diagnostics.logging import failure_diagnostic_logged, log_event
+
+
+_LOGGER = logging.getLogger("docx_tool.web.handler_lifecycle")
 
 
 def send_security_headers(handler, *, security_headers: Callable[[], list[tuple[str, str]]]) -> None:
@@ -37,10 +43,32 @@ def dispatch_http_method(
     route_path: Callable[[str], str],
     dispatch: Callable[[Any, Any, str], None],
     authorize: Callable[[str], bool],
+    preflight: Callable[[str], bool] | None = None,
 ) -> None:
-    """传入 handler、路径规范化、网关鉴权和分派回调，解析后按顺序执行。"""
-    parsed = urlparse(handler.path)
-    path = route_path(parsed.path)
-    if not authorize(path):
-        return
-    dispatch(handler, parsed, path)
+    """传入 handler、路径规范化、请求成本门、网关鉴权和分派回调，解析后按顺序执行。"""
+    try:
+        parsed = urlparse(handler.path)
+        path = route_path(parsed.path)
+        if preflight is not None and not preflight(path):
+            return
+        if not authorize(path):
+            return
+        dispatch(handler, parsed, path)
+    except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        raise
+    except Exception as exc:
+        if not failure_diagnostic_logged(exc):
+            log_event(
+                _LOGGER,
+                logging.ERROR,
+                "web.http.request.failed",
+                "HTTP 请求处理发生未预期异常，当前请求未能完成",
+                module="web",
+                component="http",
+                fields={
+                    "stage": "request_dispatch",
+                    "http_method": str(getattr(handler, "command", "") or "").upper()[:10],
+                },
+                error=exc,
+            )
+        raise

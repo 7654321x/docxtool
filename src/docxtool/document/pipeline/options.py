@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Callable, List
 
+from docxtool.document.configuration.processing import normalize_processing_strategy
 from docxtool.document.models import InlineToken
 
 
@@ -45,11 +46,11 @@ def resolve_import_processing_options(
     requested_strategy = str(
         processing_options.get("strategy") or processing_options.get("mode") or ""
     ).strip().lower()
-    requested_strategy = {"smart": "structural"}.get(requested_strategy, requested_strategy)
     if requested_strategy:
-        if requested_strategy not in {"strict", "structural", "normalize"}:
-            raise import_error_type("处理模式必须为 strict、smart、structural 或 normalize")
-        processing_strategy = requested_strategy
+        try:
+            processing_strategy = normalize_processing_strategy(requested_strategy)
+        except ValueError as exc:
+            raise import_error_type("处理模式必须为 strict、smart、structural 或 normalize") from exc
     elif "strict_preservation" in processing_options:
         processing_strategy = "strict" if feature_bool_func(
             processing_options.get("strict_preservation"), strict_preservation

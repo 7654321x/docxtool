@@ -52,6 +52,7 @@ def _snap_to_grid(paragraph):
 
 class EngineHeadingSpacingTest(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(logger.setLevel, logger.level)
         logger.setLevel(logging.ERROR)
         self.tmp = tempfile.TemporaryDirectory()
         self.out = str(Path(self.tmp.name) / "out.docx")
@@ -65,6 +66,7 @@ class EngineHeadingSpacingTest(unittest.TestCase):
         *,
         processing_strategy="normalize",
         strict_preservation=False,
+        numbered_bold_enabled=True,
     ):
         doc_data = DocumentData(
             paragraphs=paragraphs,
@@ -73,7 +75,13 @@ class EngineHeadingSpacingTest(unittest.TestCase):
             strict_preservation=strict_preservation,
         )
         prepare_render_effects(doc_data, strict_preservation=strict_preservation)
-        export_doc(doc_data, _rules(), PageSettings(), self.out)
+        export_doc(
+            doc_data,
+            _rules(),
+            PageSettings(),
+            self.out,
+            numbered_bold_enabled=numbered_bold_enabled,
+        )
         return Document(self.out)
 
     def test_title2_has_explicit_zero_first_line_indent(self):
@@ -314,7 +322,7 @@ class EngineHeadingSpacingTest(unittest.TestCase):
             ):
                 self._export([paragraph])
 
-    def test_terminal_body_uses_widow_control_without_changing_earlier_body(self):
+    def test_all_body_paragraphs_use_natural_pagination(self):
         doc = self._export([
             ParagraphData("第一段正文内容。", "body", "第一段正文内容。", ParagraphFeatures()),
             ParagraphData("最后一段正文内容。", "body", "最后一段正文内容。", ParagraphFeatures()),
@@ -323,7 +331,7 @@ class EngineHeadingSpacingTest(unittest.TestCase):
         first = doc.paragraphs[0]._p.get_or_add_pPr().find(qn("w:widowControl"))
         last = doc.paragraphs[1]._p.get_or_add_pPr().find(qn("w:widowControl"))
         self.assertEqual(first.get(qn("w:val")), "0")
-        self.assertEqual(last.get(qn("w:val")), "1")
+        self.assertEqual(last.get(qn("w:val")), "0")
 
     def test_standalone_heading_terminal_period_is_removed_at_every_level(self):
         cases = (
@@ -633,22 +641,77 @@ class EngineHeadingSpacingTest(unittest.TestCase):
         self.assertEqual(doc.paragraphs[0].text, text)
         self.assertEqual(doc.paragraphs[0].text.count("一是加强理论武装"), 1)
 
-    def test_inline_lead_bold_stays_in_one_body_paragraph(self):
-        text = "推动重点工作走深走实。各单位结合实际持续抓好任务落实。"
+    def test_numbered_bold_stale_flag_does_not_bold_first_priority_word(self):
+        text = (
+            "深入践行习近平法治思想，紧盯执法办案第一要务，"
+            "不断加强新时代审判工作，切实维护公平正义。"
+        )
         doc = self._export([
             ParagraphData(
                 text=text,
                 type_id="body",
                 original_text=text,
                 features=ParagraphFeatures(),
-                meta={"inline_lead_bold": True},
+                meta={"numbered_bold": True},
             )
         ], processing_strategy="structural")
 
-        self.assertEqual(len(doc.paragraphs), 1)
-        self.assertEqual(doc.paragraphs[0].text, text)
-        self.assertTrue(_has_bold(doc.paragraphs[0].runs[0]))
-        self.assertFalse(doc.paragraphs[0].runs[-1].bold)
+        paragraph = next(p for p in doc.paragraphs if p.text == text)
+        self.assertEqual(paragraph.text, text)
+        self.assertTrue(all(run.bold is False for run in paragraph.runs if run.text))
+
+    def test_inline_lead_bold_uses_next_unnumbered_heading_level(self):
+        text = "推动重点工作走深走实。各单位结合实际持续抓好任务落实。"
+        cases = ((None, 1), ("heading1", 2), ("heading2", 3))
+        for parent_type, expected_rule_index in cases:
+            with self.subTest(parent_type=parent_type):
+                paragraphs = []
+                if parent_type is not None:
+                    paragraphs.append(ParagraphData(
+                        text="上级标题",
+                        type_id=parent_type,
+                        original_text="上级标题",
+                        features=ParagraphFeatures(),
+                    ))
+                paragraphs.append(ParagraphData(
+                    text=text,
+                    type_id="body",
+                    original_text=text,
+                    features=ParagraphFeatures(),
+                    meta={"inline_lead_bold": True},
+                ))
+                doc = self._export(
+                    paragraphs,
+                    processing_strategy="structural",
+                    numbered_bold_enabled=False,
+                )
+                body = next(paragraph for paragraph in doc.paragraphs if paragraph.text == text)
+                self.assertTrue(_has_bold(body.runs[0]))
+                self.assertFalse(body.runs[-1].bold)
+                self.assertEqual(
+                    body.runs[0]._r.rPr.rFonts.get(qn("w:eastAsia")),
+                    StyleRule.default_for_row(5).font,
+                )
+                self.assertEqual(
+                    body.runs[-1]._r.rPr.rFonts.get(qn("w:eastAsia")),
+                    StyleRule.default_for_row(5).font,
+                )
+
+    def test_numbered_bold_switch_disables_numbered_lead_emphasis(self):
+        text = "一是加强统筹协调。后续正文保持普通格式。"
+        doc = self._export([
+            ParagraphData(
+                text=text,
+                type_id="body",
+                original_text=text,
+                features=ParagraphFeatures(),
+                meta={"numbered_bold": True},
+            )
+        ], processing_strategy="structural", numbered_bold_enabled=False)
+
+        paragraph = doc.paragraphs[0]
+        self.assertEqual(paragraph.text, text)
+        self.assertTrue(all(not bool(run.bold) for run in paragraph.runs))
 
     def test_repeated_numbered_leads_only_bold_each_lead_sentence(self):
         text = (

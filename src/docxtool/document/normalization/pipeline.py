@@ -8,9 +8,14 @@ so existing private monkeypatch boundaries remain effective.
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Callable, Iterable, Sequence
 
+from docxtool.document.diagnostics.logging import log_event
 from docxtool.document.normalization.render_effects import prepare_render_effects
+
+
+_LOGGER = logging.getLogger("docx_tool.document.normalization")
 
 
 def capture_pre_normalization_snapshot(
@@ -60,8 +65,17 @@ def strip_word_auto_numbering(
             if numPr is not None:
                 pPr.remove(numPr)
                 log_debug("[导入] 剥离自动编号 chars=%s", len(paragraph.text))
-    except Exception:
-        pass
+    except Exception as exc:
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "document.normalization.auto_numbering.strip.failed",
+            "清理 Word 自动编号失败，保留原段落继续导入",
+            module="document",
+            component="normalization",
+            fields={"stage": "strip_word_auto_numbering"},
+            error=exc,
+        )
 
 
 def merge_uniform_heading_siblings(
@@ -156,10 +170,9 @@ def apply_post_recognition_normalization(
     if processing_strategy == "normalize":
         fix_numbering_gaps_func(data.paragraphs)
 
-    if processing_strategy == "normalize":
-        for paragraph in document_paragraphs:
-            strip_auto_numbering_func(paragraph)
-
+    # Keep the imported source numbering untouched. The exporter transcribes
+    # its actual visible marker to editable text before omitting numPr; source
+    # paragraphs outside a selected range must retain their numbering.
     sync_recognition_consistency_func(data)
     changed_types = [
         (semantic_types[id(paragraph)], paragraph.type_id)

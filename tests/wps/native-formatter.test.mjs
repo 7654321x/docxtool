@@ -1,0 +1,4329 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import test from "node:test";
+import vm from "node:vm";
+import { MessageChannel } from "node:worker_threads";
+import { makeHostHarness, requestContext } from "./support/wps-runtime-harness.mjs";
+
+const hash = (s) => createHash("sha256").update(s, "utf8").digest("hex");
+const source = await readFile(new URL("../../src/apps/wps/host_runtime/native_formatter.js", import.meta.url), "utf8");
+const window = {};
+vm.runInNewContext(source, { window }, { filename: "native_formatter.js" });
+const { apply, prepareNewPageBoxes } = window.DocxToolNativeFormatter;
+const coll = (values = []) => ({ get Count() { return values.length; }, Item(i) {
+  assert.ok(i >= 1 && i <= values.length, "1-based live WPS collection"); return values[i - 1];
+} });
+function fixture(texts = ["甲😀","甲😀"]) {
+  const events = [], model = { texts, userEdit: "", rev: "", callCount: 0, saved: false };
+  let afterSet = null, saveImpl = () => { model.saved = true; };
+  function tracked(tag, initial) {
+    return new Proxy({ ...initial }, { set(obj, key, value) {
+      events.push(tag + "." + key); obj[key] = value; if (afterSet) afterSet(tag, key, obj);
+      return true;
+    } });
+  }
+  const style = (name) => ({ NameLocal: name, BuiltIn: -1, Font: tracked("style", { Size: 12, Bold: 0 }),
+    ParagraphFormat: tracked("style", { Alignment: 0 }), Priority: 99, Visibility: 0 });
+  const normal = style("正文"), heading = style("标题 1"), title = style("Docxtool Title");
+  title.BuiltIn = 0; title.BaseStyle = normal;
+  const styles = new Map([[-1, normal], [-2, heading], ["Docxtool Title", title], ["正文", normal], ["标题 1", heading]]);
+  const page = tracked("page", { PageWidth: 600, PageHeight: 802, LayoutMode: 1, CharsLine: 28, LinesPage: 22 });
+  const base = (i) => model.texts.slice(0, i).reduce((acc, s) => acc + s.length + 1, 0);
+  function range(start, end, value) { return { Start: start, End: end, Text: value }; }
+  const pars = model.texts.map((_, i) => {
+    const fmt = tracked("p" + i, { Alignment: 0, LineSpacingRule: 0, LineSpacing: 10, KeepWithNext: 0, PageBreakBefore: 0 });
+    const paragraph = { _style: normal, get Style() { return this._style; }, set Style(s) {
+      events.push("p" + i + ".Style"); this._style = s;
+      if (afterSet) afterSet("p" + i, "Style", s);
+    }, get Range() {
+      const text = model.texts[i] + "\r";
+      return { ...range(base(i), base(i) + text.length, text), ParagraphFormat: fmt, Tables: coll(), InlineShapes: coll(model.picture ? [{}] : []) };
+    } };
+    return paragraph;
+  });
+  const fonts = new Map();
+  for (let i = 0; i < model.texts.length; i++) {
+    let pos = base(i);
+    for (const c of model.texts[i]) {
+      fonts.set(pos, tracked("f" + pos, { Size: c === "😀" ? 14 : 12, Bold: 0, NameFarEast: "宋体" })); pos += c.length;
+    }
+  }
+  const mainText = () => model.texts.map((t) => t + "\r").join("");
+  const doc = {
+    FullName: "X:\\Controlled\\in-place.docx", ReadOnly: false, ProtectionType: -1, TrackRevisions: 0,
+    get Saved() { return model.saved; },
+    get Content() { return range(0, mainText().length, mainText()); },
+    get WordOpenXML() {
+      return JSON.stringify([model.texts, model.userEdit, model.rev, pars.map((p) => [p.Style.NameLocal, p.Range.ParagraphFormat]),
+        [...fonts.values()], page, normal.Font, heading.Font, title.Font, this.Comments.Item(1).Scope.Start]);
+    },
+    Paragraphs: coll(pars), Styles: { Item(k) { assert.ok(styles.has(k)); return styles.get(k); } },
+    Sections: coll([{ PageSetup: page, Headers: coll([{ Exists: -1, LinkToPrevious: 0, Range: range(0, 4, "页眉内容"), Shapes: coll() }]),
+      Footers: coll([{ Exists: false }]) }]),
+    Tables: coll([{ Range: range(0, 2, "单元") }]), Comments: coll([{ Scope: range(0, 1, "甲"), Range: range(0, 2, "批注") }]),
+    Footnotes: coll([{ Reference: range(0, 1, "*"), Range: range(0, 2, "脚注") }]), Endnotes: coll(),
+    Fields: coll([{ Code: range(0, 4, "PAGE"), Result: range(0, 1, "1"), Type: 33 }]),
+    Bookmarks: coll([{ Name: "Mark", Range: range(0, 1, "甲") }]),
+    Hyperlinks: coll([{ Range: range(0, 1, "甲"), Address: "about:blank", SubAddress: "" }]),
+    InlineShapes: coll([{ Range: range(0, 1, "\u0001"), Type: 3 }]), Shapes: coll([{ Anchor: range(0, 1, "甲"), Type: 1 }]),
+    Range(start, end) {
+      const text = mainText().slice(start, end);
+      const selected = [...fonts].filter(([n]) => n >= start && n < end).map(([, f]) => f);
+      const font = new Proxy({}, { get(_, k) {
+        if (!selected.length) return undefined;
+        return selected.every((f) => f[k] === selected[0][k]) ? selected[0][k] : 9999999;
+      }, set(_, k, v) { selected.forEach((f) => { f[k] = v; }); return true; } });
+      return { ...range(start, end, text), Font: font };
+    },
+    Save() { events.push("save"); model.callCount++; return saveImpl(); },
+  };
+  const row = (i) => ({
+    source_index: i, output_index: i, host_paragraph_index: i, range_start: base(i), range_end: base(i) + model.texts[i].length + 1,
+    text_length_utf16: model.texts[i].length, text_sha256: hash(model.texts[i]), style_id: "Heading1", style_name: "heading 1",
+    format: { Alignment: 1, LineSpacingRule: 4, LineSpacing: 28.05, KeepWithNext: true },
+    runs: [{ start_utf16: 0, end_utf16: model.texts[i].length, text_sha256: hash(model.texts[i]), font: { Size: 16, Bold: true } }],
+  });
+  const plan = { kind: "wps_native_format_plan", schema_version: 1, document_identity: hash(doc.FullName), host_generation: 1,
+    document_revision: hash(doc.WordOpenXML), scope_mode: "whole", paragraphs: model.texts.map((_,i)=>row(i)), styles: [],
+    sections: [{ section_index: 0, format: { PageWidth: 595.3, PageHeight: 841.9, LayoutMode: 1, CharsLine: 28, LinesPage: 22 } }] };
+  const opts = { document: doc, plan, hashText: hash, assertCurrent() { return true; },
+    beforeSave() { events.push("journal"); return { status: "commit_started" }; } };
+  return { opts, doc, model, events, styles, page, fonts,
+    afterSet(callback) { afterSet = callback; }, save(callback) { saveImpl = callback; } };
+}
+
+
+function tableApplyFixture(f = fixture(["表😀", "普通正文"])) {
+  const doc = f.doc, p = doc.Paragraphs.Item(1), initial = p.Range;
+  const row = {HeadingFormat: 0, Cells: coll([{ Range:{ ...initial, Paragraphs:coll([p]) } }])};
+  const original = {PreferredWidthType:1, PreferredWidth:12, TopPadding:2,
+    RightPadding:4, LeftPadding:6, BottomPadding:8};
+  const table = {...original, Range:initial, Rows:coll([row]), NestingLevel:1};
+  doc.Tables = coll([table]);
+  Object.defineProperty(p,"Range",{get:()=>({...initial,Tables:doc.Tables})});
+  const prior = Object.getOwnPropertyDescriptor(doc,"WordOpenXML").get;
+  Object.defineProperty(doc,"WordOpenXML",{get() {
+    return prior.call(doc) + JSON.stringify([Object.keys(original).map(k=>table[k]), row.HeadingFormat]);
+  }});
+  doc.Undo = (count) => {
+    assert.equal(count,1);
+    f.events.push("table_undo");
+    Object.assign(table,original);
+    row.HeadingFormat = 0;
+    initial.ParagraphFormat.Alignment = 0;
+    doc.Range(0,3).Font.Bold = 0;
+    return true;
+  };
+  const action = {row_index:0,cell_index:0,paragraph_index:0,host_paragraph_index:0,
+    range_start:0,range_end:4,text_length_utf16:3,text_sha256:hash(f.model.texts[0]),bold:true,alignment:1};
+  const spec = {table_index:0,width_pct:87.5,header_repeat:true,
+    padding_pt:{top:0,left:0,right:0,bottom:0},paragraphs:[action]};
+  Object.assign(f.opts.plan,{document_revision:hash(doc.WordOpenXML),sections:[],paragraphs:[],tables:[spec]});
+  f.opts.verifyStructure = ({wordOpenXml}) => wordOpenXml===doc.WordOpenXML;
+  return {...f, table, row, spec, action};
+}
+
+test("table: whole-document foreground/silent reuse the same in-place undo and verify stage", async () => {
+  for (const quiet of [true,false]) {
+    const f = tableApplyFixture(), h = phaseHarness(f,quiet), record = f.doc.Application.UndoRecord;
+    let opened = 0, closed = 0;
+    const start = record.StartCustomRecord, end = record.EndCustomRecord;
+    record.StartCustomRecord = label => {opened++;start(label);};
+    record.EndCustomRecord = () => {closed++;end();};
+    const before = f.doc.WordOpenXML, text = f.doc.Content.Text;
+    const result = await h.run();
+    assert.equal(result.applied,true);
+    assert.equal(result.saved,false);
+    assert.deepEqual([opened,closed],[1,1]);
+    assert.ok(h.notes.some(n=>n.checkpoint==="structure_passed"));
+    assert.ok(h.notes.some(n=>n.checkpoint==="native_stage_completed" && n.stage==="structures"));
+    assert.equal(f.doc.Content.Text,text);
+    assert.equal(f.table.PreferredWidthType,2);
+    assert.equal(f.table.PreferredWidth,87.5);
+    for (const side of ["Top","Bottom","Left","Right"]) assert.equal(f.table[side+"Padding"],0);
+    assert.equal(f.row.HeadingFormat,true);
+    assert.equal(f.doc.Paragraphs.Item(1).Range.ParagraphFormat.Alignment,1);
+    assert.equal(f.doc.Range(0,3).Font.Bold,true);
+    assert.equal(f.doc.Range(4,5).Font.Bold,0);
+    assert.equal(f.model.callCount,0);
+    if (quiet) assert.equal(h.ticks.length,0);
+    assert.equal(f.doc.Undo(1),true);
+    assert.equal(f.doc.WordOpenXML,before);
+  }
+});
+
+test("table: malformed scope, anchors and unauthorized properties fail before any write", async () => {
+  for (const corrupt of [
+    f=>{f.opts.plan.scope_mode="selected";},
+    f=>{f.action.text_sha256=hash("别的内容");},
+    f=>{f.action.range_end++;}, f=>{f.action.row_index=1;},
+    f=>{f.spec.width_pct=101;}, f=>{f.spec.padding_pt.top=-1;},
+    f=>{f.spec.Text="替换";}, f=>{f.table.NestingLevel=2;},
+    f=>{delete f.opts.verifyStructure;},
+  ]) {
+    const f=tableApplyFixture(), h=phaseHarness(f,true), before=f.doc.WordOpenXML;
+    corrupt(f);
+    await assert.rejects(h.run(),/WPS_NATIVE_(PLAN_INVALID|PROTECTED_RANGE|PLAN_SECTION_STRUCTURE_UNSUPPORTED)/);
+    assert.equal(f.doc.WordOpenXML,before);
+    assert.deepEqual(f.events,[]);
+  }
+});
+
+test("table: failed COM setter or rejected post-write structure rolls back once", async () => {
+  for (const fault of ["write","proof"]) {
+    const f=tableApplyFixture(), h=phaseHarness(f,true), before=f.doc.WordOpenXML;
+    if (fault==="proof") f.opts.verifyStructure=()=>false;
+    else {
+      let top=f.table.TopPadding;
+      Object.defineProperty(f.table,"TopPadding",{get:()=>top,set(v){top=v;if(v===0) throw Error("write failed");}});
+    }
+    await assert.rejects(h.run(),e=>e.rolledBack && !e.recoveryRequired &&
+      e.message===(fault==="write"?"WPS_NATIVE_HOST_FAILURE":"WPS_NATIVE_PRESERVATION_MISMATCH"));
+    assert.equal(f.doc.WordOpenXML,before);
+    assert.equal(f.events.filter(e=>e==="table_undo").length,1);
+  }
+});
+
+test("table: scoped Chinese line-break properties preserve explicit OFF independently of alignment", async () => {
+  const f=tableApplyFixture(), h=phaseHarness(f,true);
+  const format=f.doc.Paragraphs.Item(1).Range.ParagraphFormat;
+  Object.assign(format,{FarEastLineBreakControl:0,HangingPunctuation:-1});
+  delete f.action.bold;
+  delete f.action.alignment;
+  Object.assign(f.action,{far_east_line_break:true,hanging_punctuation:false});
+  f.opts.plan.tables=[{table_index:0,paragraphs:[f.action]}];
+  f.opts.plan.document_revision=hash(f.doc.WordOpenXML);
+  assert.equal((await h.run()).applied,true);
+  assert.equal(format.FarEastLineBreakControl,true);
+  assert.equal(format.HangingPunctuation,false);
+  assert.equal(format.Alignment,0);
+  assert.equal(f.doc.Range(0,3).Font.Bold,0);
+});
+
+test("table: one undo owns the non-default text grid, cells and centered page numbers in both modes",async()=>{
+  for (const quiet of [true,false]) {
+    const grid=gridApplyFixture(), page=grid.pageBox.page;
+    const sections=grid.opts.plan.sections, clearGrid=grid.doc.Undo;
+    const f=tableApplyFixture(grid), h=phaseHarness(f,quiet), doc=f.doc;
+    const record=doc.Application.UndoRecord, start=record.StartCustomRecord, end=record.EndCustomRecord;
+    const boxes=f.opts.plan.page_boxes;
+    boxes.pop();
+    for (const box of boxes) Object.assign(box,{position:"center",alignment:1,indent_side:"center",
+      indent_chars:0,font_name:"宋体",font_size_pt:12.5});
+    sections[0].text_grid={chars:30,lines:24,line_pitch:520,char_space:3037};
+    f.opts.plan.sections=sections;
+    // Start with a consistent physical pitch so the mock's Undo can restore it.
+    page.LinesPage=35;
+    const initialPage={...page}, initialGrid=page.LinesPage;
+    const normal=doc.Styles.Item(-1), initialSize=normal.Font.Size;
+    const before=doc.WordOpenXML, undoCells=doc.Undo;
+    f.opts.plan.document_revision=hash(before);
+    const events=[];
+    record.StartCustomRecord=name=>{events.push("open");start(name);};
+    record.EndCustomRecord=()=>{
+      assert.equal(page.LinesPage,24);
+      assert.equal(page.CharsLine,30);
+      assert.equal(f.table.PreferredWidth,87.5);
+      assert.equal(f.row.HeadingFormat,true);
+      assert.equal(doc.Range(0,3).Font.Bold,true);
+      assert.deepEqual(f.pageBox.created.map(s=>[s.Left,s.TextFrame.TextRange.Font.Size]),[[-999995,12.5],[-999995,12.5]]);
+      events.push("close");end();
+    };
+    f.opts.verifyStructure=({wordOpenXml})=>{
+      assert.equal(wordOpenXml,doc.WordOpenXML);
+      assert.match(wordOpenXml,/linePitch="520"/);
+      events.push("proof");
+      return true;
+    };
+    doc.Undo=count=>{
+      events.push("undo");
+      assert.equal(count,1);
+      clearGrid(count);
+      Object.assign(page,initialPage);
+      page.LinesPage=initialGrid;
+      normal.Font.Size=initialSize;
+      return undoCells(count);
+    };
+    assert.equal((await h.run()).applied,true);
+    assert.deepEqual(events,["open","close","proof"]);
+    assert.equal(f.model.callCount,0);
+    if (quiet) assert.equal(h.ticks.length,0);
+    assert.ok(doc.Undo(1));
+    assert.equal(doc.WordOpenXML,before);
+    assert.equal(f.pageBox.created.length,0);
+    assert.equal(f.table.PreferredWidth,12);
+    assert.equal(doc.Range(0,3).Font.Bold,0);
+    assert.deepEqual(events,["open","close","proof","undo"]);
+  }
+});
+
+function newStyleFixture() {
+  const f = fixture();
+  const title = f.styles.get("Docxtool Title");
+  f.styles.delete("Docxtool Title");
+  const state = Object.getOwnPropertyDescriptor(f.doc, "WordOpenXML").get;
+  Object.defineProperty(f.doc, "WordOpenXML", { get() {
+    return state.call(this) + String(f.styles.has("Docxtool Title"));
+  } });
+  let recording = false;
+  f.doc.Application = { UndoRecord: {
+    get IsRecordingCustomRecord() { return recording; },
+    StartCustomRecord() { recording = true; f.events.push("begin_undo"); },
+    EndCustomRecord() { recording = false; f.events.push("end_undo"); },
+  } };
+  f.doc.Undo = () => { f.events.push("undo"); return f.styles.delete("Docxtool Title"); };
+  f.doc.Styles.Add = (name, type) => {
+    assert.ok(recording);
+    assert.equal(name, "Docxtool Title");
+    assert.equal(type, 1);
+    title.Type = type;
+    f.events.push("add_style"); f.styles.set(name, title);
+    return title;
+  };
+  f.opts.plan.styles = [{ style_id: "DCT-Title", name: "Docxtool Title", source_exists: false,
+    source_name: null, create_native: true, based_on: "Normal", format: { Alignment: 1 },
+    font: { Size: 22 }, gallery: { Visibility: false } }];
+  Object.assign(f.opts.plan.paragraphs[0], { style_id: "DCT-Title", style_name: "Docxtool Title" });
+  f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+  return f;
+}
+
+test("WPS creates a missing catalog style and binds before one native Save", async () => {
+  const f = newStyleFixture();
+  const stages = [];
+  f.opts.onCheckpoint = (details) => stages.push(details);
+  assert.ok((await apply(f.opts)).saved);
+  assert.equal(f.doc.Paragraphs.Item(1).Style.NameLocal, "Docxtool Title");
+  assert.equal(f.styles.get("Docxtool Title").Font.Size, 22);
+  assert.equal(f.model.callCount, 1);
+  assert.deepEqual(f.events.filter((v) => ["begin_undo", "add_style", "p0.Style", "end_undo", "journal", "save"].includes(v)),
+    ["begin_undo", "add_style", "p0.Style", "end_undo", "journal", "save"]);
+  assert.equal(stages.find((row) => row.checkpoint === "styles_created").style_count, 1);
+});
+
+test("WPS validates paragraphs before creating styles and undoes throwing Styles.Add without saving", async () => {
+  const invalid = newStyleFixture();
+  invalid.opts.plan.paragraphs[1].text_sha256 = hash("no match");
+  await assert.rejects(apply(invalid.opts), /PARAGRAPH_CHANGED/);
+  assert.deepEqual(invalid.events, []);
+  const failed = newStyleFixture(), original = failed.doc.WordOpenXML;
+  const add = failed.doc.Styles.Add;
+  failed.doc.Styles.Add = (...args) => { add(...args); throw new Error("PRIVATE"); };
+  await assert.rejects(apply(failed.opts), (e) => e.message === "WPS_NATIVE_HOST_FAILURE" && e.rolledBack && !e.recoveryRequired);
+  assert.deepEqual(failed.events, ["begin_undo", "add_style", "end_undo", "undo"]);
+  assert.equal(failed.doc.WordOpenXML, original);
+  assert.equal(failed.model.callCount, 0);
+});
+
+// Writer 12.1.0.29690 inserts absent heading styles on first Item(-2…-5).
+// The remapped IDs can also change an existing footer with no user edit.
+function lazyHeadingFixture({ silent = true, throwOn = null } = {}) {
+  const f = asyncFixture(), lookups = [], notes = [];
+  const { doc, opts, styles } = f;
+  opts.refreshParagraphs = !silent;
+  opts.onCheckpoint = entry => notes.push(entry);
+  styles.delete(-2); styles.delete("标题 1");
+  const add = doc.Styles.Add;
+  doc.Styles.Add = name => {
+    const stage = add(name);
+    stage.ParagraphFormat.Alignment = 0;
+    return stage;
+  };
+  const get = doc.Styles.Item;
+  doc.Styles.Item = key => {
+    if (Number.isInteger(key) && key <= -2 && key >= -5 && !styles.has(key)) {
+      lookups.push([key, doc.Application.UndoRecord.IsRecordingCustomRecord]);
+      styles.set(key, { NameLocal: "标题 " + (-1-key), BuiltIn: -1, BaseStyle: styles.get(-1),
+        Font: { Size: 12 }, ParagraphFormat: { Alignment: 0 }, Visibility: false });
+      if (key === throwOn) throw new Error("COM lookup failed after mutation");
+    }
+    return get(key);
+  };
+  opts.plan.styles = [1,2,3,4].map(level => ({
+    style_id: "Heading" + level, name: "heading " + level, source_exists: false,
+    source_name: null, based_on: "Normal", font: { Size: 15 + level },
+    format: { Alignment: 1 }, gallery: { Visibility: true }
+  }));
+  Object.assign(opts.plan.paragraphs[0], { style_id: "Heading1", style_name: "heading 1" });
+  const before = doc.WordOpenXML;
+  opts.plan.document_revision = hash(before);
+  return { ...f, lookups, notes, before };
+}
+
+test("missing builtin headings first materialize inside one silent or animated UndoRecord", async () => {
+  for (const silent of [true, false]) {
+    const f = lazyHeadingFixture({ silent });
+    assert.ok((await f.run()).applied);
+    assert.deepEqual(f.lookups, [-2,-3,-4,-5].map(id => [id,true]));
+    assert.equal(f.notes.find(n => n.property_action === "defer_builtin_headings").style_count, 4);
+    assert.equal(f.notes.some(n => n.checkpoint === "styles_created"), false);
+    assert.equal(f.doc.Paragraphs.Item(1).Style, f.styles.get(-2));
+    assert.equal(f.labels.length, 1);
+    for (const level of [1,2,3,4]) {
+      const heading = f.styles.get(-1-level);
+      assert.equal(heading.Font.Size, 15 + level);
+      assert.equal(heading.ParagraphFormat.Alignment, 1);
+      assert.equal(heading.Visibility, true);
+    }
+    assert.equal(f.model.callCount, 0);
+    assert.ok(f.doc.Undo(1));
+    assert.equal(f.doc.WordOpenXML, f.before);
+  }
+});
+
+test("rejected or cancelled preflight must not materialize missing builtin headings", async () => {
+  for (const action of ["paragraph", "invalid", "cancel"]) {
+    const f = lazyHeadingFixture({ silent: false });
+    if (action === "paragraph") f.opts.plan.paragraphs[1].text_sha256 = hash("mismatch");
+    if (action === "invalid") f.opts.plan.styles[3].font = { Unknown: 1 };
+    if (action === "cancel") f.opts.onCheckpoint = x => {
+      if (x.checkpoint === "preflight_passed") f.cancel();
+    };
+    await assert.rejects(f.run(), e => !e.nativeEvidence.write_attempted);
+    assert.deepEqual(f.lookups, []);
+    assert.equal(f.labels.length, 0);
+    assert.equal(f.doc.WordOpenXML, f.before);
+  }
+});
+
+test("a failing missing builtin lookup rolls back only this undo group without saving", async () => {
+  const f = lazyHeadingFixture({ throwOn: -3 });
+  await assert.rejects(f.run(), e => e.message === "WPS_NATIVE_STYLE_UNAVAILABLE" && e.rolledBack && !e.recoveryRequired);
+  assert.deepEqual(f.lookups, [[-2,true],[-3,true]]);
+  assert.equal(f.events.filter(x => x === "undo-ours").length, 1);
+  assert.equal(f.model.callCount, 0);
+  assert.equal(f.doc.WordOpenXML, f.before);
+});
+
+test("WPS gallery visibility is set after paragraph bindings that reset it", async () => {
+  const f = fixture();
+  const heading = f.styles.get(-2);
+  heading.Visibility = true;
+  f.opts.plan.styles = [{ style_id: "Heading1", name: "heading 1", source_exists: true,
+    source_name: "heading 1", based_on: null, format: {}, font: {}, gallery: { Visibility: true } }];
+  f.afterSet((tag, key, style) => {
+    if (key === "Style" && style === heading) style.Visibility = false;
+  });
+  await apply(f.opts);
+  assert.equal(heading.Visibility, true);
+  assert.equal(f.model.callCount, 1);
+});
+
+function pageBoxFixture() {
+  const created = [], events = [];
+  const page = {}, headers = [false, false, false].map((Exists) => ({ Exists }));
+  const footers = [9, 11, 8].map((story) => ({
+    Exists: false, LinkToPrevious: false,
+    Range: { StoryType: story, Text: "\r", Start: 0, Duplicate: { StoryType: story,
+      SetRange(Start, End) { Object.assign(this, { Start, End }); }, Collapse(mode) { assert.equal(mode, 1); } }, ParagraphFormat: {} },
+    Shapes: { get Count() { return created.length; }, Item(i) { return created[i - 1]; }, AddTextbox(_, x, y, width, height, anchor) {
+      assert.deepEqual([x, y, width, height], [0, 0, 144, 144]);
+      const fields = [], state = { Text: "", Start: 0, Font: {}, ParagraphFormat: {}, Duplicate: {
+        SetRange(start, end) { assert.equal(start, end); assert.equal(start, 2); },
+      } };
+      state.Fields = { ...coll(fields), get Count() { return fields.length; }, Add(_, Type, code, preserve) {
+        assert.equal(code, ""); assert.equal(preserve, false);
+        fields.push({ Type, Code: { Text: " PAGE  " } });
+        state.Text = state.Text.slice(0, 2) + "1" + state.Text.slice(2);
+      } };
+      const shape = { Type: 17, Anchor: { ...anchor, StoryType: story }, WrapFormat: {}, Fill: {}, Line: {},
+        Delete() { assert.ok(created.includes(shape)); created.splice(created.indexOf(shape), 1); },
+        TextFrame: { TextRange: state } };
+      created.push(shape);
+      footers.find((footer) => footer.Range.StoryType === story).Exists = true;
+      return shape;
+    } },
+  }));
+  const doc = { Sections: coll([{ PageSetup: page, Headers: coll(headers), Footers: coll(footers) }]),
+    Save() { events.push("save"); } };
+  const boxes = ["default", "first", "even"].map((kind) => ({
+    kind, alignment: kind === "even" ? 0 : 2, indent_side: kind === "even" ? "left" : "right", indent_chars: 1,
+    font_name: "native font", font_size_pt: 14, bold: false, shape_name: "DocxTool Page Number", prefix: "— ", suffix: " —",
+  }));
+  return { doc, boxes, page, headers, footers, created, events };
+}
+
+test("new page-box writer uses the anchored story and dynamic PAGE, not the cross-story shape count", () => {
+  const f = pageBoxFixture(), transaction = prepareNewPageBoxes(f.doc, f.boxes);
+  assert.equal(f.created.length, 0);
+  transaction.write(); transaction.verify();
+  assert.deepEqual(f.created.map((s) => s.Anchor.StoryType), [9, 11, 8]);
+  assert.equal(f.created[2].TextFrame.TextRange.ParagraphFormat.CharacterUnitLeftIndent, 1);
+  assert.deepEqual(f.events, []);
+  assert.throws(() => transaction.write(), /PLAN_INVALID/);
+  f.created[2].Anchor.StoryType = 9;
+  assert.throws(() => transaction.verify(), /READBACK_MISMATCH/);
+});
+
+test("the page-box writer refuses existing stories, duplicate kinds and unrecognized text before writing", () => {
+  for (const conflict of [
+    (f) => { f.headers[0].Exists = true; },
+    (f) => { f.footers[2].Exists = true; },
+    (f) => { f.boxes[2] = f.boxes[1]; },
+    (f) => { f.boxes[1].prefix = "arbitrary text"; },
+  ]) {
+    const f = pageBoxFixture(); conflict(f);
+    assert.throws(() => prepareNewPageBoxes(f.doc, f.boxes).write());
+    assert.equal(f.created.length, 0);
+    assert.deepEqual(f.page, {});
+    assert.deepEqual(f.events, []);
+  }
+});
+
+test("the page-box writer recognizes WPS virtual primary stories without opening existing content", () => {
+  const virtual = () => ({ Exists: true, Shapes: coll(), Range: {
+    Text: "\r", Fields: coll(), InlineShapes: coll(), Tables: coll(),
+  } });
+  const f = pageBoxFixture();
+  Object.assign(f.headers[0], virtual());
+  const footer = virtual();
+  Object.assign(f.footers[0], { Exists: true });
+  Object.assign(f.footers[0].Range, footer.Range);
+  assert.ok(prepareNewPageBoxes(f.doc, f.boxes));
+  f.headers[0].Range.Fields = coll([{}]);
+  assert.throws(() => prepareNewPageBoxes(f.doc, f.boxes).write(), /PROTECTED_RANGE/);
+  assert.deepEqual(f.page, {});
+});
+
+function alternativePageNumbers(style, position) {
+  const f = pageBoxFixture();
+  if (position !== "outside") f.boxes.pop();
+  for (const box of f.boxes) {
+    if (position !== "outside") Object.assign(box, {
+      position, alignment: {left: 0, center: 1, right: 2}[position], indent_side: position, indent_chars: 0,
+    });
+    if (style === "dash") continue;
+    delete box.prefix; delete box.suffix; delete box.shape_name;
+    box.style = style;
+    const footer = f.footers[{default: 0, first: 1, even: 2}[box.kind]];
+    const range = footer.Range, fields = [];
+    Object.assign(range, { Start: 17, Font: {} });
+    Object.defineProperty(range, "End", { get() { return range.Start + range.Text.length; } });
+    Object.defineProperty(range, "Duplicate", { get() { return {
+      Start: range.Start, StoryType: range.StoryType,
+      SetRange(Start, End) {
+        Object.assign(this, { Start, End, at: Start - range.Start });
+      },
+      Delete() {
+        assert.equal(this.Start, range.Start); assert.equal(this.End, range.End - 1);
+        fields.splice(0); range.Text = "\r";
+      },
+      set Text(text) {
+        assert.equal(this.at, 0);
+        assert.equal(range.Text, "\r");
+        range.Text = text + "\r";
+      },
+    }; } });
+    range.Fields = { get Count() { return fields.length; }, Item(i) { return fields[i-1]; },
+      Add(at, Type, code, preserve) {
+        assert.equal(code, ""); assert.equal(preserve, false);
+        footer.Exists = true;
+        const token = Type === 33 ? "4" : "15";
+        fields.unshift({ Type, Code: { Text: Type === 33 ? " PAGE " : " NUMPAGES " } });
+        range.Text = range.Text.slice(0, at.at) + token + range.Text.slice(at.at);
+      },
+    };
+  }
+  return f;
+}
+
+for (const position of ["outside", "center", "left", "right"]) {
+  for (const style of ["dash", "plain", "cn", "cn_total"]) {
+    test("native dynamic page number " + style + " @ " + position, () => {
+      const f = alternativePageNumbers(style, position), op = prepareNewPageBoxes(f.doc, f.boxes);
+      op.write(); op.verify(); op.verifyFresh();
+      assert.equal(f.page.OddAndEvenPagesHeaderFooter, position === "outside" ? -1 : 0);
+      assert.equal(f.page.DifferentFirstPageHeaderFooter, -1);
+      assert.equal(f.footers[2].Exists, position === "outside");
+      if (style === "dash") {
+        assert.equal(f.created[0].Left, {left: -999998, center: -999995, right: -999996, outside: -999993}[position]);
+        f.created[0].Left = 0;
+      } else {
+        assert.equal(f.created.length, 0);
+        const range = f.footers[1].Range;
+        assert.equal(range.Text, {plain: "4", cn: "第 4 页", cn_total: "第 4 页 共 15 页"}[style] + "\r");
+        range.Fields.Item(range.Fields.Count).Code.Text = " DATE ";
+      }
+      assert.throws(() => op.verifyFresh(), /READBACK_MISMATCH/);
+    });
+  }
+}
+
+test("native page numbers reject mixed or unowned templates before creating a field", () => {
+  for (const change of [
+    (f) => { f.boxes[0].style = "unknown"; },
+    (f) => { f.boxes[0].style = "plain"; },
+    (f) => { f.boxes[0].prefix = "extra"; },
+    (f) => { f.boxes[0].position = "right"; },
+    (f) => { f.footers[1].Exists = true; f.footers[1].Range.Text = "other"; },
+  ]) {
+    const f = alternativePageNumbers("cn", "center");
+    change(f);
+    assert.throws(() => prepareNewPageBoxes(f.doc, f.boxes).write());
+    assert.equal(f.footers[0].Range.Fields.Count, 0);
+    assert.deepEqual(f.page, {});
+  }
+});
+
+function enablePageMarkers(doc) {
+  const markers = [];
+  doc.Bookmarks = {
+    get Count() { return markers.length; },
+    Item(i) { return markers[i-1]; },
+    Add(Name, { Start, End, StoryType }) {
+      assert.equal(Start, End);
+      const marker = { Name, Range: { Start, End, StoryType }, Delete() {
+        assert.ok(markers.includes(marker)); markers.splice(markers.indexOf(marker), 1);
+      } };
+      markers.push(marker);
+      return marker;
+    },
+  };
+  return markers;
+}
+
+function refreshBoxes(f) {
+  return f.boxes.map((box) => ({ ...box, font_size_pt: 17, font_name: "refreshed", replaces: { ...box } }));
+}
+
+for (const style of ["plain", "cn", "cn_total", "dash"]) {
+  test("owned " + style + " fields are rebuilt in place, markers and unrelated bookmarks survive", () => {
+    const f = alternativePageNumbers(style, "outside"), markers = enablePageMarkers(f.doc);
+    const business = f.doc.Bookmarks.Add("Business", { Start: 2, End: 2, StoryType: 1 });
+    const create = prepareNewPageBoxes(f.doc, f.boxes);
+    create.write(); create.verifyFresh();
+    const original = markers.slice(1);
+    assert.equal(original.length, 3);
+    const refresh = prepareNewPageBoxes(f.doc, refreshBoxes(f));
+    refresh.write(); refresh.verify(); refresh.verifyFresh();
+    assert.deepEqual(markers.map((m) => m.Range.StoryType), [1, 9, 11, 8]);
+    assert.equal(markers[0], business); assert.ok(!refresh.ownsMarker(business));
+    for (const marker of markers.slice(1)) {
+      assert.ok(!original.includes(marker)); assert.ok(refresh.ownsMarker(marker));
+    }
+    if (style === "dash") {
+      assert.equal(f.created.length, 3);
+      assert.ok(f.created.every((s) => s.TextFrame.TextRange.Font.Size === 17));
+    } else {
+      for (const footer of f.footers) {
+        assert.equal(footer.Range.Fields.Count, style === "cn_total" ? 2 : 1);
+        assert.equal(footer.Range.Font.Size, 17);
+      }
+    }
+    assert.deepEqual(f.events, []);
+  });
+}
+
+test("all owner markers, links, live fields and linked stories are checked before any deletion", () => {
+  for (const change of [
+    (f, m) => m.pop(),
+    (f, m) => m[2].Range.StoryType = 1,
+    (f, m) => m[2].Range.End++,
+    (f) => f.footers[2].LinkToPrevious = true,
+    (f) => f.footers[2].Range.Text = "Company\r",
+    (f) => f.created[2].TextFrame.TextRange.Text = "— 12345 8 —",
+    (f) => f.created[2].TextFrame.TextRange.Fields.Item(1).Code.Text = " DATE ",
+    (f) => f.created[2].Anchor.StoryType = 9,
+  ]) {
+    const f = pageBoxFixture(), markers = enablePageMarkers(f.doc);
+    prepareNewPageBoxes(f.doc, f.boxes).write();
+    change(f, markers);
+    const before = [...markers], shapes = [...f.created];
+    assert.throws(() => prepareNewPageBoxes(f.doc, refreshBoxes(f)).write());
+    assert.deepEqual(markers, before); assert.deepEqual(f.created, shapes);
+  }
+});
+
+test("an owner-like body bookmark is never moved or replaced", () => {
+  const f = pageBoxFixture(), markers = enablePageMarkers(f.doc);
+  const business = f.doc.Bookmarks.Add("dctwpspn1_default_dash_outside", { Start: 2, End: 2, StoryType: 1 });
+  const op = prepareNewPageBoxes(f.doc, f.boxes);
+  op.write(); op.verifyFresh();
+  assert.deepEqual(markers, [business]); assert.equal(op.ownsMarker(business), false);
+});
+
+function pageBoxApplyFixture() {
+  const base = fixture(), f = pageBoxFixture();
+  base.doc.Sections = f.doc.Sections;
+  Object.defineProperty(base.doc, "WordOpenXML", { get() {
+    return JSON.stringify([base.model.userEdit, f.page, f.created.map((s) => [s.Name, s.Anchor.StoryType, s.TextFrame.TextRange.Font.Size])]);
+  } });
+  let recording = false;
+  base.doc.Application = { UndoRecord: {
+    get IsRecordingCustomRecord() { return recording; },
+    StartCustomRecord() { assert.equal(recording, false); recording = true; base.events.push("record-start"); },
+    EndCustomRecord() { assert.equal(recording, true); recording = false; base.events.push("record-end"); },
+  } };
+  base.doc.Undo = (count) => {
+    assert.equal(count, 1);
+    assert.equal(recording, false);
+    base.events.push("undo");
+    f.created.splice(0);
+    for (const key of Object.keys(f.page)) delete f.page[key];
+    for (const footer of f.footers) { footer.Exists = false; footer.Range.ParagraphFormat = {}; }
+    return true;
+  };
+  Object.assign(base.opts.plan, { paragraphs: [], sections: [], page_boxes: f.boxes, document_revision: hash(base.doc.WordOpenXML) });
+  return { ...base, pageBox: f };
+}
+
+
+test("selective refresh shares one undo record and restores prior numbering on a partial failure", async () => {
+  for (const fail of [false, true]) {
+    const f = pageBoxApplyFixture(), boxes = f.pageBox, markers = enablePageMarkers(f.doc);
+    prepareNewPageBoxes(f.doc, boxes.boxes).write();
+    const before = f.doc.WordOpenXML, original = [...boxes.created], owners = [...markers];
+    f.opts.plan.document_revision = hash(before);
+    f.opts.plan.page_boxes = refreshBoxes(boxes);
+    f.opts.verifyStructure = () => true;
+    if (fail) {
+      boxes.footers[1].Shapes.AddTextbox = () => { throw Error("COM write failure"); };
+      f.doc.Undo = (count) => {
+        assert.equal(count, 1);
+        f.events.push("undo");
+        boxes.created.splice(0, boxes.created.length, ...original);
+        markers.splice(0, markers.length, ...owners);
+        return true;
+      };
+      await assert.rejects(apply(f.opts));
+      assert.deepEqual(f.events, ["record-start", "record-end", "undo"]);
+      assert.equal(f.doc.WordOpenXML, before);
+    } else {
+      const result = await apply(f.opts);
+      assert.equal(result.change_count, 3);
+      assert.deepEqual(f.events, ["record-start", "record-end", "journal", "save"]);
+      assert.ok(boxes.created.every((s) => s.TextFrame.TextRange.Font.Size === 17));
+    }
+  }
+});
+
+function wpsPageFixture() {
+  const f = pageBoxApplyFixture(), { page, footers, created, boxes } = f.pageBox;
+  const markerList = enablePageMarkers(f.doc);
+  Object.assign(page, { DifferentFirstPageHeaderFooter: 0, OddAndEvenPagesHeaderFooter: 0, NumberStyle: 57 });
+  const primary = footers[0], field = { Type: 33, Code: { Text: " PAGE  \\* MERGEFORMAT " }, Locked: false };
+  Object.assign(primary, { Exists: true, PageNumbers: page });
+  Object.assign(primary.Range, { Fields: coll(), InlineShapes: coll(), Tables: coll() });
+  const shape = { Type: 17, Name: "文本框 1", Anchor: { StoryType: 9, Start: 0 }, Line: { Visible: 0 },
+    Fill: { Visible: 0 }, RelativeHorizontalPosition: 0, Left: -999993,
+    TextFrame: { TextRange: { Text: "1\r", Fields: coll([field]), Font: { Size: 12 } } },
+    Delete() {
+      assert.equal(page.NumberStyle, 0);
+      assert.deepEqual(created, [shape]);
+      created.pop();
+    },
+  };
+  created.push(shape);
+  boxes[0].wps_number_in_dash = true;
+  f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+  f.opts.verifyStructure = () => true;
+  return { ...f, ...f.pageBox, events: f.events, shape, field, primary, markerList };
+}
+
+test("one verified WPS dash field migrates to the Engine slots without duplicate dashes; a single undo restores it", async () => {
+  for (const fail of [false, true]) {
+    const f = wpsPageFixture(), before = f.doc.WordOpenXML, original = { ...f.page };
+    f.doc.Undo = count => {
+      assert.equal(count, 1);
+      f.events.push("undo");
+      f.created.splice(0, f.created.length, f.shape);
+      f.markerList.splice(0);
+      Object.assign(f.page, original);
+      return true;
+    };
+    if (fail) {
+      f.footers[1].Shapes.AddTextbox = () => { throw Error("COM failure during first-page write"); };
+      await assert.rejects(apply(f.opts));
+      assert.equal(f.model.callCount, 0);
+    } else {
+      const result = await apply(f.opts);
+      assert.equal(result.change_count, 3);
+      assert.equal(f.page.NumberStyle, 0);
+      assert.deepEqual(f.markerList.map(m => m.Range.StoryType), [9, 11, 8]);
+      assert.deepEqual(f.created.map(s => s.TextFrame.TextRange.Text), ["— 1 —", "— 1 —", "— 1 —"]);
+      assert.equal(f.doc.Undo(1), true);
+    }
+    assert.deepEqual(f.events.filter(e => ["record-start", "record-end", "undo"].includes(e)),
+      ["record-start", "record-end", "undo"]);
+    assert.equal(f.doc.WordOpenXML, before);
+  }
+});
+
+test("WPS migration proves the live story and field before changing numbering", () => {
+  for (const mutate of [
+    f => { f.field.Type = 26; }, f => { f.field.Locked = true; },
+    f => { f.shape.TextFrame.TextRange.Text = "业务文字 1"; },
+    f => { f.field.Code.Text = " PAGE \\* ROMAN"; }, f => { f.shape.Anchor.Start = 3; },
+    f => { f.primary.LinkToPrevious = true; }, f => { f.primary.Range.Text = "Header\r"; },
+    f => { f.page.DifferentFirstPageHeaderFooter = -1; }, f => { f.page.NumberStyle = 2; },
+    f => { f.created.push({ ...f.shape }); }, f => { f.boxes[1].wps_number_in_dash = true; },
+    f => { f.boxes[0].wps_number_in_dash = false; }, f => { f.shape.Line.Visible = -1; },
+  ]) {
+    const f = wpsPageFixture();
+    mutate(f);
+    const before = f.doc.WordOpenXML;
+    assert.throws(() => prepareNewPageBoxes(f.doc, f.boxes).write());
+    assert.equal(f.doc.WordOpenXML, before);
+    assert.equal(f.created[0], f.shape);
+  }
+});
+
+function gridApplyFixture({ matches = false, pitch, linesPage } = {}) {
+  const f = pageBoxApplyFixture(), page = f.pageBox.page;
+  Object.assign(page, { PageHeight: 841.9, TopMargin: 104.9, BottomMargin: 99.2, LayoutMode: 0, CharsLine: 40 });
+  Object.assign(f.doc, { GridDistanceHorizontal: 9, GridDistanceVertical: 8, GridSpaceBetweenHorizontalLines: 3,
+    GridSpaceBetweenVerticalLines: 1, GridOriginHorizontal: 15, GridOriginVertical: 20, GridOriginFromMargin: false, SnapToGrid: true });
+  let actualPitch = pitch ?? (matches ? 560 : 360), lines = linesPage ?? (matches ? 22 : 35);
+  if (matches) {
+    page.LayoutMode = 1;
+    page.CharsLine = 28;
+    f.styles.get(-1).Font.Size = 16;
+    f.events.length = 0;
+  }
+  Object.defineProperty(page, "LinesPage", { configurable: true,
+    get() { return lines; }, set(value) {
+      lines = value;
+      actualPitch = Math.round((page.PageHeight - page.TopMargin - page.BottomMargin) * 20 / lines);
+      f.doc.GridSpaceBetweenHorizontalLines = 2;
+      f.doc.GridDistanceVertical = 14;
+    },
+  });
+  const oldXml = Object.getOwnPropertyDescriptor(f.doc, "WordOpenXML").get;
+  Object.defineProperty(f.doc, "WordOpenXML", { configurable: true, get() {
+    return oldXml.call(this) + '<pkg:part pkg:name="/word/document.xml"><w:docGrid' +
+      (matches ? ' w:type="linesAndChars"' : '') + ' w:linePitch="' + actualPitch + '" w:charSpace="-842"/></pkg:part>';
+  } });
+  f.opts.plan.styles = [{ style_id: "Normal", name: "Normal", source_exists: true,
+    based_on: null, format: {}, font: { Size: 16 }, gallery: {} }];
+  f.opts.plan.sections = [{ section_index: 0, format: {}, text_grid: { chars: 28, lines: 22, line_pitch: 560, char_space: -842 } }];
+  f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+  f.opts.verifyStructure = ({ wordOpenXml }) => {
+    assert.match(wordOpenXml, /linePitch="560"/);
+    assert.equal(page.BottomMargin, 99.2);
+    assert.equal(f.doc.GridSpaceBetweenHorizontalLines, 3);
+    assert.equal(f.doc.GridDistanceVertical, 8);
+    return true;
+  };
+  return f;
+}
+
+test("grid-only plans bind the active WPS axes and verify structure without adding page numbers", async () => {
+  for (const mode of [0, 1, 2, 3]) {
+    const f = gridApplyFixture(), page = f.pageBox.page;
+    delete f.opts.plan.page_boxes;
+    const wanted = { layout_mode: mode };
+    if (mode !== 0) Object.assign(wanted, { lines: 24, line_pitch: 520 });
+    const chars = mode === 1 || mode === 3;
+    if (chars) Object.assign(wanted, { chars: 30, char_space: -5155 });
+    f.opts.plan.sections[0].text_grid = wanted;
+    let verified = 0;
+    f.opts.verifyStructure = ({ wordOpenXml }) => {
+      verified++;
+      assert.equal(page.LayoutMode, mode);
+      assert.equal(page.CharsLine, chars ? 30 : 40);
+      assert.equal(page.LinesPage, mode ? 24 : 35);
+      assert.equal(page.BottomMargin, 99.2);
+      assert.match(wordOpenXml, mode ? /linePitch="520"/ : /linePitch="360"/);
+      return true;
+    };
+    const result = await apply({ ...f.opts, saveToDisk: false });
+    assert.equal(verified, 1);
+    assert.equal(f.pageBox.created.length, 0);
+    assert.equal(f.model.callCount, 0);
+    assert.equal(result.saved, false);
+  }
+});
+
+test("an already identical grid readbacks without setters, refresh, Save or an empty Undo in both modes", async () => {
+  for (const foreground of [false, true]) {
+    const f = gridApplyFixture({ matches: true }), page = f.pageBox.page;
+    delete f.opts.plan.page_boxes;
+    f.model.saved = true;
+    const original = f.doc.WordOpenXML;
+    const undoRecord = f.doc.Application.UndoRecord;
+    Object.defineProperty(f.doc.Application, "UndoRecord", { get() {
+      assert.fail("an unchanged grid must not bind an UndoRecord");
+    } });
+    Object.defineProperty(f.doc.Application, "ScreenRefresh", { get() {
+      assert.fail("an unchanged grid must not touch redraw");
+    } });
+    f.doc.Undo = () => assert.fail("an unchanged grid never calls Undo");
+    const setters = [];
+    for (const key of ["LayoutMode", "CharsLine", "LinesPage", "BottomMargin"]) {
+      const value = page[key];
+      Object.defineProperty(page, key, { enumerable: Object.getOwnPropertyDescriptor(page, key).enumerable, get: () => value,
+        set: () => setters.push(key) });
+    }
+    f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+    const before = f.doc.WordOpenXML;
+    let verified = 0;
+    f.opts.verifyStructure = ({ wordOpenXml }) => {
+      assert.equal(wordOpenXml, before);
+      verified++;
+      return true;
+    };
+    const previousTimer = window.setTimeout;
+    window.setTimeout = setTimeout;
+    let result;
+    try {
+      result = await apply({ ...f.opts, saveToDisk:false,
+        ...(foreground ? { refreshParagraphs:true, animation:{} } : {}) });
+    } finally {
+      if (previousTimer) window.setTimeout = previousTimer;
+      else delete window.setTimeout;
+    }
+    assert.equal(result.applied, true);
+    assert.equal(result.change_count, 0);
+    assert.equal(f.doc.Saved, true);
+    assert.equal(f.doc.WordOpenXML, original);
+    assert.equal(verified, 1);
+    assert.deepEqual(setters, []);
+    assert.deepEqual(f.events, []);
+    assert.equal(undoRecord.IsRecordingCustomRecord, false);
+  }
+});
+
+test("an unchanged grid cannot bypass structure approval or detectably stale live readback", async () => {
+  for (const rejectStructure of [false, true]) {
+    const f = gridApplyFixture({ matches: true });
+    delete f.opts.plan.page_boxes;
+    f.opts.verifyStructure = () => {
+      if (rejectStructure) return false;
+      f.doc.GridOriginHorizontal = 80; // Readback drift not represented by the package.
+      return true;
+    };
+    await assert.rejects(apply({ ...f.opts, saveToDisk: false }),
+      rejectStructure ? /WPS_NATIVE_PRESERVATION_MISMATCH/ : /WPS_NATIVE_READBACK_MISMATCH/);
+    assert.deepEqual(f.events, []);
+    assert.equal(f.model.callCount, 0);
+  }
+});
+
+test("a local alignment change does not rewrite an already bound text grid", async () => {
+  const f = gridApplyFixture({ matches: true }), page = f.pageBox.page;
+  delete f.opts.plan.page_boxes;
+  f.opts.plan.styles[0].format.Alignment = 3;
+  const setters = [];
+  for (const key of ["LayoutMode", "CharsLine", "LinesPage", "BottomMargin"]) {
+    const value = page[key];
+    Object.defineProperty(page, key, {get: () => value, set: () => setters.push(key)});
+  }
+  const events = [];
+  const result = await apply({...f.opts, saveToDisk:false, onCheckpoint:e=>events.push(e)});
+  assert.equal(result.change_count, 1);
+  assert.equal(f.styles.get(-1).ParagraphFormat.Alignment, 3);
+  assert.deepEqual(setters, []);
+  assert.ok(events.some(e=>e.checkpoint==="structure_passed" && e.total_duration_ms >= 0));
+  assert.ok(events.some(e=>e.checkpoint==="live_readback_passed"));
+});
+
+test("text grid still writes if COM count or bound physical pitch differs", async () => {
+  for (const difference of [{ pitch:520 }, { linesPage:24 }]) {
+    const f=gridApplyFixture({ matches:true, ...difference });
+    delete f.opts.plan.page_boxes;
+    const result = await apply({ ...f.opts, saveToDisk:false });
+    assert.equal(result.change_count, 3);
+    assert.deepEqual(f.events, ["record-start", "record-end"]);
+    assert.equal(f.doc.Saved, false);
+    assert.equal(f.pageBox.page.LinesPage, 22);
+  }
+});
+
+test("text grid cannot bypass structure verification or include inactive axes", async () => {
+  for (const mode of [0, 2, "1", 5, null]) {
+    const f = gridApplyFixture();
+    f.opts.plan.sections[0].text_grid.layout_mode = mode;
+    await assert.rejects(apply(f.opts), /WPS_NATIVE_PLAN_INVALID/);
+    assert.deepEqual(f.events, []);
+  }
+  const f = gridApplyFixture();
+  delete f.opts.plan.page_boxes;
+  delete f.opts.verifyStructure;
+  await assert.rejects(apply(f.opts), /WPS_NATIVE_PLAN_SECTION_STRUCTURE_UNSUPPORTED/);
+  assert.deepEqual(f.events, []);
+});
+
+test("native text grid restores custom drawing values and final margins before Save", async () => {
+  const f = gridApplyFixture();
+  assert.equal((await apply(f.opts)).saved, true);
+  assert.equal(f.model.callCount, 1);
+});
+
+test("native text grid rejects unexpected serialized pitch after Save without retry", async () => {
+  const f = gridApplyFixture();
+  f.save(() => {
+    f.model.saved = true;
+    f.pageBox.page.LinesPage = 21;
+  });
+  await assert.rejects(apply(f.opts), /WPS_NATIVE_SAVE_UNCONFIRMED/);
+  assert.equal(f.model.callCount, 1);
+  assert.equal(f.events.includes("undo"), false);
+});
+
+test("structural plan only saves after a fresh readback and structural approval", async () => {
+  const f = pageBoxApplyFixture();
+  const checkpoints = [];
+  f.opts.onCheckpoint = (entry) => {
+    checkpoints.push(entry.checkpoint);
+    if (entry.checkpoint === "write_started") throw Error("test logger failed");
+  };
+  f.opts.verifyStructure = ({ wordOpenXml }) => {
+    assert.equal(wordOpenXml, f.doc.WordOpenXML);
+    f.events.push("verify-structure");
+    return true;
+  };
+  const result = await apply(f.opts);
+  assert.equal(result.change_count, 3);
+  assert.deepEqual(f.events, ["record-start", "record-end", "verify-structure", "journal", "save"]);
+  assert.deepEqual(checkpoints, ["preflight_passed", "write_started", "write_readback_passed", "structure_started",
+    "structure_passed", "commit_acknowledged", "save_started", "saved_readback_passed"]);
+});
+
+test("structural snapshot binds after WPS finalizes its undo record", async () => {
+  const f = pageBoxApplyFixture();
+  const record = f.doc.Application.UndoRecord;
+  const close = record.EndCustomRecord;
+  record.EndCustomRecord = () => {
+    close();
+    f.page.FinalizedByHost = true;
+  };
+  f.opts.verifyStructure = ({ wordOpenXml }) => wordOpenXml === f.doc.WordOpenXML;
+  assert.equal((await apply(f.opts)).saved, true);
+});
+
+function normalAlignmentFixture() {
+  const f = fixture(["普通正文"]), row = f.opts.plan.paragraphs[0];
+  const def = { style_id: "Normal", name: "Normal", source_exists: true, source_name: "Normal",
+    based_on: null, format: { Alignment: 3 }, font: {}, gallery: {}, source_alignment: 3 };
+  f.opts.plan.sections = [];
+  f.opts.plan.styles = [def];
+  Object.assign(row, { style_id: "Normal", style_name: "正文", format: { Alignment: 0 } });
+  row.runs[0].font = { Size: 12, Bold: false };
+  f.model.saved = true;
+  let reads = 0, alignment = 3;
+  f.styles.get(-1).ParagraphFormat = {
+    get Alignment() { reads++; f.model.saved = false; return alignment; },
+    set Alignment(value) { alignment = value; f.events.push("normal.Alignment"); }
+  };
+  return { ...f, def, row, reads: () => reads, drift: (value) => { alignment = value; } };
+}
+
+test("bound Normal alignment preserves Saved on no-op and failed identity checks in both modes", async () => {
+  for (const quiet of [true, false]) for (const saved of [true, false]) for (const stale of [true, false]) {
+    const f = normalAlignmentFixture(), h = phaseHarness(f, quiet);
+    f.model.saved = saved;
+    f.opts.assertCurrent = ({ phase }) => !stale || phase !== "before_write";
+    f.doc.Application.UndoRecord.StartCustomRecord = () => assert.fail("no mutation planned");
+    if (stale) await assert.rejects(h.run(), /WPS_NATIVE_DOCUMENT_CHANGED/);
+    else assert.equal((await h.run()).change_count, 0);
+    assert.equal(f.reads(), 0);
+    assert.equal(f.doc.Saved, saved);
+    assert.deepEqual(f.events, []);
+  }
+});
+
+test("Normal alignment evidence cannot bypass unknown fields, a changed target or the actual live readback", async () => {
+  const unknown = normalAlignmentFixture();
+  unknown.def.format.SpaceBefore = 0;
+  await assert.rejects(phaseHarness(unknown).run(), /WPS_NATIVE_PROPERTY_UNAVAILABLE/);
+  assert.equal(unknown.reads(), 0);
+  assert.equal(unknown.doc.Saved, true);
+  const bad = normalAlignmentFixture();
+  bad.def.format.Alignment = 1;
+  await assert.rejects(phaseHarness(bad).run(), /WPS_NATIVE_PLAN_INVALID/);
+  assert.deepEqual(bad.events, []);
+  const unproven = normalAlignmentFixture();
+  delete unproven.def.source_alignment;
+  await phaseHarness(unproven).run();
+  assert.ok(unproven.reads() > 0);
+  assert.equal(unproven.doc.Saved, false);
+  for (const quiet of [true, false]) {
+    const f = normalAlignmentFixture(), h = phaseHarness(f, quiet);
+    f.row.format.Alignment = 2;
+    f.afterSet((tag, key, obj) => {
+      if (tag === "p0" && key === "Alignment" && obj.Alignment === 2) f.drift(1);
+    });
+    f.doc.Undo = count => {
+      assert.equal(count, 1);
+      f.doc.Paragraphs.Item(1).Range.ParagraphFormat.Alignment = 0;
+      f.drift(3);
+      return true;
+    };
+    await assert.rejects(h.run(), e => e.rolledBack && e.message === "WPS_NATIVE_READBACK_MISMATCH" &&
+      e.nativeEvidence.property_name === "Alignment" && e.nativeEvidence.actual_value === 1);
+    assert.ok(f.reads() >= 2);
+    assert.equal(f.model.callCount, 0);
+    assert.equal(f.doc.Saved, false);
+  }
+});
+
+test("post-save style proof avoids a WPS paragraph-format getter that dirties the document", async () => {
+  for (const changedStylePart of [false, true]) {
+    const f = fixture();
+    const heading = f.styles.get(-2);
+    const format = heading.ParagraphFormat;
+    Object.defineProperty(heading, "ParagraphFormat", { get() {
+      if (f.model.callCount) f.model.saved = false;
+      return format;
+    } });
+    const live = Object.getOwnPropertyDescriptor(f.doc, "WordOpenXML").get;
+    Object.defineProperty(f.doc, "WordOpenXML", { get() {
+      const style = f.model.callCount && changedStylePart ? "different" : format.Alignment;
+      return live.call(this) + '<pkg:part pkg:name="/word/styles.xml">' + style + '</pkg:part>';
+    } });
+    f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+    f.opts.plan.styles = [{ style_id: "Heading1", name: "Heading 1", source_exists: true,
+      source_name: "Heading 1", based_on: null, font: {}, format: { Alignment: 1 }, gallery: {} }];
+    if (changedStylePart) {
+      await assert.rejects(apply(f.opts), (e) => e.nativeEvidence.property_action === "after_save_properties_dirty");
+    } else {
+      assert.equal((await apply(f.opts)).saved, true);
+    }
+    assert.equal(f.model.callCount, 1);
+  }
+});
+
+test("missing native paragraph property identifies the exact paragraph before any mutation", async () => {
+  const f = fixture();
+  f.opts.plan.paragraphs[1].format.SpaceBefore = 12;
+  await assert.rejects(apply(f.opts), (e) => e.nativeEvidence.property_origin === "native_paragraph" &&
+    e.nativeEvidence.host_paragraph_index === 1 && e.nativeEvidence.property_name === "SpaceBefore" &&
+    e.nativeEvidence.expected_value === 12 && e.nativeEvidence.save_called === false);
+  assert.deepEqual(f.events, []);
+});
+
+test("structural rejection restores exact baseline with one grouped undo, not a save", async () => {
+  for (const mode of ["reject", "throw", "no-verifier", "concurrent-edit"]) {
+    const f = pageBoxApplyFixture(), baseline = f.doc.WordOpenXML;
+    if (mode !== "no-verifier") f.opts.verifyStructure = () => {
+      if (mode === "throw") throw Error("private");
+      if (mode === "concurrent-edit") f.model.userEdit = "new edit";
+      return false;
+    };
+    await assert.rejects(apply(f.opts), (e) => {
+      assert.equal(e.rolledBack, mode === "reject" || mode === "throw");
+      assert.equal(e.recoveryRequired, mode === "concurrent-edit");
+      return true;
+    });
+    if (mode === "no-verifier") assert.deepEqual(f.events, []);
+    else if (mode === "concurrent-edit") assert.deepEqual(f.events, ["record-start", "record-end"]);
+    else {
+      assert.deepEqual(f.events, ["record-start", "record-end", "undo"]);
+      assert.equal(f.doc.WordOpenXML, baseline);
+    }
+    assert.equal(f.model.callCount, 0);
+  }
+});
+
+test("uses exact positions and native COM booleans, verifies the existing grid, and saves once", async () => {
+  const f = fixture(), { doc, opts, model, events } = f;
+  opts.plan.styles = [{ style_id: "Normal", name: "Normal", source_exists: true, based_on: null,
+    font: { Size: 16 }, format: {}, gallery: {} }];
+  opts.plan.paragraphs[1].style_id = "DCT-Title"; opts.plan.paragraphs[1].style_name = "Docxtool Title";
+  f.save(() => { model.saved = -1; model.rev = "save-updated metadata"; });
+  assert.equal((await apply(opts)).saved, true);
+  assert.deepEqual(events.slice(-2), ["journal", "save"]); assert.equal(model.callCount, 1);
+  assert.equal(doc.Paragraphs.Item(1).Style.NameLocal, "标题 1");
+  assert.equal(doc.Paragraphs.Item(2).Style.NameLocal, "Docxtool Title");
+  assert.equal(doc.Paragraphs.Item(2).Range.ParagraphFormat.LineSpacing, 28.05);
+  assert.deepEqual([f.page.CharsLine, f.page.LinesPage], [28, 22]);
+  assert.equal(events.some((event) => /^page\.(LayoutMode|CharsLine|LinesPage)$/.test(event)), false);
+  assert.equal([...f.fonts.values()].every((font) => font.Size === 16 && font.Bold), true);
+  assert.equal(doc.Footnotes.Count, 1); assert.equal(doc.Comments.Item(1).Range.Text, "批注");
+  assert.equal(doc.Styles.Item(-1).Font.Size, 16);
+});
+
+test("changing the section grid is rejected before any setter or commit handshake", async () => {
+  for (const [key, value] of [["LayoutMode", 0], ["CharsLine", 25], ["LinesPage", 20]]) {
+    const f = fixture();
+    f.opts.plan.sections[0].format[key] = value;
+    await assert.rejects(apply(f.opts), (e) =>
+      e.message === "WPS_NATIVE_PLAN_SECTION_GRID_UNSUPPORTED" && !e.recoveryRequired && e.phase === "preflight" &&
+      e.nativeEvidence.property_name === key && e.nativeEvidence.expected_value === value &&
+      e.nativeEvidence.actual_value === f.page[key]);
+    assert.deepEqual(f.events, []);
+  }
+});
+
+test("geometry changing the grid indirectly rolls back without touching grid setters", async () => {
+  const f = fixture(), before = f.doc.WordOpenXML;
+  f.afterSet((tag, key, o) => {
+    if (tag === "page" && key === "PageWidth") o.CharsLine = o.PageWidth === 600 ? 28 : 27;
+  });
+  await assert.rejects(apply(f.opts), (e) => e.message === "WPS_NATIVE_READBACK_MISMATCH" && e.rolledBack &&
+    e.nativeEvidence.property_name === "CharsLine" && e.nativeEvidence.expected_value === 28 &&
+    e.nativeEvidence.actual_value === 27 && e.nativeEvidence.rollback_snapshot_matches &&
+    e.nativeEvidence.rollback_saved_matches && e.nativeEvidence.rollback_property_readback_matches);
+  assert.deepEqual(f.events, ["page.PageWidth", "page.PageHeight", "page.PageHeight", "page.PageWidth"]);
+  assert.equal(f.doc.WordOpenXML, before);
+});
+
+function lineBreakFixture(enable, ignorePunctuation = false) {
+  const f = fixture(["甲，乙。", "保持原样。"]);
+  const [first, second] = f.opts.plan.paragraphs;
+  f.opts.plan.sections = [];
+  for (const row of [first, second]) {
+    row.style_id = "Normal"; row.style_name = "Normal";
+    row.format = {}; row.runs[0].font = {};
+  }
+  first.format = { FarEastLineBreakControl: enable, HangingPunctuation: !enable };
+  const readback = f.doc.Paragraphs.Item(1).Range.ParagraphFormat;
+  const original = { FarEastLineBreakControl: enable ? 0 : -1, HangingPunctuation: enable ? -1 : 0 };
+  const values = { ...original };
+  for (const key of Object.keys(values)) {
+    Object.defineProperty(readback, key, { enumerable: true, configurable: true,
+      get() { return values[key]; },
+      set(value) {
+        assert.strictEqual(typeof value, "boolean");
+        if (!ignorePunctuation || key !== "HangingPunctuation") values[key] = value ? -1 : 0;
+      },
+    });
+  }
+  f.doc.Undo = (n) => {
+    assert.equal(n, 1); f.events.push("undo"); Object.assign(values, original); return true;
+  };
+  f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+  return { ...f, values, first };
+}
+
+test("line breaks: native boolean writes and numeric WPS readback work in both modes and directions", async () => {
+  for (const quiet of [true, false]) for (const enabled of [true, false]) {
+    const f = lineBreakFixture(enabled), text = f.doc.Content.Text;
+    assert.equal((await phaseHarness(f, quiet).run()).applied, true);
+    assert.deepEqual(f.values, { FarEastLineBreakControl: enabled ? -1 : 0, HangingPunctuation: enabled ? 0 : -1 });
+    assert.deepEqual(f.events, ["p0.FarEastLineBreakControl", "p0.HangingPunctuation"]);
+    assert.equal(f.doc.Content.Text, text);
+    assert.equal(f.model.callCount, 0);
+  }
+});
+
+test("line breaks: missing or invalid flags fail before writing; ignored punctuation is diagnosed and undone", async () => {
+  for (const mode of ["missing", "invalid", "ignored"]) {
+    const f = lineBreakFixture(true, mode === "ignored");
+    if (mode === "missing") delete f.doc.Paragraphs.Item(1).Range.ParagraphFormat.HangingPunctuation;
+    if (mode === "invalid") f.first.format.FarEastLineBreakControl = 2;
+    const original = f.doc.WordOpenXML;
+    f.opts.plan.document_revision = hash(original);
+    await assert.rejects(phaseHarness(f, true).run(), (error) => {
+      if (mode === "invalid") return /PLAN_INVALID/.test(error.message);
+      assert.equal(error.nativeEvidence.property_name, "HangingPunctuation");
+      assert.equal(error.nativeEvidence.host_paragraph_index, 0);
+      if (mode === "ignored") {
+        assert.equal(error.nativeEvidence.expected_value, false);
+        assert.equal(error.nativeEvidence.actual_value, -1);
+        assert.equal(error.rolledBack, true);
+      }
+      return true;
+    });
+    if (mode !== "ignored") assert.deepEqual(f.events, []);
+    assert.equal(f.doc.WordOpenXML, original);
+    assert.equal(f.model.callCount, 0);
+  }
+});
+
+test("scoped Normal with unchanged spacing binds only the chosen paragraph and requires live readback", async () => {
+  for (const scenario of ["ok", "changed", "missing", "other-style", "direct", "global"]) {
+    const f = fixture(), logs = [];
+    const { opts, doc } = f;
+    opts.plan.scope_mode = "selected";
+    opts.plan.sections = [];
+    opts.plan.paragraphs.shift();
+    const [row] = opts.plan.paragraphs;
+    Object.assign(row, { style_id: "Normal", style_name: "Normal", verify_contextual_spacing_off: true,
+      format: { Alignment: 1 } });
+    row.runs[0].font = {};
+    const format = doc.Paragraphs.Item(2).Range.ParagraphFormat;
+    let recording = false, originalAlignment;
+    doc.Application = { UndoRecord: {
+      get IsRecordingCustomRecord() { return recording; },
+      StartCustomRecord() { recording = true; originalAlignment = format.Alignment; },
+      EndCustomRecord() { recording = false; },
+    } };
+    doc.Undo = count => {
+      assert.equal(count, 1); assert.equal(recording, false);
+      format.Alignment = originalAlignment;
+      return true;
+    };
+    opts.saveToDisk = false;
+    opts.onCheckpoint = info => logs.push(info);
+    if (scenario === "other-style") {
+      doc.Paragraphs.Item(2)._style = f.styles.get(-2);
+      opts.plan.document_revision = hash(doc.WordOpenXML);
+    }
+    if (scenario === "direct") row.format.NoSpaceBetweenParagraphsOfSameStyle = false;
+    if (scenario === "global") opts.plan.styles.push({ style_id: "Normal" });
+    const original = doc.WordOpenXML;
+    let checked = 0;
+    if (scenario !== "missing") opts.verifyStructure = ({wordOpenXml}) => {
+      checked++;
+      assert.equal(wordOpenXml, doc.WordOpenXML);
+      return scenario !== "changed";
+    };
+    if (scenario === "ok") {
+      assert.equal((await apply(opts)).applied, true);
+      assert.equal(doc.Paragraphs.Item(2).Range.ParagraphFormat.Alignment, 1);
+      assert.equal(logs.find(x => x.checkpoint === "structure_started").property_action, "verify_scoped_off");
+    } else {
+      await assert.rejects(apply(opts), scenario === "changed" ? /PRESERVATION_MISMATCH/ :
+        scenario === "missing" ? /SECTION_STRUCTURE_UNSUPPORTED/ :
+        scenario === "other-style" ? /STYLE_IDENTITY_INVALID/ : /PLAN_INVALID/);
+      assert.equal(doc.WordOpenXML, original);
+      if (scenario !== "changed") assert.deepEqual(f.events, []);
+    }
+    assert.equal(checked, ["ok", "changed"].includes(scenario) ? 1 : 0);
+    assert.equal(doc.Paragraphs.Item(1).Range.ParagraphFormat.Alignment, 0);
+    assert.ok(!f.events.some(v => /^(style|page|p0)\.|\.Style$|save/.test(v)));
+    assert.equal(f.model.callCount, 0);
+  }
+});
+
+
+test("a scoped plan addresses the second identical paragraph only; global changes are forbidden", async () => {
+  const { opts, doc } = fixture();
+  opts.plan.scope_mode = "selected"; opts.plan.paragraphs.shift();
+  await assert.rejects(apply(opts), /PLAN_INVALID/);
+  opts.plan.sections = []; await apply(opts);
+  assert.equal(doc.Paragraphs.Item(1).Range.ParagraphFormat.Alignment, 0);
+  assert.equal(doc.Paragraphs.Item(2).Range.ParagraphFormat.Alignment, 1);
+});
+
+test("invalid late mapping or unsupported/protected property fails before the first mutation", async () => {
+  for (const change of [
+    (f) => { f.opts.plan.paragraphs[1].range_start++; },
+    (f) => { f.opts.plan.paragraphs[1].text_sha256 = hash("other"); },
+    (f) => { f.opts.plan.paragraphs[1].runs[0].end_utf16 = 2; }, // inside a surrogate pair
+    (f) => { f.opts.plan.paragraphs[1].runs[0].text_sha256 = hash("different"); },
+    (f) => { f.opts.plan.paragraphs[1].style_id = "unknown"; },
+    (f) => { f.opts.plan.paragraphs[1].format.IndentUnsupported = 2; },
+    (f) => { f.opts.plan.paragraphs[1].replace_text = "unsupported action"; },
+    (f) => { f.opts.plan.paragraphs[1].runs[0].start_utf16 = 1; }, // missing prefix/partial plan
+    (f) => { Object.defineProperty(f.doc.Paragraphs.Item(2).Range.ParagraphFormat, "Alignment", { value: 0, writable: false }); },
+    (f) => { f.opts.plan.paragraphs[1].format.SpaceBefore = 12; }, // no live getter
+    (f) => { f.opts.plan.paragraphs[1].host_paragraph_index = 0; },
+    (f) => { f.doc.TrackRevisions = true; }, (f) => { f.doc.ProtectionType = 2; },
+    (f) => { f.opts.plan.styles = [{ style_id: "DCT-New", source_exists: false, name: "New" }]; },
+  ]) {
+    const f = fixture(); change(f);
+    await assert.rejects(apply(f.opts));
+    assert.deepEqual(f.events, []); assert.equal(f.model.callCount, 0);
+  }
+});
+
+test("unsaved edits during asynchronous preflight are not overwritten even when body text is identical", async () => {
+  const f = fixture();
+  f.opts.hashText = (s) => { f.model.userEdit = "unrelated formatting during preflight"; return hash(s); };
+  await assert.rejects(apply(f.opts), /DOCUMENT_CHANGED/); assert.deepEqual(f.events, []);
+});
+
+test("a COM setter throwing after mutation is restored first; heterogeneous font originals are retained", async () => {
+  const f = fixture(), before = f.doc.WordOpenXML;
+  let failed = false;
+  f.afterSet((tag, key, o) => {
+    if (!failed && tag === "f5" && key === "Bold" && o.Bold) { failed = true; throw Error("PRIVATE_DOCUMENT_TITLE"); }
+  });
+  await assert.rejects(apply(f.opts), (e) => e.message === "WPS_NATIVE_HOST_FAILURE" && e.rolledBack && !e.recoveryRequired);
+  const pos = f.events.indexOf("f5.Bold");
+  assert.ok(pos >= 0); assert.equal(f.events[pos + 1], "f5.Bold");
+  assert.equal(f.doc.WordOpenXML, before); assert.equal(f.events.includes("journal"), false);
+});
+
+test("native failure evidence excludes font values, document text and thrown COM details", async () => {
+  const f = fixture(), row = f.opts.plan.paragraphs[0];
+  row.runs[0].font.NameFarEast = "private-font-label";
+  let failed = false;
+  f.afterSet((tag, key) => {
+    if (!failed && tag === "f0" && key === "NameFarEast") { failed = true; throw Error("private-com-message"); }
+  });
+  await assert.rejects(apply(f.opts), (e) => {
+    assert.equal(e.nativeEvidence.property_name, "NameFarEast");
+    assert.equal(e.nativeEvidence.property_action, "set");
+    assert.doesNotMatch(JSON.stringify(e), /private-|宋体|Controlled|甲/);
+    assert.equal("expected_value" in e.nativeEvidence, false);
+    return true;
+  });
+});
+
+test("silent coerced property readback is rolled back instead of committed", async () => {
+  const f = fixture(), before = f.doc.WordOpenXML;
+  f.afterSet((tag, key, o) => { if (tag === "p1" && key === "LineSpacing" && o[key] === 28.05) o[key] = 28; });
+  await assert.rejects(apply(f.opts), (e) => e.message === "WPS_NATIVE_READBACK_MISMATCH" && e.rolledBack);
+  assert.equal(f.doc.WordOpenXML, before); assert.equal(f.model.callCount, 0);
+});
+
+test("loss of an anchor blocks save; unverified rollback requires recovery and no replay", async () => {
+  const f = fixture(); let notified = 0;
+  f.opts.onRollbackFailure = () => { notified++; };
+  f.afterSet(() => { f.doc.Comments.Item(1).Scope.Start = 1; });
+  await assert.rejects(apply(f.opts), (e) => e.recoveryRequired && !e.rolledBack);
+  assert.equal(notified, 1); assert.equal(f.model.callCount, 0);
+});
+
+test("missing durable journal acknowledgement never saves; clean rollback does not erase protected state", async () => {
+  for (const beforeSave of [() => undefined, () => true, () => ({ status: "prepared" }), () => { throw Error("network detail"); }]) {
+    const f = fixture(), before = f.doc.WordOpenXML; f.opts.beforeSave = beforeSave;
+    await assert.rejects(apply(f.opts), (e) => e.recoveryRequired && e.unknown && e.rolledBack);
+    assert.equal(f.model.callCount, 0); assert.equal(f.doc.WordOpenXML, before);
+  }
+});
+
+test("document switch or edit while awaiting commit acknowledgement neither saves nor overwrites the user's edit", async () => {
+  for (const switchDoc of [true, false]) {
+    const f = fixture(); f.opts.assertCurrent = ({ phase }) => !(switchDoc && phase === "before_save");
+    f.opts.beforeSave = () => { f.model.userEdit = "new unsaved user edit"; return { status: "commit_started" }; };
+    await assert.rejects(apply(f.opts), (e) => e.recoveryRequired && e.unknown && !e.rolledBack);
+    assert.equal(f.model.userEdit, "new unsaved user edit"); assert.equal(f.model.callCount, 0);
+  }
+});
+
+test("after entering Save, ambiguous exception, false Saved, or failed post-save check never rolls back or retries", async () => {
+  for (const mode of ["throws", "unsaved", "readback"]) {
+    const f = fixture();
+    f.save(() => {
+      if (mode === "throws") { f.model.saved = true; throw Error("untrusted text"); }
+      if (mode === "readback") { f.model.saved = true; f.page.CharsLine = 18; }
+    });
+    await assert.rejects(apply(f.opts), (e) => e.message === "WPS_NATIVE_SAVE_UNCONFIRMED" && e.unknown && !e.rolledBack);
+    assert.equal(f.model.callCount, 1); assert.equal(f.doc.Paragraphs.Item(2).Style.NameLocal, "标题 1");
+  }
+});
+
+test("after Save the formatter checks a newly obtained property bag, not a stale successful proxy", async () => {
+  const f = fixture();
+  f.save(() => {
+    f.model.saved = true;
+    const p = f.doc.Paragraphs.Item(2), old = p.Range;
+    Object.defineProperty(p, "Range", { get: () => ({ ...old, ParagraphFormat: { ...old.ParagraphFormat, Alignment: 0 } }) });
+  });
+  await assert.rejects(apply(f.opts), (e) => e.phase === "after_save" && e.unknown && e.recoveryRequired);
+  assert.equal(f.model.callCount, 1);
+});
+
+test("refuses a live protected field absent from a purported simple plan before mutation", async () => {
+  const f = fixture(), p = f.doc.Paragraphs.Item(2), old = p.Range;
+  Object.defineProperty(p, "Range", { get: () => ({ ...old, Fields: coll([{}]) }) });
+  await assert.rejects(apply(f.opts), /WPS_NATIVE_PROTECTED_RANGE/);
+  assert.deepEqual(f.events, []);
+});
+
+
+for (const alreadySet of [false, true]) {
+  test(alreadySet ? "Existing attachment break is verified without starting an undo record"
+    : "Protected attachment only gets a page break after structural verification", async () => {
+    const f = fixture();
+    f.model.picture = true;
+    let recording = false;
+    f.doc.Application = { UndoRecord: {
+      get IsRecordingCustomRecord() { return recording; },
+      StartCustomRecord() { assert.equal(alreadySet, false); recording = true; },
+      EndCustomRecord() { recording = false; },
+    } };
+    f.doc.Undo = () => { assert.fail("successful operation must not undo"); };
+    if (alreadySet) {
+      f.doc.Paragraphs.Item(1).Range.ParagraphFormat.PageBreakBefore = true;
+      f.events.length = 0;
+    }
+    const row = f.opts.plan.paragraphs[0];
+    delete row.style_id;
+    delete row.style_name;
+    row.runs = [];
+    row.format = { PageBreakBefore: true };
+    row.protected_attachment_page_break = true;
+    f.opts.plan.paragraphs = [row];
+    f.opts.plan.sections = [];
+    f.opts.verifyStructure = () => {
+      f.events.push("verify-structure");
+      assert.equal(f.doc.Paragraphs.Item(1).Range.ParagraphFormat.PageBreakBefore, true);
+      return true;
+    };
+    f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+    const result = await apply(f.opts);
+    assert.equal(result.saved, true);
+    assert.equal(result.change_count, alreadySet ? 0 : 1);
+    assert.deepEqual(f.events, [...(alreadySet ? [] : ["p0.PageBreakBefore"]), "verify-structure", "journal", "save"]);
+  });
+}
+
+test("Live apply verifies formatting inside one UndoRecord without requiring Save", async () => {
+  const f = fixture();
+  let recording = false;
+  f.doc.Application = { UndoRecord: {
+    get IsRecordingCustomRecord() { return recording; },
+    StartCustomRecord() { recording = true; f.events.push("begin_undo"); },
+    EndCustomRecord() { recording = false; f.events.push("end_undo"); },
+  }};
+  f.doc.Undo = () => assert.fail("successful formatting keeps its undo record");
+  delete f.doc.Save;
+  delete f.opts.beforeSave;
+  f.opts.saveToDisk = false;
+  const result = await apply(f.opts);
+  assert.equal(result.applied, true);
+  assert.equal(result.saved, false);
+  assert.ok(result.change_count > 0);
+  assert.deepEqual(f.events.filter((item) => item.endsWith("_undo")), ["begin_undo", "end_undo"]);
+  assert.equal(f.doc.Saved, false);
+});
+
+test("Live rollback uses restored contents even if WPS keeps the dirty flag", async () => {
+  const f = pageBoxApplyFixture(), baseline = f.doc.WordOpenXML;
+  f.opts.saveToDisk = false;
+  f.model.saved = true;
+  const revert = f.doc.Undo;
+  f.doc.Undo = (count) => {
+    const result = revert(count);
+    f.model.saved = false;
+    return result;
+  };
+  f.opts.verifyStructure = () => false;
+  await assert.rejects(apply(f.opts), (e) => e.rolledBack && !e.recoveryRequired &&
+    e.nativeEvidence.rollback_snapshot_matches && e.nativeEvidence.rollback_property_readback_matches &&
+    e.nativeEvidence.rollback_saved_matches === false);
+  assert.equal(baseline, f.doc.WordOpenXML);
+  assert.equal(f.model.callCount, 0);
+});
+
+test("Live formatting groups newly created styles before validating their bindings", async () => {
+  const f = newStyleFixture();
+  f.opts.saveToDisk = false;
+  const result = await apply(f.opts);
+  assert.equal(result.applied, true);
+  assert.ok(f.styles.has("Docxtool Title"));
+  assert.equal(f.model.callCount, 0);
+  assert.deepEqual(f.events.filter((item) => item.endsWith("_undo")), ["begin_undo", "end_undo"]);
+});
+
+test("Ribbon refreshes each changed paragraph, without changing save or undo behavior", async () => {
+  for (const mode of ["visible", "silent", "refresh-fails", "refresh-unsupported"]) {
+    const f = fixture(), refreshes = [], steps = [], samples = [], progress = [];
+    let recording = false, turn;
+    window.setTimeout = (callback) => { turn = callback; };
+    const app = { ScreenUpdating: true, ScreenRefresh() {
+      assert.equal(this.ScreenUpdating, true);
+      // WPS documents that ScreenRefresh can leave continuous updates off.
+      this.ScreenUpdating = false;
+      assert.equal(recording, true);
+      refreshes.push(f.events.slice());
+      if (mode === "refresh-fails") throw Error("display failure");
+    }, UndoRecord: {
+      get IsRecordingCustomRecord() { return recording; },
+      StartCustomRecord() { recording = true; f.events.push("begin_undo"); },
+      EndCustomRecord() { recording = false; f.events.push("end_undo"); },
+    }};
+    if (mode === "refresh-unsupported") delete app.ScreenRefresh;
+    f.doc.Application = app;
+    f.doc.Undo = () => assert.fail("successful formatting must not undo");
+    f.opts.saveToDisk = false;
+    f.opts.refreshParagraphs = mode !== "silent";
+    f.opts.onCheckpoint = (event) => {
+      steps.push(event.stage === "paragraph_refresh_js_turn" ? event.state : event.checkpoint);
+      if (event.stage === "paragraph_refresh_trace") samples.push(event);
+    };
+    f.opts.onProgress = (event) => progress.push({ ...event, refresh_count: refreshes.length, undo_open: recording });
+    const result = await apply(f.opts);
+    assert.equal(result.applied, true);
+    assert.equal(result.saved, false);
+    assert.equal(app.ScreenUpdating, true);
+    if (mode === "silent" || mode === "refresh-unsupported") assert.equal(turn, undefined);
+    else {
+      assert.equal(typeof turn, "function");
+      turn();
+      assert.ok(steps.includes("after_write_loop"));
+    }
+    delete window.setTimeout;
+    assert.deepEqual(f.events.filter((item) => item.endsWith("_undo")), ["begin_undo", "end_undo"]);
+    if (mode === "visible") {
+      assert.equal(refreshes.length, 2);
+      assert.ok(refreshes[0].includes("p0.Style"));
+      assert.ok(!refreshes[0].includes("p1.Style"));
+      assert.ok(refreshes[1].includes("p1.Style"));
+      assert.equal(samples.map((e) => e.host_paragraph_index).join(","), "0,1");
+      assert.ok(samples.every((e) => e.change_count > 0 && e.state === "api_returned" &&
+        e.write_duration_ms >= 0 && e.refresh_duration_ms >= 0 &&
+        !("interval_ms" in e) && !("observed_delay_ms" in e)));
+      assert.deepEqual(progress.map(({ host_paragraph_index, completed_paragraph_count, total_paragraph_count, refresh_state, refresh_count }) => ({
+        host_paragraph_index, completed_paragraph_count, total_paragraph_count, refresh_state, refresh_count
+      })), [
+        { host_paragraph_index: 0, completed_paragraph_count: 1, total_paragraph_count: 2, refresh_state: "api_returned", refresh_count: 1 },
+        { host_paragraph_index: 1, completed_paragraph_count: 2, total_paragraph_count: 2, refresh_state: "api_returned", refresh_count: 2 }
+      ]);
+      assert.ok(progress.every((event) => event.change_count > 0 && event.undo_open));
+    } else if (mode === "silent") {
+      assert.equal(refreshes.length, 0);
+      assert.deepEqual(progress, []);
+    } else if (mode === "refresh-fails") {
+      assert.equal(refreshes.length, 1);
+      assert.ok(steps.includes("paragraph_refresh_unavailable"));
+      assert.equal(samples[0].state, "api_failed");
+      assert.equal(progress.length, 2);
+      assert.ok(progress.every((event) => event.refresh_state === "api_failed" && event.undo_open));
+      assert.deepEqual(progress.map((event) => event.refresh_count), [1, 1]);
+    } else {
+      assert.equal(refreshes.length, 0);
+      assert.ok(steps.includes("paragraph_refresh_unavailable"));
+      assert.equal(progress.length, 2);
+      assert.ok(progress.every((event) => event.refresh_state === "unsupported" && event.undo_open));
+      assert.deepEqual(progress.map((event) => event.refresh_count), [0, 0]);
+    }
+  }
+});
+
+
+// Exercise the actual writer scheduler and native property bags. A mock timer
+// is never page-frame evidence; real WPS rendering/undo are tracked separately.
+function asyncFixture({ shared = false, texts, parser } = {}) {
+  const f = fixture(texts), labels = [], snapshots = [], waits = [], frames = [], direct = new Map();
+  let grouped = false, activeLabel = "", userCancel = false, current = true, timerHook = () => {};
+  const paragraphs = [f.doc.Paragraphs.Item(1), f.doc.Paragraphs.Item(2)];
+  const canonical = f.styles.get("正文");
+  f.opts.plan.sections = [];
+  f.opts.plan.paragraphs.forEach((row) => {
+    row.style_id = "Normal"; row.style_name = "Normal"; row.format = {};
+    row.runs[0].font = { Size:16 };
+  });
+  f.opts.plan.styles = shared ? [{ style_id:"Normal", name:"Normal", source_exists:true, source_name:"Normal",
+    based_on:null, format:{}, font:{Size:16}, gallery:{} }] : [];
+  Object.defineProperty(f.doc.Styles,"Count",{get() {return f.styles.size;}});
+  f.doc.Styles.Add = (name) => {
+    const style = { NameLocal:name, BuiltIn:0, Font:{Size:canonical.Font.Size}, ParagraphFormat:{},
+      Delete() { f.styles.delete(name); }, BaseStyle: canonical };
+    f.styles.set(name, style); return style;
+  };
+  const getSizeAt = (position) => direct.get(position) ?? f.fonts.get(position)?.Size ?? 12;
+  const getSizes = (i) => {
+    const start = paragraphs[i].Range.Start, text = f.model.texts[i];
+    return Array.from(new Intl.Segmenter("und",{granularity:"grapheme"}).segment(text)).map(({index,segment}) => {
+      const positions = [...f.fonts.keys()].filter((position) => position >= start + index && position < start + index + segment.length);
+      const values = positions.map(getSizeAt);
+      return values.length && values.every((value) => value === values[0]) ? values[0] : 9999999;
+    });
+  };
+  const range = f.doc.Range.bind(f.doc);
+  let errorAt = null;
+  f.doc.Range = (start, end) => {
+    const result = range(start, end), i = start < 4 ? 0 : 1;
+    const selected = [...f.fonts.keys()].filter((position) => position >= start && position < end);
+    Object.defineProperty(result,"Font",{ value: {
+      get Size() {
+        const values = selected.map(getSizeAt);
+        return values.length && values.every((value) => value === values[0]) ? values[0] : 9999999;
+      },
+      set Size(value) { selected.forEach((position) => direct.set(position,value));
+        if (i === errorAt) throw Error("COM put failed after write"); },
+    }});
+    return result;
+  };
+  const state = () => ({ text:f.model.userEdit, direct:[...direct],
+    canonical:canonical.Font.Size, styles:[...f.styles.keys()], bindings:paragraphs.map((p) => p.Style.NameLocal) });
+  Object.defineProperty(f.doc,"WordOpenXML",{get() { return JSON.stringify(state()); }});
+  const app = { ScreenUpdating:false, ScreenRefresh() {
+    assert.equal(this.ScreenUpdating,true);
+    frames.push(paragraphs.map((_,i) => getSizes(i)));
+    this.ScreenUpdating = false;
+  }, UndoRecord:{
+    get IsRecordingCustomRecord() { return grouped; }, get CustomRecordLevel() { return Number(grouped); },
+    get CustomRecordName() { return activeLabel; },
+    StartCustomRecord(name) { assert.equal(grouped,false); snapshots.push(state()); labels.push(name);
+      grouped=true; activeLabel=name; },
+    EndCustomRecord() { assert.ok(grouped); grouped=false; activeLabel=""; f.events.push("close-record"); }
+  }};
+  f.doc.Application = app;
+  f.doc.Undo = (n) => {
+    assert.equal(n,1); assert.equal(grouped,false); f.events.push("undo-ours");
+    const before = snapshots.pop();
+    f.model.userEdit=before.text; direct.clear(); before.direct.forEach(([k,v])=>direct.set(k,v));
+    canonical.Font.Size=before.canonical;
+    paragraphs.forEach((p,i)=>{p.Style=f.styles.get(before.bindings[i]);});
+    for (const k of f.styles.keys()) if (!before.styles.includes(k)) f.styles.delete(k);
+    return true;
+  };
+  const win = {setTimeout(resume,ms) { waits.push(ms); setImmediate(()=>{timerHook(waits.length);resume();}); }};
+  vm.runInNewContext(source,{window:win,DOMParser:parser});
+  f.opts.assertCurrent = () => current;
+  f.opts.saveToDisk = false; f.opts.refreshParagraphs = true;
+  f.opts.animation = {isCancelled:()=>userCancel};
+  f.opts.plan.document_revision=hash(f.doc.WordOpenXML);
+  return {...f, win, run:()=>win.DocxToolNativeFormatter.apply(f.opts), labels, frames, waits, direct, getSizes, state,
+    timerHook(fn) { timerHook=fn; }, cancel() { userCancel=true; }, failAt(i) { errorAt=i; },
+    switchDocument() { current=false; },
+    foreignRecord() { current=false;grouped=true;activeLabel="outside operation"; },
+  };
+}
+
+test("new catalog styles clear only planned indent pairs inside one live undo record", async () => {
+  for (const silent of [false, true]) for (const unavailable of [false, true]) {
+    const f = asyncFixture(), name = "Docxtool Title", add = f.doc.Styles.Add;
+    f.styles.delete(name);
+    f.opts.refreshParagraphs = !silent;
+    const format = { FirstLineIndent: 0, CharacterUnitFirstLineIndent: 0,
+      RightIndent: 0, CharacterUnitRightIndent: 0, CharacterUnitLeftIndent: 1.5 };
+    f.doc.Styles.Add = (key, type) => {
+      assert.ok(f.doc.Application.UndoRecord.IsRecordingCustomRecord);
+      const style = add(key);
+      style.Type = type;
+      style.ParagraphFormat = new Proxy({ ...format, FirstLineIndent: 54.5, CharacterUnitFirstLineIndent: 2,
+        RightIndent: 18, CharacterUnitLeftIndent: 0 }, {
+        set(values, property, value) {
+          values[property] = value;
+          if (property === "CharacterUnitFirstLineIndent" && value === 0) values.FirstLineIndent = 54.5;
+          return true;
+        }
+      });
+      if (unavailable && key === name) delete style.ParagraphFormat.RightIndent;
+      return style;
+    };
+    f.opts.plan.styles = [{ style_id: "DCT-Title", name, source_exists: false, source_name: null,
+      create_native: true, based_on: "Normal", format, font: { Size: 22 }, gallery: {} }];
+    Object.assign(f.opts.plan.paragraphs[0], { style_id: "DCT-Title", style_name: name });
+    const original = f.doc.WordOpenXML;
+    f.opts.plan.document_revision = hash(original);
+    if (unavailable) {
+      await assert.rejects(f.run(), e => e.message === "WPS_NATIVE_PROPERTY_UNAVAILABLE" && e.rolledBack);
+    } else {
+      assert.ok((await f.run()).applied);
+      assert.equal(f.doc.Paragraphs.Item(1).Style, f.styles.get(name));
+      assert.deepEqual(f.styles.get(name).ParagraphFormat, format);
+      assert.ok(f.doc.Undo(1));
+    }
+    assert.equal(f.labels.length, 1);
+    assert.equal(f.model.callCount, 0);
+    assert.equal(f.doc.WordOpenXML, original);
+  }
+});
+
+test("shared style dual-zero reset survives character setters and canonical rebinding before Undo closes", async () => {
+  for (const quiet of [false, true]) {
+    const f = fixture(["测试标题"]), style = f.styles.get(-1);
+    const row = f.opts.plan.paragraphs[0];
+    Object.assign(row, {style_id:"Normal", style_name:"Normal", format:{}});
+    row.runs[0].font = {};
+    const target = {FirstLineIndent:0, CharacterUnitFirstLineIndent:0, CharacterUnitLeftIndent:2};
+    const values = {FirstLineIndent:54.5, CharacterUnitFirstLineIndent:2, CharacterUnitLeftIndent:2};
+    const writes = [];
+    function coupled(initial, onWrite) {
+      return new Proxy(initial, {set(obj,key,value) {
+        obj[key]=value;
+        if (key==="CharacterUnitFirstLineIndent" && value===0) obj.FirstLineIndent=54.5;
+        onWrite(key,value);
+        return true;
+      }});
+    }
+    style.ParagraphFormat = coupled(values,(key,value)=>writes.push([key,value]));
+    let visible = 0;
+    Object.defineProperty(style,"Visibility",{get:()=>visible,set(value){visible=value;values.FirstLineIndent=54.5;}});
+    Object.defineProperty(f.doc.Styles,"Count",{get:()=>f.styles.size});
+    f.doc.Styles.Add = name => {
+      const temp={NameLocal:name,BuiltIn:0,Font:{},ParagraphFormat:coupled({...values},()=>{}),
+        Delete(){f.styles.delete(name);values.FirstLineIndent=54.5;}};
+      f.styles.set(name,temp);
+      return temp;
+    };
+    f.opts.plan.styles=[{style_id:"Normal",name:"Normal",source_exists:true,source_name:"Normal",
+      based_on:null,format:target,font:{},gallery:{Visibility:true}}];
+    f.opts.plan.sections=[];
+    const previous = Object.getOwnPropertyDescriptor(f.doc,"WordOpenXML").get;
+    Object.defineProperty(f.doc,"WordOpenXML",{get(){return previous.call(this)+JSON.stringify([values,visible]);}});
+    f.opts.plan.document_revision=hash(f.doc.WordOpenXML);
+    const h=phaseHarness(f,quiet), record=f.doc.Application.UndoRecord, close=record.EndCustomRecord;
+    let closed=0;
+    record.EndCustomRecord=()=>{assert.equal(values.FirstLineIndent,0);assert.equal(values.CharacterUnitFirstLineIndent,0);closed++;close();};
+    const result=await h.run();
+    assert.equal(result.applied,true);
+    assert.equal(closed,1);
+    assert.deepEqual(values,target);
+    assert.ok(writes.findIndex(([key])=>key==="CharacterUnitFirstLineIndent") <
+      writes.findIndex(([key])=>key==="FirstLineIndent"));
+    assert.equal(writes.filter(([key])=>key==="FirstLineIndent").length,2);
+    assert.ok(!writes.some(([key])=>key==="CharacterUnitLeftIndent"));
+    assert.equal(f.model.callCount,0);
+    f.opts.plan.document_revision=hash(f.doc.WordOpenXML);
+    assert.equal((await h.run()).change_count,0);
+    assert.equal(closed,1);
+  }
+});
+
+test("Ribbon yields to the WPS event loop after each changed paragraph without fixed pacing delay",async()=>{
+  const f=asyncFixture();
+  const original=f.doc.WordOpenXML;
+  assert.equal((await f.run()).applied,true);
+  assert.deepEqual(f.frames,[
+    [[16,16],[12,14]], [[16,16],[16,16]]
+  ]);
+  assert.deepEqual(f.waits,[0,0]);
+  assert.equal(f.labels.length,1);
+  assert.equal(f.doc.Application.ScreenUpdating,false);
+  assert.equal(f.model.callCount,0);
+  assert.ok(f.doc.Undo(1)); assert.equal(f.doc.WordOpenXML,original);
+});
+
+test("supported hosts yield after native refresh without timers, counting actual writes across phases",async()=>{
+  const f=asyncFixture(), notes=[], order=[];
+  let clock=0;
+  f.win.performance={now:()=>clock};
+  f.win.scheduler={async yield(){
+    order.push("yield");
+    clock+=0.25;
+    await new Promise(resolve=>setImmediate(resolve));
+  }};
+  const refresh=f.doc.Application.ScreenRefresh;
+  f.doc.Application.ScreenRefresh=function(){order.push("refresh");clock+=1.5;return refresh.call(this);};
+  f.opts.onCheckpoint=event=>notes.push(event);
+  assert.equal((await f.run()).applied,true);
+  assert.deepEqual(f.waits,[]);
+  assert.deepEqual(order,Array(2).fill(["refresh","yield"]).flat());
+  const yielded=notes.filter(n=>n.checkpoint==="paragraph_batch_yielded");
+  assert.equal(yielded.length,2);
+  assert.ok(yielded.every(n=>n.yield_method==="scheduler" && n.event_loop_yield_ms===0.25 &&
+    n.refresh_duration_ms===1.5 && n.host_check_performed));
+  const summary=notes.find(n=>n.stage==="paragraph_refresh_summary");
+  assert.equal(summary.event_loop_yield_ms,0.5);
+  assert.equal(summary.refresh_duration_ms,3);
+  assert.equal(summary.font_write_count,4);
+  assert.equal(summary.paragraph_batch_count,2);
+  assert.equal(summary.refresh_count,2);
+  assert.equal(summary.paragraph_duration_ms,3.5);
+});
+
+test("message tasks reuse one channel and release both ports on completion, cancel and edit",async()=>{
+  for (const action of ["complete","cancel","edit"]) {
+    const f=asyncFixture(), notes=[];
+    let created=0, closed=0, tasks=0;
+    f.win.MessageChannel=class extends MessageChannel {
+      constructor() {
+        super();
+        created++;
+        for (const port of [this.port1,this.port2]) {
+          const close=port.close.bind(port);
+          port.close=()=>{closed++;close();};
+        }
+        this.port1.on("message",()=>{
+          tasks++;
+          assert.equal(tasks,f.frames.length);
+          if(action==="cancel") f.cancel();
+          if(action==="edit") f.model.userEdit="changed elsewhere";
+        });
+      }
+    };
+    f.opts.onCheckpoint=n=>notes.push(n);
+    if(action==="complete") assert.ok((await f.run()).applied);
+    else await assert.rejects(f.run(),e=>action==="cancel" ? e.rolledBack && !e.recoveryRequired :
+      e.recoveryRequired && !e.rolledBack);
+    assert.equal(created,1);assert.equal(closed,2);assert.deepEqual(f.waits,[]);
+    assert.equal(tasks,action==="complete"?2:1);
+    assert.equal(f.events.includes("undo-ours"),action==="cancel");
+    assert.equal(notes.find(n=>n.yield_method)?.yield_method,"message_channel");
+  }
+});
+
+test("clean cancellation reads all affected paragraph fonts, failures retain full verification",async()=>{
+  for(const action of ["cancel","binding","failure","mismatch","sibling"]) {
+    const f=asyncFixture({shared:action==="binding"}), notes=[], positions=[];
+    const range=f.doc.Range, undo=f.doc.Undo;
+    let restored=false;
+    f.doc.Range=(start,end)=>{
+      if(restored) positions.push(start);
+      return range(start,end);
+    };
+    f.doc.Undo=n=>{
+      const ok=undo(n);restored=true;
+      if(action==="mismatch") f.model.userEdit="unexpected content";
+      if(action==="sibling") f.fonts.get(1).Size=30;
+      return ok;
+    };
+    f.opts.onCheckpoint=n=>notes.push(n);
+    if(action==="failure") f.failAt(0); else f.timerHook(()=>f.cancel());
+    const uncertain=action==="mismatch" || action==="sibling";
+    await assert.rejects(f.run(),e=>e.recoveryRequired===uncertain && e.rolledBack===!uncertain);
+    const result=notes.find(n=>n.checkpoint===(uncertain?"rollback_unconfirmed":"rollback_passed"));
+    const full=action==="failure" || action==="mismatch";
+    assert.deepEqual(positions,full?[0,1,4,5]:[0,1]);
+    assert.equal(result.planned_property_count-result.property_op_count,full?0:2);
+    for(const key of ["snapshot_duration_ms","write_duration_ms","safety_check_ms","total_duration_ms"])
+      assert.ok(result[key]>=0,key);
+  }
+});
+
+test("a shared Normal change is revealed on each actual paragraph, not globally in the first frame",async()=>{
+  const f=asyncFixture({shared:true}), before=f.doc.WordOpenXML, names=[...f.styles.keys()];
+  const initials=[];
+  f.timerHook(()=>initials.push(f.styles.get("正文").Font.Size));
+  assert.equal((await f.run()).applied,true);
+  assert.deepEqual(f.frames,[
+    [[16,16],[12,14]], [[16,16],[16,16]], [[16,16],[16,16]]
+  ]);
+  assert.deepEqual(initials,[12,12,16]); // canonical style changes after both rows
+  assert.deepEqual(f.waits,[0,0,0]);
+  assert.deepEqual(f.state().bindings,["正文","正文"]);
+  assert.deepEqual([...f.styles.keys()],names); assert.equal(f.direct.size,4);
+  assert.ok(f.doc.Undo(1)); assert.equal(f.doc.WordOpenXML,before);
+});
+
+test("a rejected scheduler rechecks ownership before rollback, including edits made while yielding",async()=>{
+  for (const externalEdit of [false,true]) {
+    const f=asyncFixture(), original=f.doc.WordOpenXML;
+    f.win.scheduler={async yield(){
+      if(externalEdit) f.model.userEdit="external edit";
+      throw Error("scheduler rejected");
+    }};
+    await assert.rejects(f.run(),e=>externalEdit ? e.recoveryRequired && !e.rolledBack :
+      e.rolledBack && e.message==="WPS_NATIVE_BATCH_DISPLAY_UNAVAILABLE");
+    assert.equal(f.events.includes("undo-ours"),!externalEdit);
+    assert.equal(f.waits.length,0);
+    if(externalEdit) assert.equal(f.model.userEdit,"external edit");
+    else assert.equal(f.doc.WordOpenXML,original);
+  }
+});
+
+test("cancel and late COM failures undo only the proven-owned group, with no save/replay",async()=>{
+  for (const which of ["cancel","late"]) {
+    const f=asyncFixture(), original=f.doc.WordOpenXML;
+    if(which==="cancel") f.timerHook(()=>f.cancel()); else f.failAt(1);
+    await assert.rejects(f.run(),e=>e.rolledBack && !e.recoveryRequired &&
+      e.message===(which==="cancel"?"WPS_NATIVE_FORMAT_CANCELLED":"WPS_NATIVE_HOST_FAILURE"));
+    assert.equal(f.doc.WordOpenXML,original);
+    assert.equal(f.events.filter(x=>x==="undo-ours").length,1); assert.equal(f.model.callCount,0);
+  }
+});
+
+test("an edit mixed into a record or switching to another record never undoes external work",async()=>{
+  for(const which of ["edit","switch"]) {
+    const f=asyncFixture();f.timerHook(()=>{
+      if(which==="switch")f.foreignRecord();else f.model.userEdit="intervening user edit";
+    });
+    await assert.rejects(f.run(),e=>e.recoveryRequired && e.nativeEvidence.ownership_lost);
+    assert.deepEqual(f.frames,[[[16,16],[12,14]]]); assert.ok(!f.events.includes("undo-ours"));
+    if(which==="switch") { assert.equal(f.doc.Application.UndoRecord.CustomRecordName,"outside operation");
+      assert.ok(!f.events.includes("close-record")); }
+    else assert.equal(f.model.userEdit,"intervening user edit");
+  }
+});
+
+test("silent mode ignores animation parameters: no timers, screen changes or staging styles",async()=>{
+  const f=asyncFixture({shared:true});f.opts.refreshParagraphs=false;
+  await f.run(); assert.deepEqual(f.waits,[]); assert.deepEqual(f.frames,[]);
+  assert.equal(f.doc.Application.ScreenUpdating,false);assert.deepEqual(f.labels,["一键排版"]);
+});
+
+test("silent preflight logs only real stage boundaries, with no writes or waits added", async () => {
+  for (const interrupted of [false, true]) {
+    const f = asyncFixture({shared:true}), notes = [];
+    f.opts.refreshParagraphs = false;
+    f.opts.onCheckpoint = entry => notes.push({...entry, records:f.labels.length});
+    if (interrupted) f.opts.assertCurrent = ({phase}) => phase !== "before_write";
+    if (interrupted) {
+      await assert.rejects(f.run(), error => error.nativeEvidence.write_attempted === false);
+      assert.equal(f.labels.length,0);
+    } else {
+      assert.equal((await f.run()).applied,true);
+      assert.equal(f.labels.length,1);
+    }
+    const boundaries = notes.filter(x=>x.checkpoint==="preflight_step");
+    const stages = ["range_binding", "layout_binding", "host_generation", "source_snapshot"];
+    let expected = stages.flatMap(stage=>[[stage,"start"],[stage,"completed"]]);
+    if (interrupted) expected = expected.slice(0,5);
+    assert.deepEqual(boundaries.map(step=>[step.stage,step.property_action]), expected);
+    assert.ok(boundaries.every(step=>step.records===0 && step.host_phase==="preflight" && step.duration_ms>=0));
+    assert.equal(notes.some(x=>x.checkpoint==="preflight_progress"),false);
+    assert.equal(notes.some(x=>x.checkpoint==="write_started"),!interrupted);
+    assert.deepEqual(f.waits,[]);
+    assert.deepEqual(f.frames,[]);
+  }
+});
+
+test("a paragraph-boundary switch, close or simultaneous cancellation cannot reach another setter or Undo",async()=>{
+  for (const scenario of ["switch","switch_cancel","unchanged_tail","closed"]) {
+    const f=asyncFixture();
+    if (scenario==="unchanged_tail") f.fonts.get(1).Size=16;
+    if (scenario==="closed") f.opts.assertCurrent=({phase})=>{
+      if (phase==="between_batches") throw new Error("document closed");
+      return true;
+    };
+    f.timerHook(()=>{
+      if (scenario!=="closed") f.switchDocument();
+      if (scenario==="switch_cancel") f.cancel();
+    });
+    await assert.rejects(f.run(),e=>e.recoveryRequired && e.nativeEvidence.ownership_lost && !e.rolledBack);
+    assert.deepEqual([...f.direct.keys()],scenario==="unchanged_tail"?[0]:[0,1]);
+    assert.equal(f.waits.length,1);
+    assert.ok(!f.events.includes("undo-ours"));
+  }
+});
+
+test("a late COM failure rechecks the active document immediately before rollback",async()=>{
+  const f=asyncFixture(), checks=[];
+  f.opts.assertCurrent=({phase})=>{checks.push(phase);return phase!=="before_rollback";};
+  f.failAt(0);
+  await assert.rejects(f.run(),e=>e.recoveryRequired && e.nativeEvidence.ownership_lost);
+  assert.equal(checks.at(-1),"before_rollback");
+  assert.ok(!f.events.includes("undo-ours"));
+});
+
+test("a bad last UTF-16 range prevents the first mutation and never opens an undo group",async()=>{
+  const f=asyncFixture(), range=f.doc.Range;
+  f.doc.Range=(start,end)=>{
+    const r=range(start,end);
+    if(start===5) r.End++;
+    return r;
+  };
+  await assert.rejects(f.run(),e=>e.message==="WPS_NATIVE_RUN_POSITION_CHANGED" && !e.nativeEvidence.write_attempted);
+  assert.deepEqual(f.labels,[]);
+  assert.equal(f.direct.size,0);
+  assert.deepEqual(f.waits,[]);
+});
+
+test("rebinding existing styles preserves local overrides, gradual changes and the original undo baseline",async()=>{
+  for (const scope of ["selected","whole"]) for (const wanted of [12,16,18]) {
+    const cancel = wanted === 18;
+    const f=fixture(["甲乙丙"]), p=f.doc.Paragraphs.Item(1), normal=f.styles.get(-1), heading=f.styles.get(-2);
+    const plan=f.opts.plan, row=plan.paragraphs[0];
+    plan.scope_mode=scope; plan.sections=[]; row.format={};
+    heading.Font.Size=16;
+    row.runs[0].font={Size:wanted};
+    if(scope==="whole") plan.styles=[{style_id:"Heading1",name:"heading 1",source_name:"heading 1",
+      source_exists:true,based_on:null,font:{Size:16},format:{},gallery:{}}];
+    const initialSize=f.styles.size;
+    Object.defineProperty(f.doc.Styles,"Count",{get:()=>f.styles.size});
+    f.doc.Styles.Add=name=>{
+      const style={NameLocal:name,BuiltIn:false,Font:{Size:16},ParagraphFormat:{},Delete(){f.styles.delete(name);}};
+      f.styles.set(name,style);
+      return style;
+    };
+    const values=new Map(),range=f.doc.Range;
+    const sizes=()=>[0,1,2].map(i=>values.get(i)??p.Style.Font.Size);
+    f.doc.Range=(start,end)=>{
+      const r=range(start,end);
+      r.Font={get Size(){return values.get(start)??p.Style.Font.Size;},set Size(v){for(let i=start;i<end;i++)values.set(i,v);}};
+      return r;
+    };
+    Object.defineProperty(f.doc,"WordOpenXML",{get:()=>JSON.stringify([p.Style.NameLocal,sizes(),[...f.styles.keys()]])});
+    plan.document_revision=hash(f.doc.WordOpenXML);
+    let undone=0,requested=false;
+    f.doc.Undo=()=>{undone++;p.Style=normal;values.clear();for(const k of f.styles.keys())if(f.styles.get(k).Delete)f.styles.delete(k);return true;};
+    const h=phaseHarness(f,false,n=>{if(cancel && n===1)requested=true;});
+    f.opts.animation.isCancelled=()=>requested;
+    if(cancel){
+      await assert.rejects(h.run(),e=>e.rolledBack && e.message==="WPS_NATIVE_FORMAT_CANCELLED" &&
+        e.nativeEvidence.rollback_property_readback_matches && e.nativeEvidence.rollback_snapshot_matches);
+      assert.equal(undone,1);assert.deepEqual(sizes(),[12,12,12]);assert.equal(p.Style,normal);
+    }else{
+      assert.ok((await h.run()).applied);assert.equal(p.Style,heading);
+      assert.deepEqual(sizes(),[wanted,wanted,wanted]);assert.equal(undone,0);
+    }
+    assert.ok(h.frames.length && h.frames.every(frame=>JSON.parse(frame)[1].every(size=>size===wanted)));
+    if (wanted === 12) {
+      // The inherited source size already matches the Engine's local override.
+      // Switching back to the 16pt target style must not erase it or flash 16pt.
+      assert.ok(h.frames.every(frame=>JSON.parse(frame)[1].every(size=>size===12)));
+      assert.equal(h.notes.find(note=>note.stage==="paragraph_refresh_summary").font_write_count,1);
+    }
+    assert.equal(f.styles.size,initialSize);assert.equal(f.model.callCount,0);
+  }
+});
+
+
+test("native snapshot equivalence is limited to identical four-sided inherited WPS row margins",()=>{
+  const same=window.DocxToolNativeFormatter.sameSnapshot;
+  const base="<w:tblCellMar>"+["top","left","bottom","right"].map((x,i)=>
+    '<w:'+x+' w:w="'+[0,108,0,108][i]+'" w:type="dxa"/>').join("")+"</w:tblCellMar>";
+  const row = '<w:tblPrEx>'+base+'</w:tblPrEx>';
+  const part='<pkg:part pkg:name="/word/document.xml"><pkg:xmlData><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">';
+  const pack=(r,cell=base,tail="",parent="tr")=>'<pkg:package>'+part+'<w:body><w:tbl><w:tblPr>'+cell+
+    '</w:tblPr><w:'+parent+'>'+r+'<w:tc><w:p><w:r><w:t>A</w:t></w:r></w:p></w:tc></w:'+parent+
+    '></w:tbl></w:body></w:document></pkg:xmlData></pkg:part><pkg:part pkg:name="/docProps/core.xml">'+tail+'</pkg:part></pkg:package>';
+  const border = '<w:tblBorders><w:top w:val="single" w:sz="4"/></w:tblBorders>';
+  const edged = content => "<w:tblPrEx>" + border + content + "</w:tblPrEx>";
+  assert.equal(same(pack(row),pack("")),true);
+  assert.equal(same(pack(edged(base)),pack(edged(""))),true);
+  assert.equal(same(pack(edged("")),pack(edged(base))),true);
+  for(const [left,right] of [
+    [pack(edged(base)),pack("")],
+    [pack(edged(base)),pack(edged("").replace('w:sz="4"', 'w:sz="6"'))],
+    [pack(edged(base.replace("108","107"))),pack(edged(""))],
+    [pack(edged(base+"<w:tblCellMar/>")),pack(edged(""))],
+    [pack(edged(base)+"<w:tblPrEx/>"),pack(edged("")+"<w:tblPrEx/>")],
+    [pack(edged(base),base+"<w:tblCellMar/>"),pack(edged(""),base+"<w:tblCellMar/>")],
+    [pack(edged(base)).replace("<w:tblPr>","<w:tblPr/><w:tblPr>"),
+      pack(edged("")).replace("<w:tblPr>","<w:tblPr/><w:tblPr>")],
+    [pack(edged(base),base,"11"),pack(edged(""),base,"12")],
+    [pack(edged(base)),pack(edged("")).replace(">A<",">C<")],
+    [pack(row.replace("108","107")),pack("")], [pack(row,base.replace("108","107")),pack("",base.replace("108","107"))],
+    [pack(row.replace("<w:tblPrEx>","<w:tblPrEx w:rsidR=\"1\">")),pack("")],
+    [pack(row.replace("</w:tblPrEx>","<w:tblW w:w=\"10\"/></w:tblPrEx>")),pack("")],
+    [pack(row+row),pack("")], [pack(row,base+base),pack("",base+base)],
+    [pack(row,base,"","tc"),pack("",base,"","tc")],
+    [pack(row),pack("").replace(">A<",">B<")], [pack(row,base,"1"),pack("",base,"2")],
+    [pack(row).replace("/2006/main","/foreign"),pack("").replace("/2006/main","/foreign")],
+    [pack("",base,row),pack("")],
+  ]) assert.equal(same(left,right),false);
+});
+
+test("Ribbon display capability failures retain readback, yields and one undo record", async () => {
+  for (const [key, action] of [["ScreenRefresh", "unsupported"], ["ScreenRefresh", "read"],
+    ["ScreenUpdating", "read"], ["ScreenUpdating", "enable"], ["ScreenUpdating", "restore"]]) {
+    const f = asyncFixture(), app = f.doc.Application, original = f.doc.WordOpenXML, notes = [];
+    f.opts.onCheckpoint = note => notes.push(note);
+    f.opts.onProgress = () => { throw Error("display only"); };
+    if (action === "unsupported") delete app[key];
+    else if (action === "read") Object.defineProperty(app, key, { get() { throw Error("private detail"); } });
+    else {
+      let enabled = false;
+      app.ScreenRefresh = () => {};
+      Object.defineProperty(app, key, {
+        get() { return enabled; },
+        set(value) {
+          if (value === (action === "enable")) throw Error("private detail");
+          enabled = value;
+        }
+      });
+    }
+    const result = await f.run();
+    assert.ok(result.applied && !result.saved && result.animation_refresh_unavailable);
+    assert.deepEqual(f.waits, [0, 0]);
+    assert.equal(f.labels.length, 1);
+    assert.equal(f.model.callCount, 0);
+    assert.deepEqual(f.getSizes(0), [16, 16]);
+    assert.deepEqual(f.getSizes(1), [16, 16]);
+    const issue = notes.find(n => n.checkpoint === "paragraph_refresh_unavailable");
+    assert.equal(issue.property_name, key);
+    assert.equal(issue.property_action, action);
+    assert.ok(!JSON.stringify(issue).includes("private detail"));
+    assert.equal(notes.find(n => n.stage === "paragraph_refresh_summary").host_check_count, 2);
+    assert.ok(notes.some(n => n.checkpoint === "write_readback_passed"));
+    assert.ok(f.doc.Undo(1));
+    assert.equal(f.doc.WordOpenXML, original);
+  }
+});
+
+test("Ribbon display restoration failure cannot mask cancellation or lost ownership", async () => {
+  for (const changed of [false, true]) {
+    const f = asyncFixture(), app = f.doc.Application, original = f.doc.WordOpenXML;
+    let enabled = false;
+    app.ScreenRefresh = () => {};
+    Object.defineProperty(app, "ScreenUpdating", {
+      get() { return enabled; },
+      set(value) { if (!value) throw Error("restore failed"); enabled = value; }
+    });
+    f.timerHook(() => { if (changed) f.switchDocument(); f.cancel(); });
+    await assert.rejects(f.run(), e => changed
+      ? e.recoveryRequired && e.nativeEvidence.ownership_lost && !e.rolledBack
+      : e.message === "WPS_NATIVE_FORMAT_CANCELLED" && e.rolledBack);
+    assert.equal(f.events.includes("undo-ours"), !changed);
+    assert.equal(f.model.callCount, 0);
+    if (!changed) assert.equal(f.doc.WordOpenXML, original);
+  }
+});
+
+test("a lost Ribbon refresh is reported without discarding the verified result", async () => {
+  const broken=asyncFixture();broken.doc.Application.ScreenRefresh=()=>{throw Error("display only");};
+  const notes=[];broken.opts.onCheckpoint=note=>notes.push(note);
+  const result=await broken.run();assert.ok(result.applied && result.animation_refresh_unavailable);
+  assert.equal(broken.model.callCount,0);assert.equal(broken.labels.length,1);
+  const summary=notes.find(n=>n.stage==="paragraph_refresh_summary");
+  assert.equal(summary.refresh_attempt_count,1);assert.equal(summary.refresh_count,0);
+  assert.equal(summary.host_check_count,2);assert.equal(summary.font_write_count,4);
+  assert.equal(notes.filter(n=>n.checkpoint==="paragraph_refresh_unavailable").length,1);
+});
+
+function documentFixture(texts = ["甲一", "乙二", "丙三"], mode = "plain") {
+  const f = fixture(texts), h = phaseHarness(f, true);
+  f.opts.documentBatch = true;
+  f.opts.plan.sections = [];
+  const paragraphs = texts.map((_, i) => f.doc.Paragraphs.Item(i + 1));
+  const batches = [], attempted = [], fontWrites = [];
+  const original = f.doc.Range.bind(f.doc);
+  const body = f.opts.plan.paragraphs;
+  for (const row of body) Object.assign(row, {
+    style_id:"Normal", style_name:"Normal", format:{Alignment:1, LineSpacingRule:4, LineSpacing:28.05}
+  });
+  f.doc.Range = (start, end) => {
+    const span = original(start, end);
+    if (!span.Text.includes("\r")) {
+      span.Font = new Proxy(span.Font, {set(target, key, value) {
+        fontWrites.push([start, end, key]);
+        target[key] = value;
+        return true;
+      }});
+      return span;
+    }
+    attempted.push([start, end]);
+    if (mode === "unsupported") throw Error("multiple paragraphs unavailable");
+    if (mode === "moved") span.Start++;
+    const rows = paragraphs.filter(p => p.Range.Start >= start && p.Range.Start < end);
+    for (const key of ["Tables", "Fields", "Bookmarks", "InlineShapes", "Comments", "ContentControls", "Revisions"]) {
+      span[key] = coll(mode === key ? [{}] : []);
+    }
+    return Object.assign(span, {StoryType:1, Paragraphs:coll(rows), Sections:coll(mode === "section" ? [{},{}] : [{}]),
+      ListFormat:{ListType:mode === "list" ? 1 : 0}, ParagraphFormat:new Proxy({}, {set(_, key, value) {
+        batches.push([start, end, key]);
+        for (const p of rows) {
+          p.Range.ParagraphFormat[key] = value;
+          if (mode === "partial") break;
+          if (mode === "throw") throw Error("after first paragraph");
+        }
+        return true;
+      }})});
+  };
+  const run = async () => {
+    const before = f.doc.WordOpenXML;
+    f.opts.plan.document_revision = hash(before);
+    const saved = paragraphs.map(p => ({format:{...p.Range.ParagraphFormat}, style:p.Style}));
+    const fonts = [...f.fonts].map(([i, font]) => [i, {...font}]);
+    f.doc.Undo = count => {
+      assert.equal(count, 1);
+      assert.equal(f.doc.Application.UndoRecord.IsRecordingCustomRecord, false);
+      f.events.push("undo-ours");
+      paragraphs.forEach((p,i) => { p.Style = saved[i].style; Object.assign(p.Range.ParagraphFormat, saved[i].format); });
+      for (const [i, font] of fonts) Object.assign(f.fonts.get(i), font);
+      return true;
+    };
+    return h.run();
+  };
+  return {...f, ...h, run, paragraphs, batches, attempted, fontWrites, body};
+}
+
+test("capable Writer isolates a soft break even with identical Bold/Size plans on both sides", async () => {
+  const parts = ["a","\v","b","\f","c"], text = parts.join("");
+  const f = documentFixture([text]), row = f.body[0]; row.verify_source_layout = true;
+  f.opts.plan.preserve_body_objects = true;
+  row.runs = parts.map((ch, i) => ({ start_utf16:i, end_utf16:i+1, text_sha256:hash(ch),
+    font:ch === "\f" ? {} : {Bold:true,Size:23} }));
+  f.opts.verifyStructure = () => true;
+  assert.ok((await f.run()).applied);
+  assert.deepEqual(f.fontWrites.filter(([a,b])=>a<=1 && b>1).map(x=>x.join(":")).sort(), ["1:2:Bold","1:2:Size"]);
+  assert.ok(!f.fontWrites.some(([a,b])=>a<=3 && b>3));
+  assert.equal(f.model.texts[0],text);
+});
+
+test("manual controls are digest-only spans with no font writes and one undo on a failed proof", async () => {
+  for (const valid of [true, false]) {
+    const parts = ["甲😀", "\v", "乙", "\f", "丙"], text = parts.join("");
+    const f = documentFixture([text]), row = f.body[0], before = f.doc.WordOpenXML;
+    row.verify_source_layout = true;
+    f.opts.plan.preserve_body_objects = true;
+    let offset = 0;
+    row.runs = parts.map((part, i) => {
+      const start = offset;
+      offset += part.length;
+      return { start_utf16:start, end_utf16:offset, text_sha256:hash(part),
+        font:i % 2 ? {} : {Size:16, Bold:true} };
+    });
+    f.opts.verifyStructure = () => valid;
+    if (valid) {
+      assert.ok((await f.run()).applied);
+      for (const i of [0,1,4,6]) assert.equal(f.fonts.get(i).Size, 16);
+    } else {
+      await assert.rejects(f.run(), e => e.rolledBack);
+      assert.equal(f.events.filter(e => e === "undo-ours").length, 1);
+      assert.equal(f.doc.WordOpenXML, before);
+    }
+    assert.ok(f.fontWrites.length > 0);
+    for (const [start,end] of f.fontWrites) assert.doesNotMatch(text.slice(start,end), /[\v\f]/);
+    assert.equal(f.model.texts[0], text);
+  }
+});
+
+function cleanupFixture(mode = "plain") {
+  const f = documentFixture(["甲😀", "表格", "乙二"]);
+  const resets = [], range = f.doc.Range;
+  const table = f.paragraphs[1], tableRange = table.Range;
+  Object.defineProperty(table, "Range", {get:()=>({...tableRange, Tables:coll([{}])})});
+  f.body.splice(1, 1);
+  f.body[0].direct_cleanup = {paragraph:true, font:true};
+  f.body[0].runs = [
+    {start_utf16:0, end_utf16:1, text_sha256:hash("甲"), font:{Size:16, Bold:true}},
+    {start_utf16:1, end_utf16:3, text_sha256:hash("😀"), font:{Size:16, Bold:false}},
+  ];
+  f.doc.Range = (start, end) => {
+    const r = range(start,end);
+    if (start !== 0 || end !== 3) return r;
+    for (const key of ["Tables","Fields","Bookmarks","InlineShapes","Comments","ContentControls","Revisions","Hyperlinks"]) {
+      r[key] = coll(mode === key ? [{}] : []);
+    }
+    if (mode === "getter") Object.defineProperty(r,"Fields",{get(){throw Error("unsupported");}});
+    if (mode === "moved") r.Start++;
+    const reset = (kind) => {
+      assert.equal(f.doc.Application.UndoRecord.IsRecordingCustomRecord, true);
+      resets.push([kind,start,end]);
+      if (kind === "paragraph") f.paragraphs[0].Range.ParagraphFormat.Alignment = 2;
+      else for (const pos of [0,1]) {
+        const font = f.fonts.get(pos);
+        Object.assign(font, {Size:8, Bold:true});
+        if ("Shadow" in font) font.Shadow = 0;
+      }
+      if (mode === "throw-" + kind) throw Error("private host error");
+    };
+    const font = r.Font;
+    return Object.assign(r, {
+      StoryType:mode === "story" ? 2 : 1, ListFormat:{ListType:mode === "list" ? 1 : 0},
+      Paragraphs:coll(mode === "multiple" ? [{},{}] : [{}]), Sections:coll(mode === "sections" ? [{},{}] : [{}]),
+      ParagraphFormat:mode === "unsupported" ? {} : {Reset:()=>reset("paragraph")},
+      Font:new Proxy(font, {get(target,key) {
+        if (key === "Reset") return mode === "unsupported" ? undefined : ()=>reset("font");
+        return target[key];
+      }})
+    });
+  };
+  return {...f, resets};
+}
+
+test("direct cleanup resets only opted-in text before the five stages and stays in one undo record", async () => {
+  assert.equal(window.DocxToolNativeFormatter.supportsDirectCleanup, true);
+  for (const silent of [false, true]) {
+    const f = cleanupFixture();
+    if (silent) delete f.opts.animation;
+    const before = f.doc.WordOpenXML;
+    assert.ok((await f.run()).applied);
+    assert.deepEqual(f.resets, [["paragraph",0,3],["font",0,3]]);
+    assert.equal(f.paragraphs[0].Range.ParagraphFormat.Alignment, 1);
+    assert.equal(f.fonts.get(0).Bold, true);
+    assert.equal(f.fonts.get(1).Bold, false);
+    assert.equal(f.fonts.get(1).Size, 16);
+    assert.equal(f.paragraphs[1].Range.ParagraphFormat.Alignment, 0);
+    assert.equal(f.fonts.get(4).Size, 12);
+    assert.equal(f.fonts.get(7).Size, 16);
+    const detail = f.notes.find(n=>n.checkpoint==="direct_format_cleanup");
+    assert.ok(f.notes.indexOf(detail) < f.notes.findIndex(n=>n.checkpoint==="native_stage_started"));
+    assert.deepEqual([detail.state,detail.paragraph_count,detail.font_range_count,detail.change_count],["completed",1,1,2]);
+    assert.ok(detail.duration_ms >= 0 && !JSON.stringify(detail).includes("甲"));
+    assert.equal(f.model.callCount, 0);
+    assert.ok(f.doc.Undo(1));
+    assert.equal(f.doc.WordOpenXML, before);
+  }
+});
+
+test("direct cleanup skips ambiguous ranges and unavailable Reset but never accepts a moved range", async () => {
+  for (const mode of ["Tables","Fields","Bookmarks","InlineShapes","Comments","ContentControls","Revisions","Hyperlinks",
+                       "story","multiple","sections","list","getter","unsupported","moved"]) {
+    const f = cleanupFixture(mode);
+    if (mode === "moved") await assert.rejects(f.run(), /WPS_NATIVE_RUN_POSITION_CHANGED/);
+    else {
+      assert.ok((await f.run()).applied, mode);
+      assert.equal(f.paragraphs[0].Range.ParagraphFormat.Alignment, 1);
+      assert.equal(f.fonts.get(0).Size, 16);
+    }
+    assert.deepEqual(f.resets, [], mode);
+    const detail = f.notes.find(n=>n.checkpoint==="direct_format_cleanup");
+    assert.equal(detail.state, mode === "moved" ? "interrupted" : "skipped");
+    assert.equal(detail.unresolved_count, mode === "moved" ? 1 : 0);
+    assert.equal(detail.skipped_count, mode === "moved" ? 1 : 2);
+    if (mode !== "moved") {
+      assert.equal(detail[["getter","unsupported"].includes(mode) ? "unavailable_count" : "protected_count"], 2, mode);
+    }
+  }
+});
+
+test("cleanup can coexist with mandatory source layout proof, and a failed proof rolls back", async () => {
+  assert.equal(window.DocxToolNativeFormatter.supportsCleanupWithLayout, true);
+  for (const valid of [true, false]) {
+    const f = cleanupFixture(), before = f.doc.WordOpenXML;
+    f.body[0].verify_source_layout = true;
+    f.body[0].direct_cleanup = {paragraph:true};
+    let verified = 0;
+    f.opts.verifyStructure = ({wordOpenXml}) => {
+      assert.equal(wordOpenXml, f.doc.WordOpenXML);
+      verified++;
+      return valid;
+    };
+    if (valid) assert.ok((await f.run()).applied);
+    else {
+      await assert.rejects(f.run(), e=>e.message === "WPS_NATIVE_PRESERVATION_MISMATCH" && e.rolledBack);
+      assert.equal(f.doc.WordOpenXML,before);
+      assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+    }
+    assert.deepEqual(f.resets,[["paragraph",0,3]]);
+    assert.equal(verified,1);
+    const detail = f.notes.find(n=>n.checkpoint==="direct_format_cleanup");
+    assert.deepEqual([detail.block_count,detail.eligible_count,detail.applied_count,detail.skipped_count,
+      detail.unresolved_count],[2,1,1,1,0]);
+  }
+});
+
+test("template decorations alone trigger a mark-free reset and a verified single undo", async () => {
+  assert.equal(window.DocxToolNativeFormatter.supportsTemplateCleanup, true);
+  for (const mode of ["plain", "unsupported", "Bookmarks", "throw-paragraph", "cancel", "bad-proof"]) {
+    const f = cleanupFixture(mode);
+    f.body.length = 1;
+    const row = f.body[0];
+    row.verify_source_layout = true;
+    row.format = {Alignment:0};
+    row.runs[0].font = {Size:12, Bold:false};
+    row.runs[1].font = {Size:14, Bold:false};
+    row.decoration_cleanup = {paragraph:true, font:true};
+    for (const pos of [0,1]) Object.assign(f.fonts.get(pos), {Bold:false, Shadow:-1});
+    f.opts.verifyStructure = () => mode !== "bad-proof";
+    if (mode === "cancel") f.opts.animation.isCancelled = () => f.resets.length > 0;
+    const before = f.doc.WordOpenXML;
+    if (["throw-paragraph", "cancel", "bad-proof"].includes(mode)) {
+      await assert.rejects(f.run(), error => error.rolledBack && error.nativeEvidence.rollback_snapshot_matches);
+      assert.equal(f.events.filter(e => e === "undo-ours").length, 1);
+    } else {
+      assert.ok((await f.run()).applied);
+      assert.deepEqual(f.resets, mode === "plain" ? [["paragraph",0,3],["font",0,3]] : []);
+      assert.equal(f.paragraphs[0].Range.ParagraphFormat.Alignment, 0);
+      assert.deepEqual([f.fonts.get(0).Size, f.fonts.get(1).Size], [12,14]);
+      assert.equal(f.fonts.get(0).Shadow, mode === "plain" ? 0 : -1);
+      if (mode === "plain") assert.ok(f.doc.Undo(1));
+    }
+    assert.equal(f.doc.WordOpenXML, before);
+    assert.equal(f.model.callCount, 0);
+  }
+});
+
+test("a decoration reset must be a nonempty subset of approved cleanup with a structure receipt", async () => {
+  for (const bad of [{font:true}, {paragraph:false}, {all:true}, null, {}, "no-proof", "no-cleanup"]) {
+    const f = cleanupFixture();
+    f.body[0].direct_cleanup = {paragraph:true};
+    if (bad === "no-cleanup") delete f.body[0].direct_cleanup;
+    if (bad !== "no-proof") f.body[0].verify_source_layout = true;
+    f.body[0].decoration_cleanup = typeof bad === "string" ? {paragraph:true} : bad;
+    f.opts.verifyStructure = () => true;
+    await assert.rejects(f.run(), /WPS_NATIVE_PLAN_INVALID/);
+    assert.deepEqual(f.resets, []);
+  }
+});
+
+test("no direct formatting and fully matching targets log zero resets without changing the plan", async () => {
+  for (const matching of [false,true]) {
+    const f = cleanupFixture();
+    if (matching) {
+      f.body[0].format = {Alignment:0};
+      f.body[0].direct_cleanup = {paragraph:true};
+    } else delete f.body[0].direct_cleanup;
+    await f.run();
+    assert.deepEqual(f.resets,[]);
+    const summary = f.notes.filter(n=>n.checkpoint==="direct_format_cleanup");
+    assert.equal(summary.length,1);
+    const [detail]=summary;
+    assert.deepEqual([detail.state,detail.change_count,detail.skipped_count,detail.applied_count,detail.eligible_count,
+      detail.unchanged_count],["skipped",0,2,0,Number(matching),Number(matching)]);
+  }
+});
+
+test("direct cleanup treats cancellation and mutate-then-throw as real writes requiring verified Undo", async () => {
+  for (const mode of ["throw-font", "throw-paragraph", "cancel"]) {
+    const f = cleanupFixture(mode), before = f.doc.WordOpenXML;
+    f.opts.animation.isCancelled = () => mode === "cancel" && f.resets.length > 0;
+    await assert.rejects(f.run(), error => {
+      assert.equal(error.message, mode === "cancel" ? "WPS_NATIVE_FORMAT_CANCELLED" : "WPS_NATIVE_HOST_FAILURE");
+      assert.ok(error.rolledBack && error.nativeEvidence.write_attempted && error.nativeEvidence.rollback_property_readback_matches);
+      assert.ok(!JSON.stringify(error).includes("private host error"));
+      return true;
+    });
+    assert.equal(f.doc.WordOpenXML,before);
+    assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+    const detail = f.notes.find(n=>n.checkpoint==="direct_format_cleanup");
+    assert.equal(detail.state,"interrupted");
+    assert.equal(detail.applied_count, mode === "throw-paragraph" ? 0 : 1);
+    assert.equal(detail.unresolved_count, mode === "throw-paragraph" ? 1 : 0);
+    assert.equal(f.model.callCount,0);
+  }
+});
+
+test("direct cleanup never broadens a plan or dirties an already matching category", async () => {
+  for (const bad of [{font:false},{font:1},{all:true},{},null]) {
+    const f = cleanupFixture();
+    f.body[0].direct_cleanup = bad;
+    await assert.rejects(f.run(), /WPS_NATIVE_PLAN_INVALID/);
+    assert.deepEqual(f.resets,[]);
+  }
+  const f = cleanupFixture();
+  f.body[0].format = {Alignment:0};
+  await f.run();
+  assert.deepEqual(f.resets,[["font",0,3]]);
+  const badTable = cleanupFixture();
+  badTable.body[0].host_paragraph_index = 1;
+  await assert.rejects(badTable.run(),/WPS_NATIVE_PARAGRAPH_CHANGED/);
+  assert.deepEqual(badTable.resets,[]);
+});
+
+test("document batches merge only paragraph setters, never the last mark, mixed emphasis or text", async () => {
+  for (const silent of [true, false]) {
+    const f = documentFixture(["甲😀","乙二","丙三"]);
+    if (silent) delete f.opts.animation;
+    f.body[1].runs = [0,1].map(i => ({start_utf16:i, end_utf16:i+1, text_sha256:hash("乙二"[i]), font:{Size:16, Bold:i===0}}));
+    const before = f.doc.WordOpenXML;
+    assert.equal((await f.run()).applied, true);
+    assert.deepEqual(f.attempted, [[0,9]]);
+    assert.deepEqual(f.batches.map(x=>x[2]), ["Alignment", "LineSpacingRule", "LineSpacing"]);
+    assert.ok(f.paragraphs.every(p=>p.Range.ParagraphFormat.LineSpacing === 28.05));
+    assert.ok(f.fontWrites.every(([start,end]) => !f.doc.Content.Text.slice(start,end).includes("\r")));
+    assert.equal(f.fonts.get(4).Bold, true);
+    assert.equal(f.fonts.get(5).Bold, 0);
+    assert.deepEqual(f.ticks, []);
+    assert.deepEqual(f.frames, []);
+    assert.equal(f.notes.find(e=>e.checkpoint==="native_stage_planned").write_mode, silent ? "document_sync" : "document_batch");
+    const stages = f.notes.filter(e=>e.checkpoint==="native_stage_completed");
+    assert.deepEqual(stages.map(e=>e.stage), ["page","body_base","headings","body_detail","structures"]);
+    assert.equal(stages[1].merged_write_count, 3);
+    assert.equal(stages[1].merged_target_count, 9);
+    assert.equal(f.notes.some(e=>e.checkpoint==="write_readback_passed"), false);
+    assert.ok(f.notes.some(e=>e.checkpoint==="live_readback_passed"));
+    assert.equal(f.model.callCount, 0);
+    assert.ok(f.doc.Undo(1));
+    assert.equal(f.doc.WordOpenXML, before);
+  }
+});
+
+test("document batching preserves inherited matches, selected scope, structural boundaries and style differences", async () => {
+  for (const mode of ["Tables","Fields","Comments","Bookmarks","ContentControls","InlineShapes","Revisions",
+                       "section","list","unsupported","selected","gap","different","heading","inherit"]) {
+    const f = documentFixture(undefined, mode);
+    if (mode === "selected") { f.opts.plan.scope_mode = "selected"; f.body.pop(); }
+    if (mode === "gap") f.body.splice(1,1);
+    if (mode === "different") f.body[1].format.Alignment = 2;
+    if (mode === "heading") Object.assign(f.body[1], {style_id:"Heading1",style_name:"heading 1"});
+    if (mode === "inherit") f.paragraphs[1].Range.ParagraphFormat.Alignment = 1;
+    f.events.length = 0;
+    assert.ok((await f.run()).applied, mode);
+    if (mode === "unsupported" || mode === "section" || mode === "Tables") assert.equal(f.attempted.length, 1);
+    if (mode === "inherit") {
+      assert.equal(f.batches.length, 2);
+      assert.ok(!f.events.includes("p1.Alignment"));
+      assert.ok(f.events.includes("p0.Alignment") && f.events.includes("p2.Alignment"));
+    } else assert.deepEqual(f.batches, [], mode);
+    if (mode === "selected" || mode === "gap") {
+      const i = mode === "gap" ? 1 : 2;
+      assert.deepEqual(f.attempted, []);
+      assert.equal(f.paragraphs[i].Range.ParagraphFormat.Alignment, 0);
+      assert.equal(f.fonts.get(i * 3).Size, 12);
+    }
+    if (mode === "different") assert.equal(f.paragraphs[1].Range.ParagraphFormat.Alignment, 2);
+    if (mode === "heading") assert.equal(f.paragraphs[1].Style, f.styles.get(-2));
+  }
+});
+
+test("a matching document skips the setter pass but still catches a last-minute live format difference", async () => {
+  for (const changed of [false, true]) {
+    const f = documentFixture(["甲乙","丙丁"]), calls = [];
+    for (const row of f.body) {
+      row.format = {Alignment:0};
+      row.runs[0].font = {Size:12};
+    }
+    f.opts.boundSnapshotXml = f.doc.WordOpenXML;
+    f.opts.snapshotAccess = {editGuard:{changed:false}, readSnapshot:doc=>doc.WordOpenXML};
+    const range = f.doc.Range, note = f.opts.onCheckpoint;
+    f.doc.Range = (start,end) => { calls.push([start,end]); return range(start,end); };
+    f.opts.onCheckpoint = e => {
+      note(e);
+      if (changed && e.checkpoint === "write_completed") f.fonts.get(4).Size = 11;
+    };
+    f.doc.Application.UndoRecord.StartCustomRecord = () => assert.fail("empty undo record");
+    if (changed) await assert.rejects(f.run(), e=>e.message==="WPS_NATIVE_READBACK_MISMATCH" && !e.nativeEvidence.write_attempted);
+    else assert.equal((await f.run()).change_count, 0);
+    assert.deepEqual(calls, [[0,2],[3,5],[0,2],[3,5]]);
+    assert.deepEqual(f.fontWrites, []);
+    assert.deepEqual(f.batches, []);
+  }
+});
+
+test("batch mode validates run boundaries before coalescing and preserves original Unicode text", async () => {
+  const text = "e\u0301👩‍💻";
+  for (const mode of ["same","conflict","surrogate","digest"]) {
+    const f = documentFixture([text]);
+    const mid = mode === "surrogate" ? 3 : 1;
+    f.body[0].runs = [
+      {start_utf16:0, end_utf16:mid, text_sha256:hash(text.slice(0,mid)), font:{Size:16}},
+      {start_utf16:mid, end_utf16:text.length, text_sha256:hash(mode==="digest" ? "changed" : text.slice(mid)),
+        font:{Size:mode==="conflict" ? 14 : 16}}
+    ];
+    if (mode === "same") {
+      assert.ok((await f.run()).applied);
+      assert.deepEqual(f.fontWrites, [[0,text.length,"Size"]]);
+    } else {
+      await assert.rejects(f.run(), e=>!e.nativeEvidence.write_attempted &&
+        e.message===(mode==="digest" ? "WPS_NATIVE_RUN_CHANGED" : "WPS_NATIVE_PLAN_INVALID"));
+      assert.equal(f.events.length, 0);
+    }
+    assert.equal(f.doc.Content.Text, text+"\r");
+  }
+});
+
+test("partial multi-row writes and COM errors undo once, bad range identity stops before setters", async () => {
+  for (const mode of ["partial","throw","moved"]) {
+    const f = documentFixture(undefined, mode), before = f.doc.WordOpenXML;
+    const code = {partial:"WPS_NATIVE_READBACK_MISMATCH", throw:"WPS_NATIVE_HOST_FAILURE", moved:"WPS_NATIVE_RUN_POSITION_CHANGED"}[mode];
+    await assert.rejects(f.run(), e=>e.message===code && (mode==="moved" ? !e.nativeEvidence.write_attempted :
+      e.rolledBack && e.nativeEvidence.rollback_snapshot_matches && e.nativeEvidence.rollback_property_readback_matches));
+    assert.equal(f.events.filter(e=>e==="undo-ours").length, mode==="moved" ? 0 : 1);
+    assert.equal(f.doc.WordOpenXML, before);
+    assert.equal(f.model.callCount, 0);
+  }
+});
+
+test("final mixed-parent readback covers each leaf, falls back on ambiguity and detects a changed last glyph", async () => {
+  for (const mode of ["uniform","ambiguous","getter","font","range","tail","wrong-bounds"]) {
+    const f = documentFixture(["甲乙丙丁"]);
+    f.fonts.get(2).Size = f.fonts.get(3).Size = 14;
+    f.body[0].runs[0].font = {Size:16};
+    const before = f.doc.WordOpenXML, calls = [];
+    const record = f.doc.Application.UndoRecord, close = record.EndCustomRecord, range = f.doc.Range;
+    let final = false;
+    record.EndCustomRecord = () => { close(); final = true; if (mode === "tail") f.fonts.get(3).Size = 11; };
+    f.doc.Range = (start, end) => {
+      const r = range(start, end);
+      if (!final || f.events.includes("undo-ours")) return r;
+      calls.push([start,end]);
+      if (start !== 0 || end !== 4) return r;
+      if (mode === "wrong-bounds") r.End--;
+      if (mode === "range") throw Error("aggregate unavailable");
+      if (mode === "font") Object.defineProperty(r, "Font", { get() { throw Error("font"); } });
+      if (mode === "getter") r.Font = {get Size() { throw Error("size"); }};
+      if (mode === "ambiguous") r.Font = {Size:9999999};
+      return r;
+    };
+    if (mode === "tail" || mode === "wrong-bounds") {
+      await assert.rejects(f.run(), e=>e.rolledBack && e.nativeEvidence.rollback_property_readback_matches &&
+        e.message===(mode==="tail" ? "WPS_NATIVE_READBACK_MISMATCH" : "WPS_NATIVE_RUN_POSITION_CHANGED"));
+      assert.equal(f.doc.WordOpenXML, before);
+    } else {
+      assert.ok((await f.run()).applied);
+      const receipt = f.notes.find(e=>e.checkpoint==="live_readback_passed");
+      assert.equal(receipt.native_batch_proven_property_count, mode==="uniform" ? 2 : 0);
+      assert.equal(receipt.native_batch_range_count, 1);
+      assert.equal(receipt.native_readback_property_count + receipt.native_batch_proven_property_count, receipt.property_op_count);
+      assert.deepEqual(calls, mode==="uniform" ? [[0,4]] : [[0,4],[0,2],[2,4]]);
+    }
+  }
+});
+
+test("document batching uses one canonical style and rechecks cancellation, edits and ownership at budget yields", async () => {
+  for (const mode of ["normal","cancel","edit","switch","record","failure"]) {
+    const f = asyncFixture({shared:true}), before = f.doc.WordOpenXML, notes = [];
+    f.opts.documentBatch = true; f.opts.refreshParagraphs = false;
+    f.opts.boundSnapshotXml = before;
+    f.opts.snapshotAccess = {editGuard:{changed:false}, readSnapshot:doc=>doc.WordOpenXML};
+    f.win.performance = {now:()=>f.direct.size ? 60 : 0};
+    f.opts.onCheckpoint = e=>notes.push(e);
+    f.doc.Styles.Add = () => assert.fail("no temporary style");
+    f.timerHook(() => {
+      if (mode === "cancel") f.cancel();
+      if (mode === "edit") f.opts.snapshotAccess.editGuard.changed = true;
+      if (mode === "switch") f.switchDocument();
+      if (mode === "record") f.foreignRecord();
+    });
+    if (mode === "failure") f.failAt(1);
+    if (mode === "normal") {
+      assert.ok((await f.run()).applied);
+      assert.deepEqual(f.getSizes(1), [16,16]);
+      assert.equal(f.state().canonical, 16);
+      assert.ok(f.doc.Undo(1));
+      assert.equal(f.doc.WordOpenXML, before);
+    } else if (mode === "cancel" || mode === "failure") {
+      await assert.rejects(f.run(), e=>e.rolledBack && e.nativeEvidence.rollback_snapshot_matches &&
+        e.message===(mode==="cancel" ? "WPS_NATIVE_FORMAT_CANCELLED" : "WPS_NATIVE_HOST_FAILURE"));
+      assert.equal(f.doc.WordOpenXML, before);
+      assert.equal(f.events.filter(e=>e==="undo-ours").length, 1);
+    } else {
+      await assert.rejects(f.run(), e=>e.recoveryRequired && e.nativeEvidence.ownership_lost);
+      assert.ok(!f.events.includes("undo-ours"));
+      assert.ok(notes.some(e=>e.checkpoint==="paragraph_batch_stopped"));
+    }
+    assert.equal(f.labels.length,1);
+    assert.deepEqual(f.frames, []);
+    assert.deepEqual(f.waits, [0]);
+    assert.equal(f.model.callCount, 0);
+  }
+});
+
+test("document batch does not undo a new record opened during async rollback confirmation", async () => {
+  const f = asyncFixture();
+  f.opts.documentBatch = true; f.opts.refreshParagraphs = false;
+  f.failAt(1);
+  f.opts.assertCurrent = ({phase}) => {
+    if (phase === "before_rollback") f.foreignRecord();
+    return true;
+  };
+  await assert.rejects(f.run(), e=>e.recoveryRequired && e.nativeEvidence.ownership_lost);
+  assert.ok(!f.events.includes("undo-ours"));
+  assert.equal(f.model.callCount, 0);
+});
+
+function phaseHarness(f, quiet=false, onTimer) {
+  const ticks=[], frames=[], notes=[];
+  let recording=false, label="";
+  f.doc.Application={ ScreenUpdating:true, ScreenRefresh() { frames.push(f.doc.WordOpenXML); },
+    UndoRecord:{get IsRecordingCustomRecord(){return recording;},get CustomRecordLevel(){return Number(recording);},
+      get CustomRecordName(){return label;},StartCustomRecord(value){recording=true;label=value;},
+      EndCustomRecord(){recording=false;label="";}} };
+  if (!f.doc.Undo) f.doc.Undo=()=>false;
+  f.opts.saveToDisk=false; f.opts.refreshParagraphs=!quiet;
+  f.opts.animation={};
+  f.opts.onCheckpoint=(event)=>notes.push({...event,setters:f.events.length});
+  const win={setTimeout(callback,ms){ticks.push(ms);onTimer?.(ticks.length);setImmediate(callback);}};
+  vm.runInNewContext(source,{window:win});
+  return {notes,ticks,frames,run:()=>win.DocxToolNativeFormatter.apply(f.opts)};
+}
+
+for (const [role, sid, name, label] of [
+  ["recipient", "DCT-Recipient", "Docxtool Recipient", "各社区服务站："],
+  ["attachment_page_mark", "DCT-AttachmentMark", "Docxtool Attachment Mark", "附件 1"],
+  ["attachment_title", "DCT-AttachmentTitle", "Docxtool Attachment Title", "问题整改记录表"],
+]) test(`${role} binding clears inherited points on the live paragraph, not the old format proxy`, async () => {
+  for (const quiet of [false, true]) {
+    const f = fixture([label, "请认真组织开展专项检查。"]);
+    const [row, body] = f.opts.plan.paragraphs;
+    const normal = f.styles.get(-1);
+    const recipient = { ...normal, NameLocal: name, BuiltIn: 0, BaseStyle: normal };
+    f.styles.set(name, recipient);
+    row.style_id = sid; row.style_name = name;
+    row.format = { LeftIndent: 0, RightIndent: 0, FirstLineIndent: 0,
+      CharacterUnitLeftIndent: 0, CharacterUnitRightIndent: 0, CharacterUnitFirstLineIndent: 0 };
+    if (role === "attachment_title") Object.assign(row.format, {
+      Alignment: 1, LineSpacingRule: 4, LineSpacing: 28, LineUnitBefore: 1, LineUnitAfter: 1,
+      DisableLineHeightGrid: false,
+    });
+    body.style_id = "Normal"; body.style_name = "Normal"; body.format = {};
+    for (const item of [row, body]) item.runs[0].font = {};
+    f.opts.plan.sections = [];
+    const p = f.doc.Paragraphs.Item(1), oldRange = Object.getOwnPropertyDescriptor(p, "Range").get;
+    const prior = { ...row.format, FirstLineIndent: 42.5, CharacterUnitFirstLineIndent: 2 };
+    const current = { ...row.format, FirstLineIndent: 42.5, LeftIndent: 32, RightIndent: 16 };
+    if (role === "attachment_title") Object.assign(current, {
+      Alignment: 0, LineSpacingRule: 0, LineSpacing: 18, LineUnitBefore: 0, LineUnitAfter: 3,
+      DisableLineHeightGrid: true,
+    });
+    Object.defineProperty(p, "Range", { get() {
+      return { ...oldRange.call(p), ParagraphFormat: p.Style === recipient ? current : prior };
+    } });
+    const other = f.doc.Paragraphs.Item(2).Range.ParagraphFormat;
+    other.CharacterUnitFirstLineIndent = 2; other.FirstLineIndent = 42.5;
+    f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+    const h = phaseHarness(f, quiet);
+    assert.equal((await h.run()).applied, true);
+    assert.equal(current.FirstLineIndent, 0);
+    assert.equal(current.CharacterUnitFirstLineIndent, 0);
+    assert.equal(prior.FirstLineIndent, 42.5);
+    assert.equal(other.FirstLineIndent, 42.5);
+    assert.equal(current.LeftIndent, 0);
+    assert.equal(current.RightIndent, 0);
+    assert.deepEqual(current, row.format);
+    const checkpoint = role === "attachment_page_mark" ? "attachment_mark_readback" : "live_readback_passed";
+    const live = h.notes.find(e => e.checkpoint === checkpoint && e.type_id === role);
+    if (role === "attachment_title") assert.equal(live.property_action, "verify_attachment_title_indent");
+    assert.equal(live.type_id, role); assert.equal(live.host_paragraph_index, 0);
+    assert.equal(live.observed_indent_pt, 0); assert.equal(live.actual_value, 0);
+    assert.ok(!JSON.stringify(live).includes(label));
+    f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+    assert.equal((await h.run()).change_count, 0);
+    assert.equal(f.model.callCount, 0);
+    if (quiet) assert.equal(h.ticks.length, 0);
+  }
+});
+
+test("ordinary zero indents bind to the live paragraph after style changes in both modes", async () => {
+  for (const quiet of [false, true]) {
+    const f = fixture(["专项核查通知"]), row = f.opts.plan.paragraphs[0], p = f.doc.Paragraphs.Item(1);
+    row.style_id = "DCT-Title"; row.style_name = "Docxtool Title";
+    const normal = f.styles.get(-1);
+    const target = { ...normal, NameLocal: row.style_name, BuiltIn: 0, BaseStyle: normal };
+    f.styles.set(row.style_name, target);
+    row.format = { FirstLineIndent: 0, CharacterUnitFirstLineIndent: 0,
+      CharacterUnitLeftIndent: 1.5, RightIndent: 0, CharacterUnitRightIndent: 0 };
+    row.runs[0].font = {}; f.opts.plan.sections = [];
+    const oldRange = Object.getOwnPropertyDescriptor(p, "Range").get;
+    const prior = { ...row.format };
+    const live = { ...prior, FirstLineIndent: 42.5, RightIndent: 18 };
+    Object.defineProperty(p, "Range", { get() {
+      return { ...oldRange.call(p), ParagraphFormat: p.Style === target ? live : prior };
+    } });
+    f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+    const h = phaseHarness(f, quiet);
+    assert.equal((await h.run()).applied, true);
+    assert.deepEqual(live, row.format);
+    assert.equal(f.model.callCount, 0);
+    if (quiet) assert.equal(h.ticks.length, 0);
+  }
+});
+
+test("Heading2 dual-zero first line settles after character units and font, without changing nonzero indents", async () => {
+  for (const quiet of [true, false]) for (const scope of ["whole", "selected"]) {
+    const f = fixture(["简短标题", "（一）普通二级标题"]);
+    const heading = { ...f.styles.get(-1), NameLocal: "标题 2", Font: { Size: 14, Bold: false } };
+    f.styles.set(-3, heading);
+    f.styles.set("标题 2", heading);
+    Object.defineProperty(f.doc.Styles, "Count", { get: () => f.styles.size });
+    f.doc.Styles.Add = name => {
+      const style = { NameLocal: name, BuiltIn: 0, Font: { ...heading.Font }, ParagraphFormat: {},
+        Delete() { f.styles.delete(name); } };
+      f.styles.set(name, style);
+      return style;
+    };
+    const [short, numbered] = f.opts.plan.paragraphs;
+    for (const row of [short, numbered]) {
+      row.style_id = "Heading2"; row.style_name = "heading 2";
+    }
+    short.format = { Alignment: 1, FirstLineIndent: 0, CharacterUnitFirstLineIndent: 0, LineSpacing: 28 };
+    numbered.format = { CharacterUnitFirstLineIndent: 2 };
+    numbered.runs[0].font = {};
+    f.opts.plan.scope_mode = scope; f.opts.plan.sections = [];
+    if (scope === "selected") f.opts.plan.paragraphs.pop();
+    const [p, next] = [f.doc.Paragraphs.Item(1), f.doc.Paragraphs.Item(2)];
+    const fmt = p.Range.ParagraphFormat, other = next.Range.ParagraphFormat;
+    Object.assign(fmt, { FirstLineIndent: 32, CharacterUnitFirstLineIndent: 2 });
+    Object.assign(other, { FirstLineIndent: 32, CharacterUnitFirstLineIndent: 2 });
+    if (scope === "whole") next.Style = heading;
+    // Real Writer exposes these two values separately. A transition to
+    // zero characters can retain/recompute the old point indent.
+    f.afterSet((tag, key, values) => {
+      if (tag === "p0" && key === "CharacterUnitFirstLineIndent" &&
+          values.CharacterUnitFirstLineIndent === 0) values.FirstLineIndent = 32;
+    });
+    f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+    const original = f.doc.WordOpenXML, text = f.doc.Content.Text;
+    const h = phaseHarness(f, quiet);
+    const originalStyle = p.Style, fontBefore = [...f.fonts].map(([i, val]) => [i, val.Size, val.Bold]);
+    let undoCount = 0;
+    f.doc.Undo = (count) => {
+      assert.equal(count, 1); assert.equal(f.doc.Application.UndoRecord.IsRecordingCustomRecord, false);
+      undoCount++;
+      p.Style = originalStyle;
+      Object.assign(fmt, { Alignment: 0, FirstLineIndent: 32, CharacterUnitFirstLineIndent: 2, LineSpacing: 10 });
+      for (const [i, size, bold] of fontBefore) Object.assign(f.fonts.get(i), { Size: size, Bold: bold });
+      return true;
+    };
+    f.events.length = 0;
+    const out = await h.run();
+    assert.equal(out.applied, true);
+    assert.equal(fmt.FirstLineIndent, 0);
+    assert.equal(fmt.CharacterUnitFirstLineIndent, 0);
+    assert.equal(other.FirstLineIndent, 32);
+    assert.equal(other.CharacterUnitFirstLineIndent, 2);
+    assert.equal(f.events.filter(event => event === "p0.FirstLineIndent").length, 1);
+    assert.ok(f.events.lastIndexOf("p0.FirstLineIndent") > f.events.lastIndexOf("p0.CharacterUnitFirstLineIndent"));
+    assert.ok(f.events.lastIndexOf("p0.FirstLineIndent") > f.events.lastIndexOf("f0.Bold"));
+    assert.equal(f.doc.Content.Text, text);
+    assert.equal(f.model.callCount, 0);
+    assert.ok(f.doc.Undo(1));
+    assert.equal(undoCount, 1);
+    assert.equal(f.doc.WordOpenXML, original);
+  }
+});
+
+test("Normal paragraph settles explicit dual-zero after a native character-indent setter reinstates 28 points", async () => {
+  for (const quiet of [true, false]) {
+    const f = fixture(["Body"]);
+    const row = f.opts.plan.paragraphs[0], fmt = f.doc.Paragraphs.Item(1).Range.ParagraphFormat;
+    row.style_id = "Normal"; row.style_name = "Normal";
+    row.format = { FirstLineIndent:0, CharacterUnitFirstLineIndent:0, CharacterUnitLeftIndent:2 };
+    row.runs[0].font = {}; f.opts.plan.sections = [];
+    Object.assign(fmt, { FirstLineIndent:28, CharacterUnitFirstLineIndent:2, CharacterUnitLeftIndent:0 });
+    f.afterSet((tag,key,values) => {
+      if (tag === "p0" && key === "CharacterUnitFirstLineIndent" && values.CharacterUnitFirstLineIndent === 0) values.FirstLineIndent = 28;
+    });
+    f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+    const out = await phaseHarness(f,quiet).run();
+    assert.equal(out.applied,true); assert.equal(fmt.FirstLineIndent,0);
+    assert.equal(fmt.CharacterUnitFirstLineIndent,0); assert.equal(fmt.CharacterUnitLeftIndent,2);
+  }
+});
+
+test("a WPS setter silently ignoring a recipient point reset fails readback before save", async () => {
+  const f = fixture(["各社区服务站："]), row = f.opts.plan.paragraphs[0];
+  const name = "Docxtool Recipient", p = f.doc.Paragraphs.Item(1);
+  f.styles.set(name, { ...f.styles.get(-1), NameLocal: name, BuiltIn: 0 });
+  row.style_id = "DCT-Recipient"; row.style_name = name;
+  row.format = { FirstLineIndent: 0, CharacterUnitFirstLineIndent: 0 };
+  row.runs[0].font = {}; f.opts.plan.sections = [];
+  const fmt = p.Range.ParagraphFormat;
+  fmt.CharacterUnitFirstLineIndent = 0;
+  Object.defineProperty(fmt, "FirstLineIndent", { enumerable: true, get: () => 42.5, set() {} });
+  const baseline = f.doc.WordOpenXML;
+  f.opts.plan.document_revision = hash(baseline);
+  await assert.rejects(apply(f.opts), e => e.message === "WPS_NATIVE_READBACK_MISMATCH" &&
+    e.rolledBack && e.nativeEvidence.property_name === "FirstLineIndent" &&
+    e.nativeEvidence.actual_value === 42.5 && e.nativeEvidence.expected_value === 0);
+  assert.equal(f.doc.WordOpenXML, baseline);
+  assert.equal(f.model.callCount, 0);
+});
+
+test("a uniform twenty-character paragraph uses one bound range and one guarded yield",async()=>{
+  const text="甲乙丙丁戊己庚辛壬癸甲乙丙丁戊己庚辛壬癸";
+  const f=fixture([text]),row=f.opts.plan.paragraphs[0];
+  row.style_id="Heading1";row.style_name="标题 1";row.format={};
+  row.runs=[{start_utf16:0,end_utf16:text.length,text_sha256:hash(text),font:{Size:16}}];
+  f.doc.Paragraphs.Item(1).Style=f.styles.get(-2);
+  f.opts.plan.sections=[];f.opts.plan.styles=[];f.opts.plan.document_revision=hash(f.doc.WordOpenXML);
+  let timerCount=0;const hostChecks=[];
+  f.opts.assertCurrent=({phase})=>{if(phase==="between_batches") hostChecks.push(timerCount);return true;};
+  const h=phaseHarness(f,false,()=>{timerCount++;});
+  assert.equal((await h.run()).applied,true);
+  const yielded=h.notes.filter(x=>x.checkpoint==="paragraph_batch_yielded");
+  assert.equal(yielded.length,1);
+  assert.deepEqual(hostChecks,[1]);
+  assert.equal(yielded[0].batch_kind,"paragraph");
+  assert.ok(yielded[0].host_check_performed);
+  assert.ok(yielded.every(x=>x.host_check_interval===0 && x.host_check_policy==="every_yield"));
+  const summary=h.notes.find(x=>x.checkpoint==="paragraph_refresh_completed" && x.stage==="paragraph_refresh_summary");
+  assert.equal(summary.font_range_count,1);assert.equal(summary.host_check_count,1);
+});
+
+test("a paragraph coalesces only adjacent matching targets and paints the final local emphasis once", async () => {
+  const text = "甲乙丙丁戊己", f = fixture([text]), row = f.opts.plan.paragraphs[0];
+  f.doc.Paragraphs.Item(1).Style = f.styles.get(-2);
+  f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+  f.opts.plan.sections = [];
+  row.runs = [
+    [0, 1, { Size: 16, Bold: false }], [1, 2, { Bold: false, Size: 16 }],
+    [2, 4, { Size: 16, Bold: true }], [4, 6, { Size: 18, NameFarEast: "黑体" }]
+  ].map(([start, end, font]) => ({
+    start_utf16: start, end_utf16: end, text_sha256: hash(text.slice(start, end)), font
+  }));
+  const range = f.doc.Range, calls = new Set();
+  f.doc.Range = (start, end) => { calls.add(start + "-" + end); return range(start, end); };
+  const h = phaseHarness(f);
+  assert.ok((await h.run()).applied);
+  assert.deepEqual([...calls], ["0-2", "2-4", "4-6"]);
+  assert.equal(h.notes.find(x => x.stage === "paragraph_refresh_summary").font_range_count, 3);
+  assert.equal(h.frames.length, 1);
+  assert.deepEqual(h.ticks, [0]);
+  const fonts = JSON.parse(h.frames[0])[4];
+  assert.deepEqual(fonts.map(font => font.Size), [16, 16, 16, 16, 18, 18]);
+  assert.deepEqual(fonts.map(font => !!font.Bold), [false, false, true, true, false, false]);
+  assert.deepEqual(fonts.map(font => font.NameFarEast), ["宋体", "宋体", "宋体", "宋体", "黑体", "黑体"]);
+});
+
+test("an unchanged paragraph completes without any write, native refresh or presentation yield", async () => {
+  const f = fixture(["甲乙丙丁"]), row = f.opts.plan.paragraphs[0];
+  f.opts.plan.sections = [];
+  Object.assign(row, { style_id: "Normal", style_name: "正文", format: { Alignment: 0 } });
+  row.runs[0].font = { Size: 12, Bold: false };
+  const h = phaseHarness(f);
+  assert.equal((await h.run()).change_count, 0);
+  assert.deepEqual(f.events, []);
+  assert.deepEqual(h.frames, []);
+  assert.deepEqual(h.ticks, []);
+  const summary = h.notes.find(x => x.stage === "paragraph_summary");
+  assert.equal(summary.refresh_count, 0);
+  assert.equal(summary.font_write_count, 0);
+  assert.equal(summary.last_refresh_state, "unchanged");
+});
+
+test("animated native writes treat combining marks, variation selectors, flags, skin tones, keycaps and ZWJ emoji as atomic graphemes",async()=>{
+  const text="中A1，e\u0301✈️👍🏽🇯🇵👩‍💻1️⃣😀";
+  const expected=["中","A","1","，","e\u0301","✈️","👍🏽","🇯🇵","👩‍💻","1️⃣","😀"];
+  const f=fixture([text]),row=f.opts.plan.paragraphs[0];
+  row.style_id="Heading1";row.style_name="标题 1";row.format={};
+  row.runs=[{start_utf16:0,end_utf16:text.length,text_sha256:hash(text),font:{Size:16}}];
+  f.doc.Paragraphs.Item(1).Style=f.styles.get(-2);
+  const combiningStart=expected.slice(0,4).reduce((sum,value)=>sum+value.length,0);
+  f.fonts.get(combiningStart+1).Size=14; // A mixed original inside one grapheme must still be written atomically.
+  f.opts.plan.sections=[];f.opts.plan.styles=[];f.opts.plan.document_revision=hash(f.doc.WordOpenXML);
+  const rangeCalls=[],range=f.doc.Range.bind(f.doc);
+  f.doc.Range=(start,end)=>{rangeCalls.push([start,end]);return range(start,end);};
+  const rangeCountsAtTimer=[];
+  const h=phaseHarness(f,false,()=>rangeCountsAtTimer.push(rangeCalls.length));
+  assert.equal((await h.run()).applied,true);
+  const yielded=h.notes.filter(x=>x.checkpoint==="paragraph_batch_yielded");
+  assert.equal(yielded.length,1);assert.deepEqual(h.ticks,[0]);
+  assert.equal(yielded[0].batch_kind,"paragraph");
+  assert.equal(h.frames.length,1);
+  assert.deepEqual(JSON.parse(h.frames[0])[4].map(font=>font.Size),Array.from(text,()=>16));
+  assert.deepEqual(rangeCalls[0],[0,text.length]);
+  assert.ok(rangeCalls.some(([start,end])=>start===combiningStart+1 && end===combiningStart+2));
+  assert.ok(rangeCalls.every(([start,end])=>!/[\uDC00-\uDFFF]/.test(text[start]||"") &&
+    !/[\uDC00-\uDFFF]/.test(text[end]||"")));
+  const summary=h.notes.find(x=>x.stage==="paragraph_refresh_summary");
+  assert.equal(summary.font_write_count,summary.font_range_count);
+  assert.ok(summary.font_range_count>1);
+  assert.equal(rangeCalls.length-rangeCountsAtTimer[0],2*summary.font_range_count);
+});
+
+test("a grapheme spanning Engine runs is one display batch, while conflicting target fonts fail before writes",async()=>{
+  const text="e\u0301",f=fixture([text]),row=f.opts.plan.paragraphs[0];
+  row.style_id="Heading1";row.style_name="标题 1";row.format={};
+  f.doc.Paragraphs.Item(1).Style=f.styles.get(-2);
+  row.runs=[
+    {start_utf16:0,end_utf16:1,text_sha256:hash("e"),font:{Size:16}},
+    {start_utf16:1,end_utf16:2,text_sha256:hash("\u0301"),font:{Size:16}}
+  ];
+  f.opts.plan.sections=[];f.opts.plan.styles=[];f.opts.plan.document_revision=hash(f.doc.WordOpenXML);
+  const h=phaseHarness(f);
+  assert.equal((await h.run()).applied,true);
+  const yielded=h.notes.filter(x=>x.checkpoint==="paragraph_batch_yielded");
+  assert.equal(yielded.length,1);
+  assert.equal(h.notes.find(x=>x.stage==="paragraph_refresh_summary").font_range_count,1);
+  assert.deepEqual(JSON.parse(h.frames[0])[4].map(font=>font.Size),[16,16]);
+
+  const conflict=fixture([text]),bad=conflict.opts.plan.paragraphs[0];
+  bad.style_id="Heading1";bad.style_name="标题 1";bad.format={};
+  conflict.doc.Paragraphs.Item(1).Style=conflict.styles.get(-2);
+  bad.runs=[
+    {start_utf16:0,end_utf16:1,text_sha256:hash("e"),font:{Size:16}},
+    {start_utf16:1,end_utf16:2,text_sha256:hash("\u0301"),font:{Size:18}}
+  ];
+  conflict.opts.plan.sections=[];conflict.opts.plan.styles=[];
+  conflict.opts.plan.document_revision=hash(conflict.doc.WordOpenXML);
+  const baselineEvents=conflict.events.length;
+  const rejected=phaseHarness(conflict);
+  await assert.rejects(rejected.run(),(error)=>error.message==="WPS_NATIVE_PLAN_INVALID" &&
+    error.nativeEvidence?.property_action==="grapheme_run_conflict");
+  assert.deepEqual(rejected.ticks,[]);assert.deepEqual(rejected.frames,[]);assert.equal(conflict.events.length,baselineEvents);
+});
+
+test("one preplanned phase order for Ribbon and quiet; titles by level, bodies top-to-bottom, no phantom structure frames",async()=>{
+  const roles=["Heading3","Normal","Heading1","DCT-Title","Heading1","Heading4","Normal","DCT-AttachmentTitle","Heading2"];
+  const final=[];
+  for(const quiet of [false,true]){
+    const f=fixture(roles.map(()=>"甲😀"));
+    const title=f.styles.get("Docxtool Title");
+    for(let level=2;level<=4;level++){
+      const obj={...f.styles.get(-2),NameLocal:"标题 "+level};
+      f.styles.set(-level-1,obj);f.styles.set(obj.NameLocal,obj);
+    }
+    const att={...title,NameLocal:"Docxtool Attachment Title"};f.styles.set(att.NameLocal,att);
+    f.opts.plan.paragraphs.forEach((row,i)=>{
+      row.style_id=roles[i];
+      row.style_name=roles[i]==="DCT-AttachmentTitle"?att.NameLocal:roles[i]==="DCT-Title"?title.NameLocal:roles[i];
+    });
+    const h=phaseHarness(f,quiet);
+    assert.equal((await h.run()).applied,true);
+    const completed=h.notes.filter(x=>x.checkpoint==="native_stage_completed");
+    assert.deepEqual(completed.map(x=>x.stage),["page","body_base","headings","body_detail","structures"]);
+    assert.deepEqual(h.notes.filter(x=>x.checkpoint==="native_stage_started").map(x=>x.stage),completed.map(x=>x.stage));
+    const planned=h.notes.find(x=>x.checkpoint==="native_stage_planned");
+    assert.equal(planned.setters,0);
+    assert.equal(planned.font_range_count,18);
+    assert.equal(planned.font_property_op_count,36);
+    assert.equal(planned.write_mode,quiet?"document_sync":"paragraph_batch");
+    assert.equal(completed.at(-1).change_count,0);assert.equal(completed.at(-1).block_count,0);
+    final.push(f.doc.WordOpenXML);
+    if(quiet) {assert.deepEqual(h.ticks,[]);assert.deepEqual(h.frames,[]);continue;}
+    const yielded=h.notes.filter(x=>x.checkpoint==="paragraph_batch_yielded");
+    const expected=[["page",undefined,undefined,undefined]];
+    for(const index of [1,6]) expected.push(["body_base",index,undefined,"paragraph"]);
+    for(const [level,index] of [[0,3],[0,7],[1,2],[1,4],[2,8],[3,0],[4,5]]) expected.push(["headings",index,level,"paragraph"]);
+    for(const index of [1,6]) expected.push(["body_detail",index,undefined,"paragraph"]);
+    assert.deepEqual(yielded.map(x=>[x.stage,x.host_paragraph_index,x.heading_level,x.batch_kind]),expected);
+    const totals=h.notes.find(x=>x.stage==="paragraph_refresh_summary");
+    assert.equal(totals.write_mode,"paragraph_batch");
+    assert.equal(totals.font_range_count,18);
+    assert.equal(totals.paragraph_batch_count,11);
+    assert.equal(totals.font_write_count,36);
+    assert.equal(totals.refresh_count,12);
+    const rows=h.notes.filter(x=>x.stage==="paragraph_summary");
+    assert.equal(rows.length,9);
+    assert.ok(rows.every(row=>row.font_write_count===4));
+    assert.deepEqual(h.ticks,yielded.map(()=>0));assert.equal(h.frames.length,h.ticks.length);
+  }
+  assert.equal(final[0],final[1]);
+});
+
+test("the real footer plan dispatches only at the last phase and owns one native refresh and event-loop yield",async()=>{
+  const f=pageBoxApplyFixture();f.opts.verifyStructure=()=>true;
+  const h=phaseHarness(f);
+  assert.equal((await h.run()).applied,true);
+  const completed=h.notes.filter(x=>x.checkpoint==="native_stage_completed");
+  assert.ok(completed.slice(0,-1).every(x=>x.change_count===0));
+  assert.equal(completed.at(-1).stage,"structures");assert.equal(completed.at(-1).block_count,1);
+  assert.deepEqual(h.notes.filter(x=>x.checkpoint==="paragraph_batch_yielded").map(x=>x.stage),["structures"]);
+  assert.deepEqual(h.ticks,[0]);assert.equal(f.pageBox.created.length,3);
+});
+
+
+test("slow preflight yields before undo, detects edits and cancellation without writing", async () => {
+  for (const scenario of ["cancel", "switch", "edit", "normal"]) {
+    const f = asyncFixture(), ranges = f.doc.Range.bind(f.doc), notes = [];
+    let time = 0, reading = true;
+    f.win.performance = {now: () => time};
+    f.doc.Range = (a,b) => {
+      if (reading) time += 1100;
+      return ranges(a,b);
+    };
+    f.opts.onCheckpoint = entry => {
+      notes.push(entry);
+      if (entry.checkpoint === "native_stage_planned") reading = false;
+    };
+    f.timerHook(n => {
+      if (n !== 1) return;
+      assert.equal(f.labels.length, 0);
+      if (scenario === "cancel") f.cancel();
+      if (scenario === "switch") f.switchDocument();
+      if (scenario === "edit") f.model.userEdit = "external";
+    });
+    if (scenario === "normal") {
+      assert.equal((await f.run()).applied, true);
+      assert.equal(f.frames.length,2);
+      assert.deepEqual(notes.filter(e=>e.checkpoint==="preflight_step").map(e=>[e.stage,e.property_action]),
+        ["range_binding","layout_binding","original_readback","host_generation","source_snapshot"]
+          .flatMap(stage=>[[stage,"start"],[stage,"completed"]]));
+    } else {
+      await assert.rejects(f.run(), error => error.nativeEvidence.write_attempted === false &&
+        !error.recoveryRequired && error.message === (scenario === "cancel" ?
+          "WPS_NATIVE_FORMAT_CANCELLED" : "WPS_NATIVE_DOCUMENT_CHANGED"));
+      assert.equal(f.frames.length,0);
+      assert.equal(f.labels.length,0);
+      assert.equal(f.events.includes("undo-ours"),false);
+    }
+    assert.ok(notes.some(e=>e.checkpoint==="preflight_progress" && e.planned_property_count>0));
+    assert.ok(f.waits.every(t=>t===0));
+  }
+});
+
+test("batch preflight bounds collection lookups, still visits every row and rejects count drift", async () => {
+  for (const drift of [false, true]) {
+    const texts = Array.from({length: 12}, (_, i) => "普通正文" + i);
+    const f = documentFixture(texts);
+    const collection = f.doc.Paragraphs;
+    let checking = false, counts = 0, items = 0;
+    f.doc.Paragraphs = {
+      get Count() {
+        if (checking && ++counts > 1 && drift) return texts.length + 1;
+        return collection.Count;
+      },
+      Item(i) { if (checking) items++; return collection.Item(i); }
+    };
+    f.opts.onCheckpoint = e => {
+      if (e.checkpoint === "preflight_step" && e.stage === "range_binding")
+        checking = e.property_action === "start";
+    };
+    if (drift) {
+      await assert.rejects(f.run(), e => e.message === "WPS_NATIVE_DOCUMENT_CHANGED" &&
+        e.nativeEvidence.write_attempted === false);
+      assert.deepEqual(f.events, []);
+    } else assert.equal((await f.run()).applied, true);
+    assert.equal(counts, 2);
+    assert.equal(items, texts.length);
+  }
+});
+
+test("preflight compares the style identity captured before a live style proxy was renamed", async () => {
+  const f = documentFixture();
+  f.opts.onCheckpoint = e => {
+    if (e.checkpoint === "preflight_step" && e.stage === "original_readback" && e.property_action === "start")
+      f.styles.get(-1).NameLocal = "renamed";
+  };
+  await assert.rejects(f.run(), e => e.message === "WPS_NATIVE_READBACK_MISMATCH" &&
+    e.nativeEvidence.write_attempted === false);
+  assert.deepEqual(f.events, []);
+});
+
+test("fragment digests overlap only in bounded groups, with every repeated occurrence checked", async () => {
+  for (const bad of [false, true]) {
+    const text = "abcdefghijklmnopq".repeat(3);
+    const f = documentFixture([text]);
+    const row = f.body[0], font = row.runs[0].font;
+    row.runs = [...text].map((letter, i) => ({
+      start_utf16:i, end_utf16:i+1, text_sha256:hash(letter), font
+    }));
+    if (bad) row.runs.at(-1).text_sha256 = hash("x");
+    let reads = 0, pending = 0, peak = 0;
+    f.opts.hashText = async value => {
+      if (value.length === 1) {
+        reads++;
+        peak = Math.max(peak, ++pending);
+        await new Promise(resolve => setImmediate(resolve));
+        pending--;
+      }
+      return hash(value);
+    };
+    if (bad) {
+      await assert.rejects(f.run(), e => e.message === "WPS_NATIVE_RUN_CHANGED" &&
+        e.nativeEvidence.write_attempted === false);
+      assert.deepEqual(f.events, []);
+    } else assert.equal((await f.run()).applied, true);
+    assert.equal(reads, 17);
+    assert.equal(peak, 16);
+    assert.equal(pending, 0);
+  }
+});
+
+test("preflight checks each mixed parent and its two original ranges once", async () => {
+  const f=asyncFixture(), range=f.doc.Range.bind(f.doc);
+  let checking=true, reads=0;
+  f.doc.Range=(a,b)=>{
+    const r=range(a,b), font=r.Font;
+    return {...r,Font:new Proxy(font,{get(target,key){
+      if(checking && key==="Size") reads++;
+      return target[key];
+    }})};
+  };
+  f.opts.onCheckpoint=e=>{if(e.checkpoint==="write_started") checking=false;};
+  await f.run();
+  assert.equal(reads,6);
+});
+
+test("Ribbon host and writer share two snapshots, including verification after the undo group", async () => {
+  for (const scenario of ["plain", "structure", "external", "style", "verify-edit", "preflight-edit", "old-host"]) {
+    const f = asyncFixture(), listeners = new Map(), snapshots = [], receipts = [];
+    const structural = ["structure", "verify-edit", "preflight-edit"].includes(scenario);
+    if (structural) f.opts.plan.paragraphs[0].verify_contextual_spacing_off = true;
+    const live = Object.getOwnPropertyDescriptor(f.doc, "WordOpenXML").get;
+    Object.defineProperty(f.doc, "WordOpenXML", { get() {
+      snapshots.push({ closed: f.events.includes("close-record"), xml: live() });
+      return snapshots.at(-1).xml;
+    } });
+    let prepared = 0, checkedXml;
+    const h = makeHostHarness({ routeOverride: ({path, body}) => {
+      if (!path.startsWith("/v1/format/native/")) return null;
+      const action = path.split("/").at(-1);
+      let data = {};
+      if (action.endsWith("-start")) data = { snapshot_id: "snapshot" };
+      if (action === "snapshot-start") Object.assign(f.opts.plan, {
+        document_identity: body.document_identity, document_revision: body.document_revision, host_generation: body.host_generation
+      });
+      if (action === "prepare") {
+        prepared++;
+        if (scenario === "preflight-edit" && prepared === 1) listeners.get("ContentChange")(f.doc);
+        data = { operation_id: "operation-" + prepared, paragraph_count: 2, plan: f.opts.plan };
+      }
+      if (action === "verify-chunk") checkedXml = body.text;
+      if (action === "verify-finish") {
+        if (scenario === "verify-edit") listeners.get("ContentChange")(f.doc);
+        data = { verified: true, revision: body.proposed_revision };
+      }
+      if (action === "finish") {
+        receipts.push(body.outcome);
+        data = {state:body.outcome};
+      }
+      return {payload:{ok:true,data}};
+    }});
+    h.application.ActiveDocument = f.doc;
+    h.application.ApiEvent = {
+      AddApiEventListener(name, listener) {
+        if (scenario === "old-host" && name === "SelectionAfterStyleChange") return false;
+        assert.ok(!listeners.has(name));
+        listeners.set(name, listener);
+      },
+      RemoveApiEventListener(name) { listeners.delete(name); }
+    };
+    // Cross the work budget on the first actual write, without a paint.
+    h.context.performance = { now: () => f.direct.size ? 60 : 0 };
+    const turns = [];
+    h.context.scheduler = { async yield() {
+      await new Promise(resolve => setImmediate(resolve));
+      turns.push(f.direct.size);
+      if (turns.length !== 1) return;
+      listeners.get("ContentChange")?.({FullName:"other.docx"});
+      if (scenario === "external") listeners.get("ContentChange")(f.doc);
+      if (scenario === "style") listeners.get("SelectionAfterStyleChange")({});
+    }};
+    vm.runInNewContext(source, h.context);
+    h.runtime.start();
+    await h.waitForBridgeReady();
+    const command = h.runtime.runCommand("apply", {...requestContext("apply", "guard-" + scenario), source:"ribbon"});
+    if (["external", "style", "verify-edit"].includes(scenario)) {
+      await assert.rejects(command, /WPS_TRANSACTION_RECOVERY_REQUIRED/);
+      assert.deepEqual(receipts, ["recovery_required"]);
+      assert.equal(f.frames.length, 0);
+      assert.deepEqual(turns, [2]);
+      assert.ok(!f.events.includes("undo-ours"));
+    } else {
+      await command;
+      assert.deepEqual(receipts, scenario === "preflight-edit" ? ["rolled_back", "applied"] : ["applied"]);
+      assert.equal(f.frames.length, 0);
+      assert.deepEqual(turns, [2]);
+      assert.equal(f.labels.length, 1);
+      assert.deepEqual(f.getSizes(1), [16,16]);
+      if (scenario !== "old-host") {
+        assert.equal(snapshots.length, prepared + 1);
+        assert.equal(snapshots.at(-1).closed, structural);
+        if (structural) assert.equal(checkedXml, snapshots.at(-1).xml);
+        const result = h.logs.find(e => e.details?.checkpoint === "live_readback_passed");
+        assert.ok(result.details.readback_duration_ms >= 0 && result.details.property_op_count > 0);
+      } else {
+        assert.ok(h.events().includes("format.native.edit_watch.failed"));
+      }
+    }
+    const totals = h.logs.filter(e => e.event === "format.native.snapshot.summary");
+    assert.equal(totals.length, prepared);
+    assert.ok(totals.every(e => e.details.total_duration_ms >= 0));
+    assert.ok(h.logs.filter(e => e.event === "format.native.apply.start")
+      .every(e => e.details.stage === "prepare" && e.details.duration_ms >= 0));
+    assert.equal(totals.at(-1).details.snapshot_mode, scenario === "old-host" ? "xml" : "events");
+    assert.equal(totals.reduce((n,e) => n + e.details.snapshot_read_count, 0), snapshots.length);
+    assert.equal(listeners.size, 0);
+    assert.equal(f.model.callCount, 0);
+  }
+});
+
+test("event-guarded Ribbon reads one style per binding pass and verifies all final ranges exactly once", async () => {
+  for (const n of [1,28]) {
+    const f = fixture(Array(n).fill("甲".repeat(48)));
+    f.opts.plan.sections = [];
+    for (const [i,row] of f.opts.plan.paragraphs.entries()) {
+      f.doc.Paragraphs.Item(i+1).Style = f.styles.get(-2);
+      row.format = {};
+      row.runs = [0,1].map(start => ({start_utf16:start, end_utf16:start ? 48 : 1,
+        text_sha256:hash("甲".repeat(start ? 47 : 1)), font:{Size:16}}));
+      f.fonts.get(i*49).Size = 14;
+    }
+    const h = phaseHarness(f);
+    let styles=0, reads=0, ranges=0, finalRanges=0, final=false;
+    const live = Object.getOwnPropertyDescriptor(f.doc,"WordOpenXML").get;
+    Object.defineProperty(f.doc,"WordOpenXML",{ get(){reads++; return live.call(this);} });
+    f.opts.boundSnapshotXml = f.doc.WordOpenXML;
+    f.opts.plan.document_revision = hash(f.opts.boundSnapshotXml);
+    f.opts.snapshotAccess = {editGuard:{changed:false}, readSnapshot:doc=>doc.WordOpenXML};
+    f.doc.Application.ScreenRefresh = () => {};
+    const item=f.doc.Styles.Item, range=f.doc.Range.bind(f.doc);
+    f.doc.Styles.Item=k=>{styles++;return item(k);};
+    f.doc.Range=(a,b)=>{ranges++;if (final) finalRanges++;return range(a,b);};
+    const close=f.doc.Application.UndoRecord.EndCustomRecord;
+    f.doc.Application.UndoRecord.EndCustomRecord=()=>{close();final=true;};
+    assert.equal((await h.run()).applied,true);
+    assert.equal(reads,2);
+    assert.equal(styles,1);
+    assert.equal(finalRanges,n*2);
+    assert.equal(ranges,n*7); // Mixed parent, two original Runs, two writes, two final reads.
+    assert.ok([...f.fonts.values()].every(font=>font.Size===16));
+    const summary=h.notes.find(e=>e.stage==="paragraph_refresh_summary");
+    assert.equal(summary.refresh_count,n);
+    assert.equal(summary.snapshot_duration_ms,0);
+    assert.equal(summary.host_check_count,n);
+  }
+});
+
+test("event guard preserves rollback verification and catches changes after EndCustomRecord", async () => {
+  for (const scenario of ["cancel", "failure", "coerced", "length"]) {
+    const f=asyncFixture(), original=f.doc.WordOpenXML;
+    f.opts.boundSnapshotXml=original;
+    f.opts.snapshotAccess={editGuard:{changed:false},readSnapshot:doc=>doc.WordOpenXML};
+    if (scenario==="cancel") f.timerHook(()=>f.cancel());
+    if (scenario==="failure") f.failAt(1);
+    if (scenario==="length") f.timerHook(()=>{f.model.texts[0]+="x";});
+    if (scenario==="coerced") {
+      const record=f.doc.Application.UndoRecord, close=record.EndCustomRecord;
+      record.EndCustomRecord=()=>{close();f.direct.set(0,11);};
+    }
+    if (scenario==="length") {
+      await assert.rejects(f.run(),e=>e.recoveryRequired && e.nativeEvidence.ownership_lost);
+      assert.ok(!f.events.includes("undo-ours"));
+      assert.equal(f.frames.length,1);
+    } else {
+      await assert.rejects(f.run(),e=>e.rolledBack && e.nativeEvidence.rollback_snapshot_matches &&
+        e.nativeEvidence.rollback_property_readback_matches && (scenario!=="coerced" || e.message==="WPS_NATIVE_READBACK_MISMATCH"));
+      assert.equal(f.doc.WordOpenXML,original);
+      assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+    }
+  }
+});
+
+test("attachment page marker keeps the Chinese role font and final configured digit font in both modes", async () => {
+  for (const quiet of [false, true]) {
+    const label = "附件 12", f = fixture([label]);
+    const normal = f.styles.get(-1), name = "Docxtool Attachment Mark";
+    Object.assign(normal.Font, { NameFarEast: "宋体", NameAscii: "宋体" });
+    f.styles.set(name, { ...normal, NameLocal: name, BuiltIn: 0, BaseStyle: normal,
+      Font: { Size: 12, Bold: 0, NameFarEast: "宋体", NameAscii: "宋体" } });
+    const row = f.opts.plan.paragraphs[0];
+    row.style_id = "DCT-AttachmentMark";
+    row.style_name = name;
+    row.format = {};
+    row.runs = [
+      [0, 3, "黑体"], [3, 5, "Times New Roman"],
+    ].map(([start, end, family]) => ({
+      start_utf16: start, end_utf16: end, text_sha256: hash(label.slice(start, end)),
+      font: { NameFarEast: family, NameAscii: family, Size: 16 },
+    }));
+    for (const font of f.fonts.values()) font.NameAscii = "宋体";
+    f.opts.plan.sections = [];
+    f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+    const h = phaseHarness(f, quiet);
+    assert.equal((await h.run()).applied, true);
+    assert.deepEqual([...f.fonts.values()].map(x => x.NameAscii),
+      ["黑体", "黑体", "黑体", "Times New Roman", "Times New Roman"]);
+    assert.deepEqual([...f.fonts.values()].map(x => x.Size), [16, 16, 16, 16, 16]);
+    assert.equal(f.model.texts[0], label);
+    assert.equal(f.model.callCount, 0);
+  }
+});
+
+
+test("a proven terminal section marker stays outside every write and requires page readback", async () => {
+  for (const scenario of ["supported", "unexpected-break", "different-text", "missing-verification"]) {
+    const f = fixture(["2026年1月1日"]), p = f.doc.Paragraphs.Item(1), original = p.Range;
+    const marker = scenario === "unexpected-break" ? "\r" : "\f";
+    const before = scenario === "different-text" ? "0" + original.Text.slice(1, -1) : original.Text.slice(0, -1);
+    Object.defineProperty(p, "Range", { get: () => ({ ...original, Text: before + marker }) });
+    f.opts.plan.sections = [];
+    f.opts.plan.preserve_section_layout = true;
+    f.opts.plan.paragraphs[0].terminal_section_break = true;
+    let readbacks = 0;
+    const verifyStructure = scenario === "missing-verification" ? undefined : () => { readbacks++; return true; };
+    f.doc.Undo = () => { throw new Error("unexpected undo"); };
+    f.doc.Application = { UndoRecord: { IsRecordingCustomRecord: false,
+      StartCustomRecord() { this.IsRecordingCustomRecord = true; },
+      EndCustomRecord() { this.IsRecordingCustomRecord = false; },
+    } };
+    if (scenario !== "supported") {
+      await assert.rejects(apply({ ...f.opts, verifyStructure, saveToDisk: false }),
+        /WPS_NATIVE_(PARAGRAPH_CHANGED|PLAN_SECTION_STRUCTURE_UNSUPPORTED)/);
+      assert.deepEqual(f.events, []);
+      continue;
+    }
+    const range = f.doc.Range.bind(f.doc);
+    f.doc.Range = (start, end) => {
+      assert.ok(end <= before.length, "section marker must not be formatted");
+      return range(start, end);
+    };
+    const result = await apply({ ...f.opts, verifyStructure, saveToDisk: false });
+    assert.equal(result.applied, true);
+    assert.equal(readbacks, 1);
+    assert.equal(p.Range.Text, before + "\f");
+    assert.equal(f.model.callCount, 0);
+  }
+});
+
+
+for (const key of ["preserve_section_layout", "preserve_body_objects"]) test(key + " requires readback even without a terminal marker", async () => {
+  const cases = ["verified", "no-readback"];
+  if (key === "preserve_section_layout") cases.push("section-write");
+  for (const scenario of cases) {
+    const f = fixture(["Existing protected content"]);
+    if (scenario !== "section-write") f.opts.plan.sections = [];
+    f.opts.plan[key] = true;
+    let readbacks = 0;
+    const verifyStructure = scenario === "no-readback" ? undefined : () => { readbacks++; return true; };
+    f.doc.Undo = () => { throw new Error("unexpected undo"); };
+    f.doc.Application = { UndoRecord: { IsRecordingCustomRecord: false,
+      StartCustomRecord() { this.IsRecordingCustomRecord = true; },
+      EndCustomRecord() { this.IsRecordingCustomRecord = false; },
+    } };
+    if (scenario !== "verified") {
+      await assert.rejects(apply({ ...f.opts, verifyStructure, saveToDisk: false }),
+        /WPS_NATIVE_(PLAN_INVALID|PLAN_SECTION_STRUCTURE_UNSUPPORTED)/);
+      assert.deepEqual(f.events, []);
+      continue;
+    }
+    const result = await apply({ ...f.opts, verifyStructure, saveToDisk: false });
+    assert.equal(result.applied, true);
+    assert.equal(readbacks, 1);
+    assert.equal(f.model.callCount, 0);
+  }
+});
+
+
+test("preserve-layout avoids materializing virtual HeaderFooter.Range and repairs inherited alignment before readback", async () => {
+  const f = fixture(["标题一"]);
+  f.opts.plan.sections = [];
+  f.opts.plan.preserve_section_layout = true;
+  f.opts.plan.styles = [
+    { style_id: "Heading1", name: "heading 1", source_exists: true, based_on: null,
+      format: { Alignment: 0 }, font: {}, gallery: {} },
+    { style_id: "Normal", name: "Normal", source_exists: true, based_on: null,
+      format: { Alignment: 3 }, font: {}, gallery: {} },
+  ];
+  const heading = f.styles.get(-2), normal = f.styles.get(-1);
+  let explicit;
+  Object.defineProperty(heading.ParagraphFormat, "Alignment", {
+    get() { return explicit ?? normal.ParagraphFormat.Alignment; },
+    set(value) { explicit = value; },
+  });
+  Object.defineProperty(f.doc.Sections.Item(1).Headers.Item(1), "Range", {
+    get() { throw Error("materializing a virtual header mutates the document"); },
+  });
+  f.doc.Application = { UndoRecord: { IsRecordingCustomRecord: false,
+    StartCustomRecord() { this.IsRecordingCustomRecord = true; },
+    EndCustomRecord() { this.IsRecordingCustomRecord = false; },
+  } };
+  f.doc.Undo = () => { throw Error("unexpected undo"); };
+  let verified = 0;
+  await apply({ ...f.opts, verifyStructure() { verified++; return true; }, saveToDisk: false });
+  assert.equal(heading.ParagraphFormat.Alignment, 0);
+  assert.equal(normal.ParagraphFormat.Alignment, 3);
+  assert.equal(verified, 1);
+  assert.equal(f.model.callCount, 0);
+});
+
+test("late shared alignment reset settles only planned paragraph alignment within Undo", async () => {
+  const f = fixture(["Writable body paragraph", "Untargeted text"]);
+  const row = f.opts.plan.paragraphs[0], normal = f.styles.get(-1);
+  const format = f.doc.Paragraphs.Item(1).Range.ParagraphFormat;
+  let localAlignment, writesInsideUndo = 0;
+  Object.defineProperty(format, "Alignment", {
+    enumerable: true,
+    get() { return localAlignment ?? normal.ParagraphFormat.Alignment; },
+    set(value) {
+      assert.equal(f.doc.Application.UndoRecord.IsRecordingCustomRecord, true);
+      localAlignment = value; writesInsideUndo++;
+    },
+  });
+  row.format = { Alignment: 3 };
+  row.runs[0].font = {};
+  Object.assign(f.opts.plan, { paragraphs: [row], sections: [], preserve_section_layout: true,
+    styles: [{ style_id: "Normal", name: "Normal", source_exists: true, based_on: null,
+      format: { Alignment: 0 }, font: {}, gallery: {} }],
+    document_revision: hash(f.doc.WordOpenXML),
+  });
+  f.afterSet((tag,key) => {
+    if (tag === "p0" && key === "Style") normal.ParagraphFormat.Alignment = 3;
+  });
+  const untreated = f.doc.Paragraphs.Item(2).Range.ParagraphFormat;
+  const untouched = { ...untreated };
+  const baselineText = f.doc.Content.Text;
+  f.opts.verifyStructure = () => true;
+  const result = await phaseHarness(f,true).run();
+  assert.equal(result.applied,true);
+  assert.equal(normal.ParagraphFormat.Alignment,0);
+  assert.equal(format.Alignment,3);
+  assert.equal(writesInsideUndo,1);
+  assert.deepEqual(untreated,untouched);
+  assert.equal(f.doc.Content.Text,baselineText);
+  assert.equal(f.model.callCount,0);
+});
+
+test("source layout guard relies on XML when generic WordWrap is unavailable", async () => {
+  for (const scenario of ["keep", "native-getter", "failed-readback", "invalid-plan"]) {
+    const f = fixture(["甲乙"]);
+    const row = f.opts.plan.paragraphs[0];
+    f.opts.plan.sections = [];
+    row.style_id = "Normal";
+    row.style_name = "Normal";
+    row.runs[0].font = {};
+    row.format = { Alignment: 1 };
+    const format = f.doc.Paragraphs.Item(1).Range.ParagraphFormat;
+    if (scenario === "native-getter") {
+      format.WordWrap = false;
+      f.opts.plan.document_revision = hash(f.doc.WordOpenXML);
+      f.events.length = 0;
+    }
+    f.doc.Application = { UndoRecord: { IsRecordingCustomRecord: false,
+      StartCustomRecord() { this.IsRecordingCustomRecord = true; },
+      EndCustomRecord() { this.IsRecordingCustomRecord = false; },
+    } };
+    f.doc.Undo = count => { assert.equal(count, 1); format.Alignment = 0; return true; };
+    if (scenario !== "invalid-plan") row.verify_source_layout = true;
+    // This stub exposes no WordWrap getter. Do not fabricate a value.
+    row.format.WordWrap = true;
+    let reads = 0;
+    const success = scenario === "keep" || scenario === "native-getter";
+    const verifyStructure = () => { reads++; return success; };
+    if (success) {
+      const result = await apply({ ...f.opts, verifyStructure, saveToDisk:false });
+      assert.equal(result.applied, true);
+      assert.equal(reads, 1);
+    } else {
+      await assert.rejects(apply({ ...f.opts, verifyStructure, saveToDisk:false }),
+        e => e.message === (scenario === "invalid-plan" ? "WPS_NATIVE_PLAN_INVALID" : "WPS_NATIVE_PRESERVATION_MISMATCH"));
+    }
+    assert.equal(f.events.includes("p0.WordWrap"), scenario === "native-getter");
+    if (scenario === "native-getter") assert.equal(format.WordWrap, true);
+    assert.equal(f.model.saved, false);
+  }
+});
+
+// Isolated document/DOM test doubles exercise the common native writer only.
+{
+
+  const W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  const W14 = "http://schemas.microsoft.com/office/word/2010/wordml";
+  const P = "http://schemas.microsoft.com/office/2006/xmlPackage";
+  const hash = (s) => createHash("sha256").update(s).digest("hex");
+
+  const attr = (namespaceURI, localName, value) => ({ namespaceURI, localName, value });
+  class E {
+    nodeType = 1;
+    constructor(namespaceURI, localName, childNodes = [], attributes = []) {
+      Object.assign(this, { namespaceURI, localName, childNodes, attributes });
+    }
+    removeChild(node) {
+      const index = this.childNodes.indexOf(node);
+      if (index < 0) throw new Error("wrong node");
+      this.childNodes.splice(index, 1);
+    }
+    getAttributeNS(ns, name) {
+      return this.attributes.find(a => a.namespaceURI === ns && a.localName === name)?.value ?? null;
+    }
+  }
+  class SnapshotReader {
+    parseFromString(s) {
+      const tableStart = s.indexOf("<pkg:part");
+      const m = JSON.parse(tableStart === -1 ? s : s.slice(0, tableStart));
+      const tableShape = tableStart === -1 ? [] : [new E(W, "tbl", [{ nodeType: 3, nodeValue: s.slice(tableStart) }])];
+      return { documentElement: new E(P, "package", [
+        new E(P, "part", [new E(P, "xmlData", [new E(W, "document", [new E(W, "body", [...m.pars.map(
+          ({ id, text, style, format, font, numbering, cleared }) => new E(W, "p", [
+            new E(W, "pPr", [new E(W, "jc", [{ nodeType: 3, nodeValue: JSON.stringify([style, format]) }]),
+              ...(numbering ? [new E(W, "numPr", [{nodeType:3,nodeValue:JSON.stringify(numbering)}])] : []),
+              ...(cleared ? [new E(W, "numPr", [
+                ...(cleared.level === null ? [] : [new E(W, "ilvl", [], [attr(W,"val",cleared.level)])]),
+                new E(W, "numId", [], [attr(W,"val",cleared.id)]),
+                ...(cleared.extra ? [new E(W, "numberingChange")] : []),
+              ])] : [])]),
+            new E(W, "r", [new E(W, "rPr", [{nodeType:3,nodeValue:JSON.stringify(font)}]),
+              ...text.split(/(\t)/).map(s => s === "\t" ? new E(W, "tab") : new E(W, "t", [{nodeType:3,nodeValue:s}]))]),
+          ], [attr(W14, "paraId", id)]),
+        ), ...tableShape])])])], [attr(P, "name", "/word/document.xml")]),
+      ]) };
+    }
+  }
+  const window = {};
+  vm.runInNewContext(source, { window, DOMParser: SnapshotReader });
+  const { apply } = window.DocxToolNativeFormatter;
+  const coll = (arr = []) => ({ get Count() { return arr.length; }, Item(i) { return arr[i - 1]; } });
+
+  function fixture(mode = "whole", graphics = false) {
+    const original = ["Lead 📚", "", "Short title 2", "", "Follow e\u0301", "", "End"];
+    const list = original.map((text, i) => ({
+      id: (i + 1).toString(16).padStart(8, "0"), text, style: "Normal", format: {Alignment: 0}, font: {Bold: 0},
+    }));
+    const pc = (i) => list.slice(0, i).reduce((n, a) => n + a.text.length + 1, 0);
+    const content = () => list.map(a => a.text + "\r").join("");
+    const events = [];
+    let undo, opened = false;
+    const normal = { NameLocal: "Normal", BuiltIn: -1, Font:{Bold:0} };
+    const heading = { NameLocal: "Heading 2", BuiltIn: -1, Font:{Bold:0} };
+    const style = { Add(){ throw new Error("Not reached"); }, Item(k) { return [-3, "Heading 2"].includes(k) ? heading : normal; } };
+    const ranges = {
+      Tables: coll(), Fields: coll(), Bookmarks: coll(), InlineShapes: coll(), Comments: coll(),
+      ContentControls: coll(), Revisions: coll(), ListFormat: {ListType: 0},
+    };
+    const doc = {
+      FullName: "D:\\scratch\\title-tests.docx", ReadOnly: false, ProtectionType: -1, TrackRevisions: 0, Saved: false,
+      get WordOpenXML() { return JSON.stringify({ pars: list, other: this.userEdit || "" }) + (this.tableXml?.(list) || ""); },
+      get Content() { return { Start: 0, End: content().length, Text: content(), StoryType: 1 }; },
+      Styles: style,
+      Sections: coll([{ Headers: coll(), Footers: coll() }]),
+      ...Object.fromEntries(["Tables", "Comments","Footnotes","Endnotes","Fields","Bookmarks","Hyperlinks","InlineShapes","Shapes"].map(k=>[k,coll()])),
+      Paragraphs: {
+        get Count() { return list.length; },
+        Item(i) {
+          const a = list[i-1];
+          return { get Range() {
+            return { ...doc.Range(pc(i-1), pc(i)), ParagraphFormat: a.format };
+          }, get Style() { return a.style==="Normal" ? normal : heading; },
+          set Style(next) { a.style=next.NameLocal; events.push(["style", a.id, next.NameLocal]); } };
+        },
+      },
+      Range(Start, End) {
+        const p = list.findIndex((a,i) => pc(i) <= Start && Start < pc(i+1));
+        const a = list[p];
+        return { Start, End, Text: content().slice(Start,End), StoryType:1, Font:a?.font, ...ranges,
+          Delete() {
+            assert.ok(opened);
+            events.push(["delete",a.id]);
+            list.splice(p,1);
+            if (doc.badDelete) list[p].format.Alignment = 2;
+            return 0;
+          },
+        };
+      },
+      Application: {ScreenUpdating: true, ScreenRefresh() {}, UndoRecord: {
+        get IsRecordingCustomRecord() { return opened; },
+        get CustomRecordLevel() { return opened ? 1 : 0; },
+        CustomRecordName: "",
+        StartCustomRecord(name) {
+          undo = {list: list.slice(), copy: structuredClone(list)};
+          opened=true; this.CustomRecordName=name; events.push(["undo_start"]);
+        },
+        EndCustomRecord() { opened=false; events.push(["undo_end"]); },
+      }},
+      Undo(count) {
+        assert.equal(count,1); assert.ok(!opened);
+        list.splice(0,list.length,...undo.list);
+        for (let i=0;i<list.length;i++) {
+          list[i].style=undo.copy[i].style;
+          list[i].text=undo.copy[i].text;
+          list[i].numbering=undo.copy[i].numbering;
+          list[i].cleared=undo.copy[i].cleared;
+          Object.assign(list[i].format,undo.copy[i].format);
+          Object.assign(list[i].font,undo.copy[i].font);
+        }
+        events.push(["undo"]); return true;
+      },
+      Save() { assert.fail("native live-only layout may not call Save"); },
+    };
+    if (graphics) {
+      doc.Shapes=coll([{Type:3,get Anchor() { const i=list.findIndex(x=>x.id==="00000005");return doc.Range(pc(i),pc(i)+1); }}]);
+    }
+    const row=(i)=>({ source_index:i,output_index:i,host_paragraph_index:i,range_start:pc(i),range_end:pc(i+1),
+      text_length_utf16:list[i].text.length,text_sha256:hash(list[i].text),style_id:"Heading2",style_name:"Heading 2",
+      format:{Alignment:1},runs:[{start_utf16:0,end_utf16:list[i].text.length,text_sha256:hash(list[i].text),font:{Bold:true}}],
+    });
+    const edit=(i,side)=>({source_index:i,host_index:i,start:pc(i),end:pc(i+1),para_id:list[i].id,title_index:2,side});
+    const plan={kind:"wps_native_format_plan",schema_version:1,document_identity:hash(doc.FullName),
+      document_revision:hash(doc.WordOpenXML), host_generation:1, scope_mode:mode, styles:[], sections:[], paragraphs:[row(2)],
+      title_blank_deletions:mode==="whole"?[edit(3,"after"),edit(1,"before")]:[edit(1,"before")]};
+    const opts={document:doc, plan, hashText:hash, assertCurrent:()=>true, saveToDisk:false,
+      verifyStructure:({wordOpenXml})=>wordOpenXml===doc.WordOpenXML};
+    return {list,doc,plan,opts,events,original,pc,row,run:()=>apply(opts)};
+  }
+
+  function numberedFixture(animated, withBlanks = true) {
+    const f = fixture("selected"), {doc,list,plan,opts,pc,row,events} = f;
+    list[0].numbering = { label:"(A)", level:1, trailing:2, group:"outside" };
+    list[4].numbering = { label:"7.", level:1, trailing:0, group:"selected" };
+    list[5].text = "i) typed e\u0301 🧑‍💻";
+    list[5].numbering = { label:"7.i)", level:2, trailing:1, group:"selected" };
+    if (!withBlanks) delete plan.title_blank_deletions;
+    plan.paragraphs.push(row(4),row(5));
+    const old = doc.Range;
+    doc.Range = (start,end) => {
+      const r = old(start,end), index = list.findIndex((_,i) => pc(i)<=start && start<pc(i+1));
+      const a=list[index], num=a?.numbering;
+      if (!num) return r;
+      const members = list.filter(b => b.numbering?.group===num.group);
+      const within = list.filter((_,i) => start<=pc(i) && pc(i+1)<=end);
+      r.Paragraphs = coll(within);
+      r.ListFormat = {
+        ListType:4, ListString:num.label, ListLevelNumber:num.level,
+        ListTemplate:{ ListLevels:coll([{TrailingCharacter:num.trailing},{TrailingCharacter:num.trailing}]) },
+        List:{ ListParagraphs:coll(members.map(b=>({Range:{Start:pc(list.indexOf(b))}}))) },
+        ConvertNumbersToText(type) {
+          assert.equal(type,1); assert.equal(doc.Application.UndoRecord.CustomRecordLevel,1);
+          events.push(["convert",a.id]);
+          for (const b of within) {
+            b.text = (doc.badLabel ? "?" : b.numbering.label) + b.text;
+            if (doc.zeroNumbering) {
+              b.cleared = {
+                id: doc.zeroNumbering === "active" ? "21" : "0",
+                level: doc.zeroNumbering === "without_level" ? null :
+                  String(doc.zeroNumbering === "wrong_level" ? 8 : b.numbering.level - 1),
+                extra: doc.zeroNumbering === "extra",
+              };
+            }
+            delete b.numbering;
+          }
+          if (doc.corruptOutside) list[0].numbering.label = "X";
+          if (doc.corruptRich) a.font.Bold = -1;
+        },
+      };
+      if (doc.protected && index===5) r.Bookmarks=coll([{}]);
+      return r;
+    };
+    const real = doc.Range;
+    doc.Range = (start,end) => {
+      const r = real(start,end);
+      if (start===end) r.InsertBefore = text => {
+        assert.equal(doc.Application.UndoRecord.CustomRecordLevel,1);
+        const i=list.findIndex((_,j)=>pc(j)<=start && start<pc(j+1)), at=start-pc(i);
+        events.push(["separator",text]);
+        list[i].text=list[i].text.slice(0,at)+text+list[i].text.slice(at);
+      };
+      return r;
+    };
+    const entries=[4,5].map(i=>{
+      const {label,level,trailing}=list[i].numbering, separator=["\t"," ",""][trailing];
+      const prefix=label+separator;
+      return {source_index:i,host_index:i,start:pc(i),end:pc(i+1),list_type:4,level,label,separator,
+        prefix_runs:[{length:prefix.length,text_sha256:hash(prefix),font:{Bold:true}}],
+        projected_sha256:hash(prefix+list[i].text)};
+    });
+    plan.numbering={groups:[entries],held:[0]};
+    plan.document_revision=hash(doc.WordOpenXML);
+    if (animated) {
+      window.setTimeout=setTimeout;
+      Object.assign(opts,{refreshParagraphs:true,boundSnapshotXml:doc.WordOpenXML,
+        animation:{isCancelled:()=>!!doc.stop},snapshotAccess:{editGuard:{changed:false,writing:false},readSnapshot:()=>doc.WordOpenXML}});
+    }
+    return f;
+  }
+
+  test("numbering rebind accepts redundant inherited row margin serialization only; real border drift undoes", async () => {
+    for (const corruptBorder of [false, true]) {
+      const f=numberedFixture(false, false);
+      const margins="<w:tblCellMar>"+["top","left","bottom","right"].map((edge,i) =>
+        '<w:'+edge+' w:w="'+[0,108,0,108][i]+'" w:type="dxa"/>').join("")+"</w:tblCellMar>";
+      f.doc.tableXml = list => {
+        const before = !!list[4].numbering;
+        return '<pkg:part pkg:name="/word/document.xml"><pkg:xmlData><w:document xmlns:w="'+W+
+          '"><w:body><w:tbl><w:tblPr>'+margins+'</w:tblPr><w:tr><w:tblPrEx><w:tblBorders>'+
+          '<w:top w:val="'+(!before && corruptBorder ? "double" : "single")+'"/></w:tblBorders>'+
+          (before ? margins : "")+'</w:tblPrEx><w:tc/></w:tr></w:tbl></w:body></w:document></pkg:xmlData></pkg:part>';
+      };
+      const original = f.doc.WordOpenXML;
+      f.plan.document_revision = hash(original);
+      if (corruptBorder) {
+        await assert.rejects(f.run(), /WPS_NATIVE_PRESERVATION_MISMATCH/);
+        assert.equal(f.doc.WordOpenXML, original);
+        assert.equal(f.events.filter(([e])=>e==="undo").length, 1);
+      } else {
+        const result = await f.run();
+        assert.equal(result.applied, true);
+        assert.equal(f.events.filter(([e])=>e==="convert").length, 1);
+        assert.equal(f.events.filter(([e])=>e==="undo").length, 0);
+      }
+    }
+  });
+
+  test("numbering capture reuses only a stable list object in one read phase", () => {
+    const {captureNumbering} = window.DocxToolNativeFormatter;
+    const n = 100, points = Array.from({length:n}, (_, i) => i * 10);
+    let memberReads = 0;
+    const list = { ListParagraphs: { Count:n, Item(i) { memberReads++; return {Range:{Start:points[i-1]}}; } } };
+    const range = i => ({Start:points[i],
+      ListFormat:{ListType:3, ListLevelNumber:1, ListString:String(i+1)+".", List:list,
+        ListTemplate:{ListLevels:coll([{TrailingCharacter:2}])}, ConvertNumbersToText(){}},
+      ...Object.fromEntries(["Tables","Fields","Bookmarks","InlineShapes","Comments","ContentControls","Revisions"]
+        .map(k=>[k,{Count:0}]))});
+    const session = {memberships:new Map(), unavailable:false};
+    for (let i=0;i<n;i++) {
+      const witness = captureNumbering(range(i),session);
+      assert.equal(witness.label,String(i+1)+".");
+      assert.equal(witness.member_starts.length,n);
+    }
+    assert.equal(memberReads,n);
+    assert.equal(session.unavailable,false);
+    captureNumbering(range(0),{memberships:new Map(),unavailable:false});
+    assert.equal(memberReads,2*n); // New snapshot must prove membership again.
+    assert.equal(captureNumbering({ListFormat:{get ListType(){throw Error("unavailable");}}},session),undefined);
+    assert.equal(session.unavailable,true);
+  });
+
+  test("live group and blanks share a single Undo, exact UTF-16 text and outside list in both modes",async()=>{
+    for (const animated of [true,false]) for (const blanks of [true,false]) {
+      const f=numberedFixture(animated,blanks), before=f.doc.WordOpenXML;
+      const source=f.list.map(a=>a.text);
+      const read=window.DocxToolNativeFormatter.captureNumbering(f.doc.Paragraphs.Item(5).Range);
+      assert.deepEqual([...read.member_starts],[f.pc(4),f.pc(5)]);
+      assert.equal(read.label,"7.");
+      const result=await f.run();
+      assert.ok(result.applied); assert.equal(result.saved,false);
+      assert.equal(f.doc.Saved,false);
+      assert.deepEqual(f.list.map(a=>a.text),source.map((s,i)=>i===4?"7.\t"+s:i===5?"7.i) "+s:s)
+        .filter((s,i)=>!blanks || i!==1));
+      assert.equal(f.list[0].numbering.label,"(A)");
+      assert.deepEqual(f.events.filter(e=>e[0]==="separator").map(e=>e[1]),[" ","\t"]);
+      assert.deepEqual(f.events.filter(e=>e[0].startsWith("undo")).map(e=>e[0]),["undo_start","undo_end"]);
+      f.doc.Undo(1);
+      assert.equal(f.doc.WordOpenXML,before);
+    }
+  });
+
+  test("WPS inert numId zero after conversion neither cuts text nor grants list ownership", async () => {
+    for (const mode of ["without_level", "matching_level", "active", "wrong_level", "extra"]) {
+      const f = numberedFixture(false,false), before = f.doc.WordOpenXML;
+      f.doc.zeroNumbering = mode;
+      if (mode === "without_level" || mode === "matching_level") {
+        assert.equal((await f.run()).applied, true);
+        assert.equal(f.list[4].cleared.id, "0");
+        assert.equal(f.list[4].text, "7.\tFollow e\u0301");
+        f.doc.Undo(1);
+      } else {
+        await assert.rejects(f.run(), e => e.message === "WPS_NATIVE_PRESERVATION_MISMATCH" &&
+          e.nativeEvidence?.property_action === "verify_list_suffix" &&
+          e.nativeEvidence?.binding_status === "after_conversion" &&
+          e.nativeEvidence?.failure_reason === "numbering_not_cleared" &&
+          e.nativeEvidence?.host_paragraph_index === 4);
+      }
+      assert.equal(f.doc.WordOpenXML,before);
+    }
+  });
+
+  test("partial, protected, changed group and invalid prefix receipt never start a record",async()=>{
+    for (const change of [f=>f.plan.numbering.groups[0].pop(),f=>{f.doc.protected=true;},
+      f=>{f.plan.numbering.groups[0][1].projected_sha256=hash("different");},
+      f=>{f.plan.numbering.groups[0][0].level=2;}]) {
+      const f=numberedFixture(false);
+      change(f);
+      await assert.rejects(f.run());
+      assert.deepEqual(f.events,[]);
+    }
+  });
+
+  test("list damage, failed final receipt and cancellation undo only owned changes",async()=>{
+    for (const issue of ["badLabel","corruptOutside","corruptRich","cancel","receipt"]) {
+      const f=numberedFixture(true),before=f.doc.WordOpenXML;
+      if (issue==="cancel") f.opts.assertCurrent=({phase})=>{if(phase==="after_title_blank_rebind")f.doc.stop=true;return true;};
+      else if(issue==="receipt") f.opts.verifyStructure=()=>false;
+      else f.doc[issue]=true;
+      await assert.rejects(f.run(),e=>e.rolledBack===true);
+      assert.deepEqual(f.events.filter(e=>e[0]==="undo"),[["undo"]]);
+      assert.equal(f.doc.WordOpenXML,before);
+    }
+    const f=numberedFixture(true);
+    f.opts.assertCurrent=({phase})=>!["after_title_blank_rebind","before_rollback"].includes(phase);
+    await assert.rejects(f.run(),e=>e.recoveryRequired===true);
+    assert.equal(f.events.some(e=>e[0]==="undo"),false);
+  });
+
+  test("short title whole/specified pages use exact offsets, preserve shapes and ordinary blank, and undo one", async () => {
+    for (const mode of ["whole", "selected"]) {
+      const f=fixture(mode,true), before=f.doc.WordOpenXML;
+      const result=await f.run();
+      assert.equal(result.applied,true); assert.equal(result.saved,false);
+      assert.deepEqual(f.list.map(p=>p.id), mode==="whole"?
+        ["00000001","00000003","00000005","00000006","00000007"]:
+        ["00000001","00000003","00000004","00000005","00000006","00000007"]);
+      assert.equal(f.list[1].format.Alignment,1); assert.equal(f.list[1].font.Bold,true);
+      assert.equal(f.events.filter(x=>x[0]==="undo_start").length,1);
+      assert.equal(f.events.filter(x=>x[0]==="undo_end").length,1);
+      assert.equal(f.doc.Undo(1),true);assert.equal(f.doc.WordOpenXML,before);
+    }
+  });
+
+  test("short title: unexpected layout changes on deletion roll back before any setter", async () => {
+    const f=fixture(); const before=f.doc.WordOpenXML;
+    f.doc.badDelete=true;
+    await assert.rejects(f.run(),(e)=>e.rolledBack===true && e.message==="WPS_NATIVE_PRESERVATION_MISMATCH");
+    assert.equal(f.doc.WordOpenXML,before);
+    assert.ok(f.events.some(e=>e[0]==="undo"));
+    assert.ok(!f.events.some(e=>e[0]==="style"));
+  });
+
+  test("short title: invalid ID and protected overlap do not open an undo record", async () => {
+    for (const corrupt of [
+      f=>{f.plan.title_blank_deletions[0].para_id="0000000F";},
+      f=>{f.doc.Bookmarks=coll([{Name:"synthetic",Range:f.doc.Range(0,f.doc.Content.End)}]);},
+    ]) {
+      const f=fixture();
+      corrupt(f);
+      await assert.rejects(f.run());
+      assert.deepEqual(f.events,[]);
+    }
+  });
+
+
+  test("visible path cancellation at structural rebind restores the original single record", async () => {
+    const f=fixture(), before=f.doc.WordOpenXML;
+    window.setTimeout=setTimeout;
+    let stopped=false;
+    const editGuard={changed:false,writing:false};
+    Object.assign(f.opts, { refreshParagraphs:true, boundSnapshotXml:before,
+      animation:{isCancelled:()=>stopped}, snapshotAccess:{editGuard,readSnapshot:()=>f.doc.WordOpenXML},
+      assertCurrent:({phase})=>{
+        if (phase==="after_title_blank_rebind") {
+          assert.equal(editGuard.writing,false);
+          stopped=true;
+        }
+        return true;
+      }
+    });
+    await assert.rejects(f.run(),(e)=>e.rolledBack===true && e.message==="WPS_NATIVE_FORMAT_CANCELLED");
+    assert.equal(f.doc.WordOpenXML,before);
+    assert.equal(f.events.filter(e=>e[0]==="undo").length,1);
+  });
+
+  test("possible user edit during structural rebind is not undone", async () => {
+    const f=fixture(), before=f.doc.WordOpenXML;
+    window.setTimeout=setTimeout;
+    const editGuard={changed:false,writing:false};
+    Object.assign(f.opts, { refreshParagraphs:true,boundSnapshotXml:before,
+      animation:{isCancelled:()=>false},snapshotAccess:{editGuard,readSnapshot:()=>f.doc.WordOpenXML},
+      assertCurrent:({phase})=>{
+        if (phase==="after_title_blank_rebind") {
+          assert.equal(editGuard.writing,false);
+          editGuard.changed=true;
+          f.doc.userEdit="Unowned edit";
+        }
+        return true;
+      }
+    });
+    await assert.rejects(f.run(),(e)=>e.recoveryRequired===true && e.nativeEvidence.ownership_lost===true);
+    assert.equal(f.doc.userEdit,"Unowned edit");
+    assert.equal(f.events.filter(e=>e[0]==="undo").length,0);
+  });
+
+}
+
+// Synchronous Writer format evidence. The DOM fixture is not a real WPS proof.
+// The parser is a deterministic fake; no real WPS/XML serialization claim.
+function directFixtureDom() {
+  const wp="http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  const pkg="http://schemas.microsoft.com/office/2006/xmlPackage";
+  const element=(namespaceURI,localName,children,attrName,attrValue)=>{
+    const attrs=typeof attrName==="object" ? attrName : attrName ? {[attrName]:attrValue} : {};
+    return {
+      nodeType:1,namespaceURI,localName,childNodes:children,
+      attributes:Object.entries(attrs).map(([localName,value])=>({namespaceURI,localName,value})),
+      getAttributeNS:(uri,key)=>uri===namespaceURI && Object.hasOwn(attrs,key) ? attrs[key] : null,
+    };
+  };
+  const w=(...args)=>element(wp,...args), p=(...args)=>element(pkg,...args);
+  return class {
+    parseFromString(xml) {
+      const {rows}=JSON.parse(xml);
+      const paragraphs=rows.map((row)=>
+        w("p",row.map(([letter,size,rgb,underline,slots])=>
+          w("r",[w("rPr",[w("sz",[],"val",String(size*2)), ...(rgb ? [w("color",[],rgb)] : []),
+            ...(underline ? [w("u",[],underline)] : []), ...(slots ? [w("rFonts",[],slots)] : [])]),
+            {...w("t",[{nodeType:3,nodeValue:letter}]),textContent:letter}]))));
+      return {documentElement:p("package",[
+        p("part",[p("xmlData",[w("document",[w("body",paragraphs)])])],"name","/word/document.xml"),
+        p("part",[p("xmlData",[w("styles",[])])],"name","/word/styles.xml")])};
+    }
+  };
+}
+
+function fontReadbackScenario(state="all_proven") {
+  const f=asyncFixture({ texts:["甲乙","丙丁"], parser:directFixtureDom() });
+  const notes=[], readCounts={ before:0, after:0 };
+  let afterRecord=false, finalGets=0;
+  const old=f.doc.Range;
+  f.doc.Range=(...args)=>{
+    const target=old(...args);
+    const font=new Proxy(target.Font,{
+      get(value,key){
+        if(key==="Size")readCounts[afterRecord?"after":"before"]++;
+        return value[key];
+      },
+    });
+    // Range.Font is a nonconfigurable fixture property. Keep its other own
+    // values on a small wrapper instead of replacing that descriptor.
+    return {...target, Font:font};
+  };
+  const docXml=()=>{
+    const rows=f.model.texts.map((text,i)=>
+      Array.from(text).map((letter,index)=>[letter,f.getSizes(i)[index]]));
+    const changed=afterRecord&&++finalGets>=3&&state==="late_revision";
+    return JSON.stringify({rows,revision:changed?"external":"bound"});
+  };
+  Object.defineProperty(f.doc,"WordOpenXML",{get:docXml});
+  f.opts.plan.document_revision=hash(f.doc.WordOpenXML);
+  f.opts.plan.scope_mode="whole";
+  f.opts.refreshParagraphs=false;
+  f.opts.batchFontReadback=true;
+  f.opts.onCheckpoint=(event)=>notes.push(event);
+  const record=f.doc.Application.UndoRecord;
+  const close=record.EndCustomRecord;
+  record.EndCustomRecord=()=>{
+    close();
+    afterRecord=true;
+    if(state==="final_sheet_value_changed")f.direct.set(4,18);
+  };
+  return {...f,readCounts,notes};
+}
+
+test("readback candidate uses fresh direct XML at both stages, never duplicate planned-value getter", async()=>{
+  const f=fontReadbackScenario();
+  const initial=f.doc.WordOpenXML;
+  assert.equal((await f.run()).applied,true);
+  for(const name of ["write_readback_passed","live_readback_passed"]){
+    const checked=f.notes.find(x=>x.checkpoint===name);
+    assert.equal(checked.xml_readback_property_count,2);
+    assert.ok(checked.native_readback_property_count>0); // Untyped properties remain live.
+  }
+  assert.equal(f.readCounts.after,0);
+  assert.equal(f.model.callCount,0);
+  assert.ok(f.doc.Undo(1));
+  assert.equal(f.doc.WordOpenXML,initial);
+});
+
+test("readback candidate cannot use in-record sizes as post-record evidence", async()=>{
+  const f=fontReadbackScenario("final_sheet_value_changed");
+  const initial=f.doc.WordOpenXML;
+  await assert.rejects(f.run(),e=>e.message==="WPS_NATIVE_READBACK_MISMATCH"&&
+    e.nativeEvidence.property_name==="Size"&&e.rolledBack);
+  assert.ok(f.readCounts.after>0);
+  assert.equal(f.doc.WordOpenXML,initial);
+  assert.equal(f.model.callCount,0);
+});
+
+test("readback candidate treats a changed revision as ownership loss, never undo foreign state", async()=>{
+  const f=fontReadbackScenario("late_revision");
+  await assert.rejects(f.run(),e=>e.message==="WPS_NATIVE_RECOVERY_REQUIRED"&&e.recoveryRequired&&
+    e.nativeEvidence.property_action==="consume_live_font_readback"&&e.nativeEvidence.ownership_lost);
+  assert.equal(f.events.filter(x=>x==="undo-ours").length,0);
+  assert.equal(f.model.callCount,0);
+});
+
+test("batch readback remains off without a trusted Writer option", async()=>{
+  const f=fontReadbackScenario();
+  delete f.opts.batchFontReadback;
+  assert.equal((await f.run()).applied,true);
+  assert.ok(f.readCounts.after>0);
+  assert.equal(f.notes.find(x=>x.checkpoint==="live_readback_passed").xml_readback_property_count,undefined);
+  assert.equal(f.model.callCount,0);
+});
+
+
+function nativeBiCandidateFixture({threshold=32, changedKey, mixedKey, wrongText=false, splitAt}={}) {
+  assert.equal(threshold,32);
+  const scope={window:{}};
+  const base='  const formatter = Object.freeze';
+  const injected=source.replace(base,
+    '  window.__biReadbackForTest=batchNativeBiReadback;\n'+base);
+  assert.notEqual(injected,source);
+  vm.runInNewContext(injected,scope,{filename:"candidate-native-bi-readback"});
+  const text="排".repeat(threshold);
+  const row={index:0,start:110,text};
+  const right={index:1,start:110+16,text:text.slice(16)};
+  const options=["BoldBi","ItalicBi"];
+  const ops=Array.from({length:threshold},(_,i)=>
+    options.map(key=>({key,value:!(changedKey===key && i===16),same:(a,b)=>a===b,
+      fontReadback:{row:splitAt && i>=splitAt ? right : row,start:110+i,end:111+i}}))).flat();
+  let selected=0,nativeReads=[];
+  const doc={Range(start,end) {
+    assert.equal(start,110);
+    assert.equal(end,110+threshold);
+    selected++;
+    const bag={Start:start,End:end,Text:wrongText ? text.slice(0,-1)+"版" : text};
+    for(const key of options)Object.defineProperty(bag,key,{
+      get(){nativeReads.push(key);return mixedKey===key ? 9999999 : true;}
+    });
+    return bag;
+  }};
+  return {ops,read:(allows=()=>true,selectedOps=ops)=>{
+    const proof=scope.window.__biReadbackForTest(doc,selectedOps,allows);
+    return {...proof,selected,nativeReads:[...nativeReads],acceptedKeys:[...proof.accepted].map(op=>op.key)};
+  }};
+}
+
+test("native Bi proof combines two measured continuous property groups and validates the exact text",()=>{
+  const positive=nativeBiCandidateFixture().read();
+  assert.equal(positive.selected,1);
+  assert.equal(positive.aggregateGetters,2);
+  assert.equal(positive.accepted.size,64);
+  const wrong=nativeBiCandidateFixture({wrongText:true}).read();
+  assert.equal(wrong.selected,1);
+  assert.equal(wrong.aggregateGetters,0);
+  assert.equal(wrong.accepted.size,0);
+});
+
+test("native Bi proof keeps mixed tail unresolved, without claiming the other property was mixed",()=>{
+  const mixed=nativeBiCandidateFixture({mixedKey:"BoldBi"}).read();
+  assert.equal(mixed.aggregateGetters,2);
+  assert.equal(mixed.accepted.size,32);
+  assert.ok(mixed.acceptedKeys.every(name=>name==="ItalicBi"));
+});
+
+test("native Bi proof does not bridge differing targets, rows, or styles and requires both sized groups",()=>{
+  const different=nativeBiCandidateFixture({changedKey:"BoldBi"}).read();
+  const split=nativeBiCandidateFixture({splitAt:16}).read();
+  const protectedRange=nativeBiCandidateFixture().read(()=>false);
+  const small=nativeBiCandidateFixture();
+  const below=small.read(()=>true,small.ops.slice(0,-2));
+  for(const skipped of [different,split,protectedRange,below]){
+    assert.equal(skipped.selected,0);
+    assert.equal(skipped.accepted.size,0);
+  }
+});
+
+function actualColorUnderlineCandidate({ tailChange, inherited = false, theme = false, explicitUnderlineColor = false, trusted = "12.1.0.29690" } = {}) {
+  const f=asyncFixture({texts:["\u7532\u4e59","\u4e19\u4e01"],parser:directFixtureDom()});
+  const colorAt=new Map(), underlineAt=new Map();
+  const targets={Color:0xab3412,Underline:1};
+  const all=[...f.fonts.keys()];
+  let afterRecord=false, baseline=null;
+  const afterReads=[],notes=[];
+  const old=f.doc.Range;
+  f.doc.Range=(start,end)=>{
+    const range=old(start,end);
+    const positions=all.filter(p=>p>=start&&p<end);
+    const font=new Proxy(range.Font,{
+      get(obj,key){
+        if(!Object.hasOwn(targets,key)) return obj[key];
+        if(afterRecord) afterReads.push(key);
+        const data=key==="Color"?colorAt:underlineAt;
+        const values=positions.map(pos=>data.get(pos)??0);
+        return values.length&&values.every(v=>v===values[0])?values[0]:9999999;
+      },
+      set(obj,key,value){
+        if(!Object.hasOwn(targets,key)) return Reflect.set(obj,key,value);
+        const data=key==="Color"?colorAt:underlineAt;
+        positions.forEach(pos=>data.set(pos,value));
+        return true;
+      }
+    });
+    return {...range,Font:font};
+  };
+  const hexColor=(bgr)=>{
+    const s=bgr.toString(16).padStart(6,"0");
+    return s.slice(4,6)+s.slice(2,4)+s.slice(0,2);
+  };
+  const wEnum={0:"none",1:"single",3:"double"};
+  Object.defineProperty(f.doc,"WordOpenXML",{get(){
+    let at=0;
+    return JSON.stringify({
+      rows:f.model.texts.map((row,i)=>Array.from(row,(c,j)=>{
+        const pos=all[at++];
+        return [c,f.getSizes(i)[j],inherited?null:{val:hexColor(colorAt.get(pos)??0),...(theme ? {themeColor:"accent1",themeTint:"33"} : {})},
+          {val:wEnum[underlineAt.get(pos)??0],...(explicitUnderlineColor ? {color:"1234AB"} : {})}];
+      })),
+    });
+  }});
+  const start=f.doc.Application.UndoRecord.StartCustomRecord;
+  const end=f.doc.Application.UndoRecord.EndCustomRecord;
+  f.doc.Application.UndoRecord.StartCustomRecord=(name)=>{
+    start(name);
+    baseline=[new Map(colorAt),new Map(underlineAt)];
+  };
+  f.doc.Application.UndoRecord.EndCustomRecord=()=>{
+    end();
+    afterRecord=true;
+    if(tailChange === "Color") colorAt.set(all.at(-1),0x1234ab);
+    if(tailChange === "Underline") underlineAt.set(all.at(-1),3);
+  };
+  const rollback=f.doc.Undo;
+  f.doc.Undo=count=>{
+    assert.ok(baseline);
+    const ok=rollback(count);
+    colorAt.clear(); underlineAt.clear();
+    for(const [k,v] of baseline[0]) colorAt.set(k,v);
+    for(const [k,v] of baseline[1]) underlineAt.set(k,v);
+    return ok;
+  };
+  f.opts.plan.document_revision=hash(f.doc.WordOpenXML);
+  f.opts.plan.scope_mode="whole";
+  f.opts.refreshParagraphs=false;
+  f.opts.batchFontReadback=true;
+  f.opts.trustedReadbackBuild=trusted;
+  f.opts.onCheckpoint=event=>notes.push(event);
+  for(const p of f.opts.plan.paragraphs) Object.assign(p.runs[0].font,targets);
+  return {...f,afterReads,notes};
+}
+
+test("RGB underline draft: both snapshots prove direct fields, then one owned Undo restores them",async()=>{
+  const f=actualColorUnderlineCandidate();
+  const original=f.doc.WordOpenXML;
+  assert.equal((await f.run()).applied,true);
+  assert.deepEqual(f.afterReads,[]);
+  for(const phase of ["write_readback_passed","live_readback_passed"]){
+    const proof=f.notes.find(e=>e.checkpoint===phase);
+    assert.equal(proof.xml_readback_property_count,6);
+    assert.equal(proof.xml_color_readback_property_count,2);
+    assert.equal(proof.xml_underline_readback_property_count,2);
+  }
+  assert.equal(f.model.callCount,0);
+  assert.ok(f.doc.Undo(1));
+  assert.equal(f.doc.WordOpenXML,original);
+});
+test("RGB underline draft: missing direct color remains native even if inherited matches",async()=>{
+  const f=actualColorUnderlineCandidate({inherited:true});
+  const original=f.doc.WordOpenXML;
+  assert.equal((await f.run()).applied,true);
+  assert.deepEqual(f.afterReads,["Color","Color"]);
+  assert.ok(f.doc.Undo(1));
+  assert.equal(f.doc.WordOpenXML,original);
+});
+for(const tailChange of ["Color","Underline"]) test("RGB underline draft: a changed final-only "+tailChange+" cannot reuse pre-End XML, and rolls back",async()=>{
+  const f=actualColorUnderlineCandidate({tailChange});
+  const original=f.doc.WordOpenXML;
+  await assert.rejects(f.run(),e=>e.message==="WPS_NATIVE_READBACK_MISMATCH"&&
+    e.nativeEvidence.property_name===tailChange&&e.rolledBack);
+  assert.ok(f.afterReads.includes(tailChange));
+  assert.equal(f.doc.WordOpenXML,original);
+  assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+  assert.equal(f.model.callCount,0);
+});
+
+test("direct color or underline theme metadata and other host builds keep existing WPS proof",async()=>{
+  for(const [opts, keys] of [
+    [{theme:true},["Color","Color"]],
+    [{explicitUnderlineColor:true},["Underline","Underline"]],
+    [{trusted: "12.1.0.00000"},["Color","Underline","Color","Underline"]],
+  ]){
+    const f=actualColorUnderlineCandidate(opts);
+    const original=f.doc.WordOpenXML;
+    assert.equal((await f.run()).applied,true);
+    assert.deepEqual(f.afterReads,keys);
+    assert.equal(f.model.callCount,0);
+    assert.ok(f.doc.Undo(1));
+    assert.equal(f.doc.WordOpenXML,original);
+  }
+});
+
+function literalSlotCandidate({ wrongTail, missingOther = false, theme = false, hint,
+  complexText = false, defaultPath = false, options = {
+    ApplyFarEastFontsToAscii:-1, ConvertHighAnsiToFarEast:1,
+  }, build = "12.1.0.29690" } = {}) {
+  const texts=complexText?["\u0627\u0628","\u4e19\u4e01"]:["\u7532\u4e59","\u4e19\u4e01"];
+  const f=asyncFixture({texts,parser:directFixtureDom()});
+  const slots={NameAscii:"ascii",NameFarEast:"eastAsia",NameOther:"hAnsi"};
+  const before={NameAscii:"Arial",NameFarEast:"Times New Roman",NameOther:"Courier New"};
+  const desired={NameAscii:"Calibri",NameFarEast:"Traditional",NameOther:"Consolas"};
+  const writes=new Map();
+  const locations=[...f.fonts.keys()];
+  const checkReads=[];
+  let phase="inside", recordFont;
+  const known=(p,k)=>writes.get(p)?.[k]??before[k];
+  const oldRange=f.doc.Range;
+  f.doc.Range=(start,end)=>{
+    const core=oldRange(start,end), positions=locations.filter(i=>i>=start&&i<end);
+    const font=new Proxy(core.Font,{
+      get(target,key){
+        if(!Object.hasOwn(slots,key)) return target[key];
+        if(phase==="after") checkReads.push(key);
+        const values=positions.map(p=>known(p,key));
+        return values.length&&values.every(v=>v===values[0]) ? values[0] : "";
+      },
+      set(target,key,value){
+        if(!Object.hasOwn(slots,key)) return Reflect.set(target,key,value);
+        for(const p of positions) writes.set(p,{...writes.get(p),[key]:value});
+        return true;
+      }
+    });
+    return {...core,Font:font};
+  };
+  Object.defineProperty(f.doc,"WordOpenXML",{get(){
+    let offset=0;
+    return JSON.stringify({rows:texts.map((str,i)=>Array.from(str,(ch,idx)=>{
+      const pos=locations[offset++];
+      const names=Object.fromEntries(Object.entries(slots).map(([key,xml])=>[xml,known(pos,key)]));
+      if(missingOther) delete names.hAnsi;
+      if(theme) names.asciiTheme="majorAscii";
+      if(hint) names.hint=hint;
+      return [ch,f.getSizes(i)[idx],null,null,names];
+    }))});
+  }});
+  f.doc.Application.Options=options;
+  const record=f.doc.Application.UndoRecord,start=record.StartCustomRecord,end=record.EndCustomRecord;
+  record.StartCustomRecord=(name)=>{start(name);recordFont=new Map(writes);};
+  record.EndCustomRecord=()=>{
+    end();
+    phase="after";
+    if(wrongTail){
+      const last=locations.at(-1);
+      writes.set(last,{...writes.get(last),[wrongTail]:before[wrongTail]});
+    }
+  };
+  const oldUndo=f.doc.Undo;
+  f.doc.Undo=(count)=>{
+    const ok=oldUndo(count);
+    writes.clear();
+    for(const [p,values] of recordFont) writes.set(p,values);
+    return ok;
+  };
+  const proofs=[];
+  f.opts.plan.scope_mode="whole";
+  f.opts.plan.document_revision=hash(f.doc.WordOpenXML);
+  for(const row of f.opts.plan.paragraphs) Object.assign(row.runs[0].font,desired);
+  f.opts.refreshParagraphs=false;
+  f.opts.batchFontReadback=!defaultPath;
+  f.opts.trustedReadbackBuild=build;
+  f.opts.onCheckpoint=(event)=>proofs.push(event);
+  return {...f,proofs,checkReads};
+}
+
+test("literal three font slots are independently proven in both live stages, without weakening one Undo",async()=>{
+  const f=literalSlotCandidate(), init=f.doc.WordOpenXML;
+  assert.equal((await f.run()).applied,true);
+  assert.deepEqual(f.checkReads,[]);
+  const stages=f.proofs.filter(p=>["write_readback_passed","live_readback_passed"].includes(p.checkpoint));
+  assert.equal(stages.length,2);
+  assert.ok(stages.every(p=>p.xml_font_slot_readback_property_count===6));
+  assert.equal(f.model.callCount,0);
+  assert.ok(f.doc.Undo(1));
+  assert.equal(f.doc.WordOpenXML,init);
+});
+
+test("unsupported literal slots skip WPS language option getters",async()=>{
+  let calls=0;
+  const f=literalSlotCandidate({hint:"eastAsia", options:{
+    get ApplyFarEastFontsToAscii(){calls++; return true;}, ConvertHighAnsiToFarEast:true,
+  }});
+  assert.equal((await f.run()).applied,true);
+  assert.equal(calls,0);
+  assert.equal(f.checkReads.length,6);
+});
+
+test("only the absent high ANSI font slot remains native, not inferred from ASCII or east Asia",async()=>{
+  const f=literalSlotCandidate({missingOther:true});
+  assert.equal((await f.run()).applied,true);
+  assert.deepEqual(f.checkReads,["NameOther","NameOther"]);
+  assert.equal(f.proofs.find(p=>p.checkpoint==="live_readback_passed").xml_font_slot_readback_property_count,4);
+});
+
+test("inherited or themed names, font hints, complex scripts, and uncertain host options cannot silently pass literal proof",async()=>{
+  const all=["NameFarEast","NameAscii","NameOther","NameFarEast","NameAscii","NameOther"];
+  for(const [opts,accepted] of [
+    [{theme:true},0],[{hint:"eastAsia"},0],[{hint:"cs"},0],[{complexText:true},3],
+    [{options:{}},0],[{options:{ApplyFarEastFontsToAscii:true,ConvertHighAnsiToFarEast:false}},0],
+    [{options:{get ApplyFarEastFontsToAscii(){throw Error("unsupported");}}},0],
+    [{build:"14.0.0.12345"},0],[{defaultPath:true},undefined],
+  ]){
+    const f=literalSlotCandidate(opts);
+    assert.equal((await f.run()).applied,true);
+    assert.deepEqual(f.checkReads,accepted===3?all.slice(0,3):all);
+    assert.equal(f.proofs.find(p=>p.checkpoint==="live_readback_passed").xml_font_slot_readback_property_count,accepted);
+  }
+});
+
+for(const slot of ["NameAscii","NameFarEast","NameOther"])
+  test("only a fresh final XML can prove " + slot + " and a changed final glyph is caught and undone",async()=>{
+    const f=literalSlotCandidate({wrongTail:slot}), init=f.doc.WordOpenXML;
+    await assert.rejects(f.run(),e=>e.message==="WPS_NATIVE_READBACK_MISMATCH" &&
+      e.nativeEvidence.property_name===slot&&e.rolledBack);
+    assert.ok(f.checkReads.includes(slot));
+    assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+    assert.equal(f.doc.WordOpenXML,init);
+  });

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -358,3 +359,41 @@ def test_handle_auth_logout_checks_origin_csrf_and_clears_cookie() -> None:
     assert handler.responses == [
         ("json", ({"ok": True, "data": {"logged_out": True}}, 200, [("Set-Cookie", "user=clear")]))
     ]
+
+
+def test_handle_auth_register_logs_database_failure_without_private_details(caplog) -> None:
+    handler = FakeHandler({"username": "Alice", "password": "pass"})
+    conn = FakeConnection(fail=RuntimeError("private database path"))
+
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.auth"):
+        handle_auth_register(
+            handler,
+            read_json_request=lambda: handler.payload,
+            auth_rate_allow=lambda *_args: (True, 0),
+            client_ip=lambda *_args: "127.0.0.1",
+            register_rate_limit_error=lambda _allowed, _retry: None,
+            validate_username=lambda value: (value, value.lower()),
+            validate_password=lambda value: value,
+            validation_error_from_exception=lambda _exc: ("VALIDATION_ERROR", "invalid", 400),
+            principal=lambda *_args: {"owner_id": "anon-1"},
+            new_user_id=lambda: "usr_1",
+            now_unix=lambda: 123,
+            sql_lock=nullcontext(),
+            connect=lambda: conn,
+            hash_password=lambda _password: "hash",
+            migrate_anonymous_owner=lambda *_args: None,
+            register_error_from_exception=lambda _exc: ("REGISTER_FAILED", "safe", 500),
+            create_user_session=lambda *_args: {},
+            success_response=lambda *_args: {},
+            session_extra_headers=lambda *_args: [],
+            user_cookie_header=lambda _token: "",
+            anonymous_clear_cookie_header=lambda: "",
+        )
+
+    assert conn.rolled_back is True
+    assert conn.closed is True
+    assert handler.responses == [("json_error_fields", ("REGISTER_FAILED", "safe", 500))]
+    failure = next(record for record in caplog.records if getattr(record, "event", "") == "web.auth.register.failed")
+    assert failure.error_type == "RuntimeError"
+    assert failure.exception_chain == "RuntimeError"
+    assert "private database path" not in caplog.text

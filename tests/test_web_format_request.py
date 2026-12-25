@@ -65,3 +65,68 @@ def test_format_request_upload_meta_and_processing_mode_validation():
     with pytest.raises(FormatConfigRequestError) as error:
         validate_requested_processing_mode({"processing": {"strategy": "strict"}}, {"processing_mode": "smart"})
     assert error.value.code == "PROCESSING_MODE_CONFLICT"
+
+
+@pytest.mark.parametrize(("header", "fields", "expected"), [
+    (None, {}, "structural"),
+    (None, {"processing": {"strategy": "strict"}}, "strict"),
+    (None, {"processing": {"mode": "strict"}}, "strict"),
+    (None, {"processing_mode": "normalize"}, "normalize"),
+    (None, {"mode": "strict"}, "strict"),
+    ("strict", {}, "strict"),
+    ("smart", {"processing": {"strategy": "smart"}}, "structural"),
+    ("structural", {"processing": {"mode": " SMART "}}, "structural"),
+    ("strict", {"processing": {"strategy": "STRICT", "mode": "smart"}}, "strict"),
+])
+def test_web_processing_mode_uses_the_same_aliases_as_the_official_service(header, fields, expected):
+    from docxtool.application.document_job import from_legacy_upload
+    from docxtool.document.configuration.validation import load_rules_and_settings
+
+    headers = _format_config_headers({"page": {}, "styles": [], **fields})
+    if header is not None:
+        headers["X-Processing-Mode"] = header
+    config = server._decode_format_config(headers)
+    meta = upload_request_meta(headers)
+    server._validate_requested_processing_mode(config, meta)
+    job = from_legacy_upload("scope-test", request_meta=meta, format_config=config)
+    assert meta["processing_strategy"] == job["processing"]["strategy"] == expected
+    if fields:
+        assert load_rules_and_settings(config)[2]["processing"]["strategy"] == expected
+    if header is None and fields:
+        assert meta["processing_mode"] == expected
+
+
+@pytest.mark.parametrize(("header", "fields", "code"), [
+    ("normalize", {"processing": {"strategy": "strict"}}, "PROCESSING_MODE_CONFLICT"),
+    ("smart", {"processing": {"mode": "strict"}}, "PROCESSING_MODE_CONFLICT"),
+    ("strict", {"mode": "smart"}, "PROCESSING_MODE_CONFLICT"),
+    ("smart", {"processing_mode": "normalize"}, "PROCESSING_MODE_CONFLICT"),
+    ("unsafe", {}, "PROCESSING_MODE_INVALID"),
+])
+def test_web_processing_conflicts_keep_the_transport_error(header, fields, code):
+    headers = _format_config_headers({"page": {}, "styles": [], **fields})
+    headers["X-Processing-Mode"] = header
+    with pytest.raises(FormatConfigRequestError) as error:
+        server._validate_requested_processing_mode(server._decode_format_config(headers), upload_request_meta(headers))
+    assert (error.value.status, error.value.code, error.value.field) == (400, code, "X-Processing-Mode")
+
+
+def test_web_transport_keeps_stored_values_and_resolves_global_spacing_for_rendering():
+    from docxtool.document.configuration.validation import load_rules_and_settings
+
+    encoded = json.loads(default_format_config_path().read_text(encoding="utf-8"))
+    encoded["page"].update(space_before_line=2.5, space_after_line=1.5)
+    encoded["styles"][2].update(spacing_before=0, spacing_after=0, spacing_after_follow_global=True)
+    encoded["styles"][5]["align"] = "奇右偶左"
+    encoded["styles"][16]["glossary_label_font"] = "宋体"
+    decoded = decode_format_config(
+        _format_config_headers(encoded), max_header_bytes=96*1024, max_json_bytes=64*1024,
+    )
+    rules, _, _ = load_rules_and_settings(decoded)
+    assert decoded["styles"][2]["spacing_after"] == 0
+    assert rules[2].spacing_before == 0
+    assert rules[2].spacing_after == 1.5
+    assert rules[2].spacing_before_explicit and rules[2].spacing_after_explicit
+    assert rules[5].alignment == "左对齐"
+    assert rules[8].alignment == "奇右|偶左"
+    assert rules[16].glossary_label_font == "宋体"

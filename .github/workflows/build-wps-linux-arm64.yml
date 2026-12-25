@@ -1,0 +1,74 @@
+name: Build WPS一键排版工具 Linux ARM64 packages
+
+# Manual build only; no release, repository write, or deployment.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  arm64:
+    runs-on: ubuntu-22.04-arm
+    container:
+      image: python:3.10-slim-bullseye
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native ARM64 packaging tools
+        run: |
+          set -eu
+          test "$(uname -m)" = aarch64
+          apt-get update
+          apt-get install -y --no-install-recommends binutils file curl ca-certificates passwd util-linux squashfs-tools
+          groupadd -g 10001 builder
+          useradd -m -u 10001 -g 10001 -s /bin/bash builder
+          chown -R builder:builder "$GITHUB_WORKSPACE"
+
+      - name: Prepare Python 3.10 environment and pinned dependencies
+        run: |
+          set -eu
+          runuser -u builder -- python3 -m venv /home/builder/venv
+          runuser -u builder -- /home/builder/venv/bin/python -m pip install --disable-pip-version-check --no-cache-dir --upgrade 'setuptools>=68' wheel 'PyInstaller==6.22.0'
+          runuser -u builder -- /home/builder/venv/bin/python -m pip install --disable-pip-version-check --no-cache-dir --require-hashes -r requirements.lock
+
+      - name: Obtain appimagetool for native aarch64
+        run: |
+          set -eu
+          mkdir -p /tmp/docxtool-appimagetool
+          curl --fail --location --retry 3 --retry-delay 3 \
+            --output /tmp/docxtool-appimagetool/appimagetool.AppImage \
+            https://github.com/AppImage/appimagetool/releases/download/1.9.1/appimagetool-aarch64.AppImage
+          chmod 0755 /tmp/docxtool-appimagetool/appimagetool.AppImage
+          sha256sum /tmp/docxtool-appimagetool/appimagetool.AppImage
+          cd /tmp/docxtool-appimagetool
+          ./appimagetool.AppImage --appimage-extract >/dev/null
+          test -x squashfs-root/AppRun
+
+      - name: Build native ARM64 executable and AppImage
+        run: |
+          set -eu
+          VERSION="$(awk -F '"' '/^version = / {print $2; exit}' pyproject.toml)"
+          test -n "$VERSION"
+          APPIMAGE="dist/wps-linux/WPS一键排版工具-${VERSION}-aarch64.AppImage"
+          DEB="dist/wps-linux/wps-one-click-format_${VERSION}_arm64.deb"
+          runuser -u builder -- bash scripts/build_wps_arm64_appimage.sh \
+            https://docx.toolpp.cn \
+            /home/builder/venv/bin/python \
+            /tmp/docxtool-appimagetool/squashfs-root/AppRun
+          test -s "$APPIMAGE"
+          test -s "$DEB"
+          file "$APPIMAGE"
+          sha256sum "$APPIMAGE" "$DEB"
+          echo "WPS_VERSION=$VERSION" >> "$GITHUB_ENV"
+          echo "WPS_APPIMAGE_PATH=$APPIMAGE" >> "$GITHUB_ENV"
+          echo "WPS_DEB_PATH=$DEB" >> "$GITHUB_ENV"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: WPS一键排版工具-${{ env.WPS_VERSION }}-aarch64
+          path: |
+            ${{ env.WPS_APPIMAGE_PATH }}
+            ${{ env.WPS_DEB_PATH }}
+          if-no-files-found: error

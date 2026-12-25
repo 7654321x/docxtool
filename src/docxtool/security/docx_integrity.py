@@ -9,7 +9,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 from urllib.parse import unquote, urldefrag, urlsplit
-from xml.etree import ElementTree
+
+from lxml import etree
+
+from docxtool.ooxml import UnsafeXmlError, parse_xml
 
 from .external_relationships import external_relationship_policy
 
@@ -18,7 +21,6 @@ CONTENT_TYPES_NS = "http://schemas.openxmlformats.org/package/2006/content-types
 OFFICE_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 
 REQUIRED_PARTS = ("[Content_Types].xml", "_rels/.rels", "word/document.xml")
-_XML_ENTITY_MARKERS = (b"<!doctype", b"<!entity")
 
 
 @dataclass(frozen=True)
@@ -127,18 +129,17 @@ def _require_parts(members: set[str]) -> None:
         raise _error("MISSING_REQUIRED_PART", f"Missing required DOCX package part: {missing[0]}")
 
 
-def _parse_xml_part(archive: zipfile.ZipFile, name: str) -> ElementTree.Element:
+def _parse_xml_part(archive: zipfile.ZipFile, name: str) -> etree._Element:
     data = archive.read(name)
-    lowered = data[:4096].lower()
-    if any(marker in lowered for marker in _XML_ENTITY_MARKERS):
-        raise _error("UNSAFE_XML", f"Unsafe XML declaration in package part: {name}")
     try:
-        return ElementTree.fromstring(data)
-    except ElementTree.ParseError:
+        return parse_xml(data)
+    except UnsafeXmlError:
+        raise _error("UNSAFE_XML", f"Unsafe XML declaration in package part: {name}") from None
+    except etree.XMLSyntaxError:
         raise _error("BROKEN_XML", f"Broken XML in package part: {name}") from None
 
 
-def _validate_content_types(content_types_root: ElementTree.Element, members: set[str]) -> None:
+def _validate_content_types(content_types_root: etree._Element, members: set[str]) -> None:
     if content_types_root.tag != f"{{{CONTENT_TYPES_NS}}}Types":
         raise _error("BROKEN_CONTENT_TYPES", "Invalid [Content_Types].xml root element")
 
@@ -163,7 +164,7 @@ def _validate_content_types(content_types_root: ElementTree.Element, members: se
 
 
 def _validate_relationship_parts(
-    xml_roots: dict[str, ElementTree.Element],
+    xml_roots: dict[str, etree._Element],
     members: set[str],
 ) -> dict[str, dict[str, _Relationship]]:
     relationships: dict[str, dict[str, _Relationship]] = {}
@@ -183,6 +184,8 @@ def _validate_relationship_parts(
             rel_id = element.attrib.get("Id", "")
             target = element.attrib.get("Target", "")
             target_mode = element.attrib.get("TargetMode", "")
+            if target_mode not in {"", "Internal", "External"}:
+                raise _error("BROKEN_RELS", f"Invalid relationship TargetMode in package part: {rels_name}")
             if not rel_id or not target:
                 raise _error("BROKEN_RELS", f"Relationship is missing Id or Target in package part: {rels_name}")
             if rel_id in ids:
@@ -252,7 +255,7 @@ def _resolve_internal_target(rels_name: str, target: str) -> str:
 
 
 def _validate_xml_relationship_references(
-    xml_roots: dict[str, ElementTree.Element],
+    xml_roots: dict[str, etree._Element],
     relationships: dict[str, dict[str, _Relationship]],
 ) -> None:
     for part_name, root in sorted(xml_roots.items()):
@@ -268,7 +271,7 @@ def _validate_xml_relationship_references(
                 raise _error("UNRESOLVED_XML_REL_ID", f"XML relationship reference {rel_id} is unresolved in package part: {part_name}")
 
 
-def _referenced_relationship_ids(root: ElementTree.Element) -> set[str]:
+def _referenced_relationship_ids(root: etree._Element) -> set[str]:
     names = {f"{{{OFFICE_REL_NS}}}id", f"{{{OFFICE_REL_NS}}}embed", f"{{{OFFICE_REL_NS}}}link"}
     referenced: set[str] = set()
     for element in root.iter():

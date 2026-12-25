@@ -139,6 +139,8 @@ def validate_docx_upload(
                 name = _normalized_member_name(info.filename)
                 if info.is_dir():
                     continue
+                if info.flag_bits & 1:
+                    _reject("INVALID_DOCX", "DOCX 包含加密成员，请解除密码保护后重新上传")
 
                 folded = name.casefold()
                 if name in seen_exact or folded in seen_casefold:

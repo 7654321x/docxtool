@@ -3,9 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Callable, Iterable
 
 from docxtool.document.configuration.validation import default_feature_options
+from docxtool.document.diagnostics import log_event
+
+
+_LOGGER = logging.getLogger("docx_tool.web.presets")
 
 
 def default_preset_config(style_rules: Iterable, page_settings, default_rule_for_row: Callable) -> dict:
@@ -25,6 +30,7 @@ def default_preset_config(style_rules: Iterable, page_settings, default_rule_for
                 "align": rule.alignment,
                 "spacing_before": rule.spacing_before,
                 "spacing_after": rule.spacing_after,
+                "line_spacing_pt": rule.line_spacing_pt,
                 "left_indent": rule.left_indent,
                 "right_indent": rule.right_indent,
                 "page_break_before": rule.page_break_before,
@@ -33,7 +39,7 @@ def default_preset_config(style_rules: Iterable, page_settings, default_rule_for
     config = {
         "schema_version": 1,
         "styles": styles,
-        "page": _page_settings_to_dict(page_settings),
+        "page": page_settings_to_dict(page_settings),
         "features": {
             "numbered_bold_enabled": True,
             "punctuation_enabled": True,
@@ -76,11 +82,21 @@ def seed_default_presets(conn, config_factory: Callable[[], dict], now_func: Cal
             ),
         )
         conn.commit()
-    except Exception:
+    except Exception as exc:
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "web.preset.defaults.seed.failed",
+            "默认公文模板初始化失败，服务继续保留现有模板数据",
+            module="web",
+            component="presets",
+            fields={"stage": "default_preset_seed"},
+            error=exc,
+        )
         conn.rollback()
 
 
-def _page_settings_to_dict(settings) -> dict:
+def page_settings_to_dict(settings) -> dict:
     """传入 PageSettings 对象，返回可写入预设 JSON 的页面配置字典。"""
     return {
         "width_cm": settings.page_width_cm,
@@ -89,6 +105,9 @@ def _page_settings_to_dict(settings) -> dict:
         "margin_bottom_cm": settings.margin_bottom_cm,
         "margin_left_cm": settings.margin_left_cm,
         "margin_right_cm": settings.margin_right_cm,
+        "east_asia_language": settings.east_asia_language,
+        "header_top_cm": settings.header_top_cm,
+        "footer_bottom_cm": settings.footer_bottom_cm,
         "lines_per_page": settings.lines_per_page,
         "chars_per_line": settings.chars_per_line,
         "line_spacing_pt": settings.line_spacing_value,

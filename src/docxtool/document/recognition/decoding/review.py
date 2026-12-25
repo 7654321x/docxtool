@@ -140,7 +140,9 @@ def _review_assessment(
         _clamp(0.35 * score_strength + 0.25 * margin_strength + 0.40 * evidence_strength),
         4,
     )
-    type_changed = bool(compatible and compatible != legacy_type_id)
+    type_changed = bool(
+        legacy_type_id and compatible and compatible != legacy_type_id
+    )
     sensitive_change = bool(selected and selected.paragraph_type in _STRUCTURE_SENSITIVE_TYPES)
     close_competition = margin is not None and margin < config.review_margin
     heading_conflict = bool(

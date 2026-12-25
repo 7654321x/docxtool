@@ -2,14 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from datetime import date, datetime, timedelta
 import logging
-import uuid
 from typing import Callable
 
 from .config import WPS_OFFLINE_AFTER_SECONDS
-from .service import _hash_wps_password
-from .validation import validate_notification_content, validate_password
 
 LOGGER = logging.getLogger("docx_tool.wps")
 
@@ -19,6 +16,44 @@ _USER_STATUSES = frozenset({"active", "disabled"})
 _REQUEST_STATUSES = frozenset({"authorized", "success", "failed"})
 _ONLINE_FILTERS = frozenset({"online", "offline"})
 _ADMIN_ACTOR_TYPES = frozenset({"session", "legacy_token"})
+WPS_USER_SORT_FIELDS = {
+    "last_seen_at": "d.last_seen_at",
+    "created_at": "d.created_at",
+    "format_total": "format_total",
+    "app_version": "d.app_version",
+    "status": "identity_status",
+}
+WPS_TASK_SORT_FIELDS = {
+    "requested_at": "r.requested_at",
+    "document_name": "r.document_name",
+    "command": "r.command",
+    "status": "r.status",
+    "duration_ms": "r.duration_ms",
+    "paragraph_count": "r.paragraph_count",
+    "app_version": "r.app_version",
+}
+WPS_COMMANDS = frozenset({"preview", "apply", "paper_preview", "paper_apply"})
+
+_LEGACY_REQUEST_SELECT = """
+    SELECT r.request_id,r.user_id,r.device_id,r.command,r.status,r.config_version,r.requested_at,
+           r.finished_at,r.duration_ms,r.paragraph_count,r.document_name,r.app_version,
+           r.error_code,u.username,COALESCE(d.machine_code,'') AS machine_code,
+           COALESCE(d.device_name,'') AS device_name,COALESCE(d.platform,'') AS platform,'legacy' AS record_source
+      FROM wps_format_requests r JOIN wps_users u ON u.id=r.user_id
+      LEFT JOIN wps_devices d ON d.id=r.device_id
+"""
+
+_CURRENT_REQUEST_SELECT = """
+    SELECT n.request_id,'' AS user_id,'' AS device_id,n.command,n.status,'' AS config_version,n.requested_at,
+           n.finished_at,n.duration_ms,n.paragraph_count,n.document_name,n.app_version,
+           n.error_code,'' AS username,n.machine_code,
+           COALESCE(m.device_name,'') AS device_name,COALESCE(m.platform,'') AS platform,'current' AS record_source
+      FROM wps_machine_format_requests n LEFT JOIN wps_machine_registry m ON m.machine_code=n.machine_code
+"""
+
+_LEGACY_FORMAT_REQUESTS = f"({_LEGACY_REQUEST_SELECT}) r"
+_CURRENT_FORMAT_REQUESTS = f"({_CURRENT_REQUEST_SELECT}) r"
+_ALL_FORMAT_REQUESTS = f"({_LEGACY_REQUEST_SELECT} UNION ALL {_CURRENT_REQUEST_SELECT}) r"
 
 
 class WpsAdminError(RuntimeError):
@@ -34,6 +69,16 @@ class WpsAdminError(RuntimeError):
 def _clean_text(value: object, *, limit: int = 80) -> str:
     """Return a bounded query value without changing its SQL parameter semantics."""
     return str(value or "").strip()[:limit]
+
+
+def _valid_iso_date(value: object) -> bool:
+    text = str(value or "").strip()
+    if len(text) != 10:
+        return False
+    try:
+        return date.fromisoformat(text).isoformat() == text
+    except ValueError:
+        return False
 
 
 def _page_values(page: object, page_size: object) -> tuple[int, int, int]:
@@ -75,15 +120,18 @@ def overview(*, connect_func: Callable, sql_lock, now: int) -> dict:
         conn = connect_func()
         try:
             row = conn.execute(
-                """SELECT
-                     (SELECT COUNT(*) FROM wps_users) AS users,
-                     (SELECT COUNT(*) FROM wps_devices WHERE status='active' AND last_seen_at>=?) AS online_devices,
-                     (SELECT COUNT(*) FROM wps_format_requests) AS requests,
-                     (SELECT COUNT(*) FROM wps_format_requests WHERE status='authorized') AS pending,
-                     (SELECT COUNT(*) FROM wps_format_requests WHERE status='success') AS success,
-                     (SELECT COUNT(*) FROM wps_format_requests WHERE status='failed') AS failed,
-                     (SELECT COALESCE(AVG(duration_ms), 0) FROM wps_format_requests WHERE status IN ('success','failed')) AS average_duration_ms""",
-                (now - WPS_OFFLINE_AFTER_SECONDS,),
+                f"""SELECT
+                     (SELECT COUNT(*) FROM wps_machine_registry) AS users,
+                     (SELECT COUNT(*) FROM wps_machine_registry m WHERE m.last_seen_at>=?) AS online_devices,
+                     (SELECT COUNT(*) FROM {_CURRENT_FORMAT_REQUESTS}) AS requests,
+                     (SELECT COUNT(*) FROM wps_format_requests WHERE status='authorized') AS historical_pending,
+                     (SELECT COUNT(*) FROM {_CURRENT_FORMAT_REQUESTS} WHERE status='success') AS success,
+                     (SELECT COUNT(*) FROM {_CURRENT_FORMAT_REQUESTS} WHERE status='failed') AS failed,
+                     (SELECT COALESCE(AVG(duration_ms), 0) FROM {_CURRENT_FORMAT_REQUESTS} WHERE status IN ('success','failed')) AS average_duration_ms,
+                     (SELECT COUNT(*) FROM {_CURRENT_FORMAT_REQUESTS} WHERE date(requested_at,'unixepoch','localtime')=date(?,'unixepoch','localtime')) AS today_requests,
+                     (SELECT COUNT(*) FROM {_CURRENT_FORMAT_REQUESTS} WHERE date(requested_at,'unixepoch','localtime')=date(?,'unixepoch','localtime') AND status='success') AS today_success,
+                     (SELECT COUNT(*) FROM {_CURRENT_FORMAT_REQUESTS} WHERE date(requested_at,'unixepoch','localtime')=date(?,'unixepoch','localtime') AND status='failed') AS today_failed""",
+                (now - WPS_OFFLINE_AFTER_SECONDS, now, now, now),
             ).fetchone()
         finally:
             conn.close()
@@ -99,69 +147,133 @@ def list_users(
     status: str = "",
     online: str = "",
     version: str = "",
+    region: str = "",
+    first_seen_range: str = "",
+    date_range: str = "",
+    start_date: str = "",
+    end_date: str = "",
+    sort: str = "last_seen_at",
+    order: str = "desc",
     page: int = 1,
     page_size: int = DEFAULT_ADMIN_PAGE_SIZE,
 ) -> dict:
-    """Return a server-paged user list with only real WPS aggregate data."""
-    where: list[str] = []
+    """Return one row per persisted machine identity with filtered WPS activity."""
+    where: list[str] = ["(d.machine_code <> '' OR EXISTS(SELECT 1 FROM wps_device_credentials c WHERE c.device_id=d.id))"]
     params: list[object] = []
     search = _clean_text(query).lower()
     normalized_status = _clean_text(status, limit=20)
     normalized_online = _clean_text(online, limit=20)
     normalized_version = _clean_text(version, limit=40)
+    normalized_region = _clean_text(region, limit=80)
+    normalized_first_seen = _clean_text(date_range or first_seen_range, limit=20)
     threshold = int(now) - WPS_OFFLINE_AFTER_SECONDS
     if search:
-        where.append("u.username_norm LIKE ?")
-        params.append(f"%{search}%")
-    if normalized_status in _USER_STATUSES:
-        where.append("u.status=?")
-        params.append(normalized_status)
-    if normalized_online == "online":
-        where.append(
-            "EXISTS(SELECT 1 FROM wps_devices d WHERE d.user_id=u.id "
-            "AND d.status='active' AND d.last_seen_at>=?)"
-        )
+        where.append("(d.machine_code LIKE ? OR EXISTS(SELECT 1 FROM wps_device_credentials c WHERE c.device_id=d.id AND c.machine_code LIKE ?))")
+        params.extend((f"%{search}%", f"%{search}%"))
+    if normalized_status == "disabled":
+        where.append("(d.status='disabled' OR u.status='disabled')")
+    elif normalized_status == "online":
+        where.append("d.status='active' AND u.status='active' AND d.last_seen_at>=?")
+        params.append(threshold)
+    elif normalized_status == "offline":
+        where.append("d.status='active' AND u.status='active' AND d.last_seen_at<?")
+        params.append(threshold)
+    elif normalized_status == "active":
+        where.append("d.status='active' AND u.status='active'")
+    elif normalized_online == "online":
+        where.append("d.status='active' AND u.status='active' AND d.last_seen_at>=?")
         params.append(threshold)
     elif normalized_online == "offline":
-        where.append(
-            "NOT EXISTS(SELECT 1 FROM wps_devices d WHERE d.user_id=u.id "
-            "AND d.status='active' AND d.last_seen_at>=?)"
-        )
+        where.append("d.status='active' AND u.status='active' AND d.last_seen_at<?")
         params.append(threshold)
     if normalized_version:
-        where.append(
-            "EXISTS(SELECT 1 FROM wps_devices d WHERE d.user_id=u.id AND d.app_version LIKE ?)"
-        )
+        where.append("d.app_version LIKE ?")
         params.append(f"%{normalized_version}%")
-    clause = " WHERE " + " AND ".join(where) if where else ""
+    if normalized_region:
+        pattern = f"%{normalized_region}%"
+        where.append("(d.last_ip_country LIKE ? OR d.last_ip_region LIKE ? OR d.last_ip_city LIKE ?)")
+        params.extend((pattern, pattern, pattern))
+    if start_date and _valid_iso_date(start_date):
+        where.append("date(d.created_at,'unixepoch','localtime')>=?")
+        params.append(start_date)
+    if end_date and _valid_iso_date(end_date):
+        where.append("date(d.created_at,'unixepoch','localtime')<=?")
+        params.append(end_date)
+    if not start_date and not end_date:
+        if normalized_first_seen == "today":
+            where.append("date(d.created_at,'unixepoch','localtime')=date('now','localtime')")
+        elif normalized_first_seen == "7d":
+            where.append("date(d.created_at,'unixepoch','localtime')>=date('now','localtime','-6 days')")
+        elif normalized_first_seen == "30d":
+            where.append("date(d.created_at,'unixepoch','localtime')>=date('now','localtime','-29 days')")
+    clause = " WHERE " + " AND ".join(where)
+    order = "ASC" if str(order).lower() == "asc" else "DESC"
+    sort_expression = WPS_USER_SORT_FIELDS.get(str(sort), WPS_USER_SORT_FIELDS["last_seen_at"])
     requested_page, normalized_size, _ = _page_values(page, page_size)
     with sql_lock:
         conn = connect_func()
         try:
-            total = conn.execute(f"SELECT COUNT(*) FROM wps_users u{clause}", params).fetchone()[0]
+            source = "wps_devices d JOIN wps_users u ON u.id=d.user_id"
+            total = conn.execute(f"SELECT COUNT(*) FROM {source}{clause}", params).fetchone()[0]
             requested_page, offset = _page_for_total(total, requested_page, normalized_size)
             rows = conn.execute(
-                f"""SELECT u.*,
-                       (SELECT COUNT(*) FROM wps_devices d WHERE d.user_id=u.id) AS device_count,
-                       CASE WHEN EXISTS(
-                           SELECT 1 FROM wps_devices d
-                           WHERE d.user_id=u.id AND d.status='active' AND d.last_seen_at>=?
-                       ) THEN 1 ELSE 0 END AS online,
-                       (SELECT d.app_version FROM wps_devices d WHERE d.user_id=u.id
-                        ORDER BY d.last_seen_at DESC, d.created_at DESC LIMIT 1) AS app_version,
-                       (SELECT COUNT(*) FROM wps_format_requests r WHERE r.user_id=u.id) AS format_total,
-                       (SELECT COUNT(*) FROM wps_format_requests r WHERE r.user_id=u.id AND r.status='success') AS format_success,
-                       (SELECT COUNT(*) FROM wps_format_requests r WHERE r.user_id=u.id AND r.status='failed') AS format_failed,
-                       (SELECT COUNT(*) FROM wps_format_requests r WHERE r.user_id=u.id AND r.status='authorized') AS format_pending,
-                       (SELECT MAX(r.requested_at) FROM wps_format_requests r WHERE r.user_id=u.id) AS last_format_at
-                   FROM wps_users u{clause}
-                   ORDER BY u.created_at DESC, u.id DESC
+                f"""SELECT u.id,u.status AS user_status,u.created_at AS user_created_at,
+                       d.id AS device_id,COALESCE(NULLIF(d.machine_code,''),(SELECT c.machine_code FROM wps_device_credentials c WHERE c.device_id=d.id ORDER BY created_at LIMIT 1),'') AS machine_code,d.device_name,d.platform,d.app_version,
+                       d.status AS device_status,d.created_at AS device_created_at,d.last_seen_at,
+                       d.last_ip,d.last_ip_country,d.last_ip_region,d.last_ip_city,
+                       CASE WHEN u.status='disabled' OR d.status='disabled' THEN 'disabled'
+                            WHEN d.status='active' AND d.last_seen_at>=? THEN 'online'
+                            ELSE 'offline' END AS identity_status,
+                       CASE WHEN u.status='active' AND d.status='active' AND d.last_seen_at>=? THEN 1 ELSE 0 END AS online,
+                       (SELECT COUNT(*) FROM wps_format_requests r WHERE r.device_id=d.id) AS format_total,
+                       (SELECT COUNT(*) FROM wps_format_requests r WHERE r.device_id=d.id AND r.status='success') AS format_success,
+                       (SELECT COUNT(*) FROM wps_format_requests r WHERE r.device_id=d.id AND r.status='failed') AS format_failed,
+                       (SELECT COUNT(*) FROM wps_format_requests r WHERE r.device_id=d.id AND r.status='authorized') AS format_pending
+                   FROM {source}{clause}
+                   ORDER BY {sort_expression} {order}, d.id DESC
                    LIMIT ? OFFSET ?""",
-                [threshold, *params, normalized_size, offset],
+                [threshold, threshold, *params, normalized_size, offset],
             ).fetchall()
         finally:
             conn.close()
     return _page_result(rows, total, requested_page, normalized_size)
+
+
+def list_machine_registry(
+    *, connect_func: Callable, sql_lock,
+    query: str = "", version: str = "", page: int = 1,
+    page_size: int = DEFAULT_ADMIN_PAGE_SIZE,
+) -> dict:
+    """Read-only device labels; no account details, authorization or owner lookup."""
+    clauses = []
+    params = []
+    search = _clean_text(query, limit=80)
+    if search:
+        clauses.append("(machine_code LIKE ? OR device_name LIKE ?)")
+        params.extend([f"%{search}%", f"%{search}%"])
+    current_version = _clean_text(version, limit=40)
+    if current_version:
+        clauses.append("app_version LIKE ?")
+        params.append(f"%{current_version}%")
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    requested_page, size, _ = _page_values(page, page_size)
+    with sql_lock:
+        conn = connect_func()
+        try:
+            total = conn.execute(
+                "SELECT COUNT(*) FROM wps_machine_registry" + where, params,
+            ).fetchone()[0]
+            selected_page, offset = _page_for_total(total, requested_page, size)
+            rows = conn.execute(
+                """SELECT machine_code,device_name,platform,app_version,
+                          first_seen_at,last_seen_at,seen_count
+                   FROM wps_machine_registry""" + where +
+                " ORDER BY last_seen_at DESC,machine_code LIMIT ? OFFSET ?",
+                [*params, size, offset],
+            ).fetchall()
+        finally:
+            conn.close()
+    return _page_result(rows, total, selected_page, size)
 
 
 def list_devices(
@@ -187,9 +299,13 @@ def list_devices(
     normalized_user_id = _clean_text(user_id, limit=120)
     threshold = int(now) - WPS_OFFLINE_AFTER_SECONDS
     if search:
-        where.append("(u.username_norm LIKE ? OR d.device_name LIKE ? OR d.id LIKE ?)")
+        where.append(
+            "(u.username_norm LIKE ? OR d.machine_code LIKE ? OR "
+            "d.device_name LIKE ? OR d.id LIKE ? OR d.last_ip LIKE ? OR "
+            "EXISTS(SELECT 1 FROM wps_device_credentials c WHERE c.device_id=d.id AND c.machine_code LIKE ?))"
+        )
         pattern = f"%{search}%"
-        params.extend((pattern, pattern, pattern))
+        params.extend((pattern, pattern, pattern, pattern, pattern, pattern))
     if normalized_status in _USER_STATUSES:
         where.append("d.status=?")
         params.append(normalized_status)
@@ -217,6 +333,7 @@ def list_devices(
             requested_page, offset = _page_for_total(total, requested_page, normalized_size)
             rows = conn.execute(
                 f"""SELECT d.*, u.username,
+                       (SELECT c.machine_code FROM wps_device_credentials c WHERE c.device_id=d.id ORDER BY c.created_at LIMIT 1) AS _credential_machine_code,
                        CASE WHEN d.status='active' AND d.last_seen_at>=? THEN 1 ELSE 0 END AS online,
                        (SELECT COUNT(*) FROM wps_format_requests r WHERE r.device_id=d.id) AS format_total
                    FROM wps_devices d JOIN wps_users u ON u.id=d.user_id{clause}
@@ -226,7 +343,12 @@ def list_devices(
             ).fetchall()
         finally:
             conn.close()
-    return _page_result(rows, total, requested_page, normalized_size)
+    page_data = _page_result(rows, total, requested_page, normalized_size)
+    for item in page_data["rows"]:
+        bound_machine = item.pop("_credential_machine_code", "")
+        if not item.get("machine_code"):
+            item["machine_code"] = bound_machine or ""
+    return page_data
 
 
 def list_format_requests(
@@ -235,44 +357,80 @@ def list_format_requests(
     sql_lock,
     query: str = "",
     status: str = "",
+    command: str = "",
     version: str = "",
     user_id: str = "",
+    device_id: str = "",
+    source: str = "",
+    duration_only: bool = False,
+    date_range: str = "",
+    start_date: str = "",
+    end_date: str = "",
+    sort: str = "requested_at",
+    order: str = "desc",
+    now: int | None = None,
     page: int = 1,
     page_size: int = DEFAULT_ADMIN_PAGE_SIZE,
 ) -> dict:
-    """Return a server-paged WPS request list with stable request and user joins."""
+    """Return a filtered WPS request list with allowlisted stable sorting."""
     where: list[str] = []
     params: list[object] = []
     search = _clean_text(query).lower()
     normalized_status = _clean_text(status, limit=20)
+    normalized_command = _clean_text(command, limit=32)
     normalized_version = _clean_text(version, limit=40)
     normalized_user_id = _clean_text(user_id, limit=120)
+    normalized_device_id = _clean_text(device_id, limit=120)
+    normalized_source = _clean_text(source, limit=20)
     if search:
-        where.append("(r.request_id LIKE ? OR u.username_norm LIKE ? OR COALESCE(d.device_name, '') LIKE ?)")
+        where.append("(r.request_id LIKE ? OR COALESCE(r.document_name,'') LIKE ? OR COALESCE(r.machine_code, '') LIKE ?)")
         pattern = f"%{search}%"
         params.extend((pattern, pattern, pattern))
     if normalized_status in _REQUEST_STATUSES:
         where.append("r.status=?")
         params.append(normalized_status)
+    if normalized_command in WPS_COMMANDS:
+        where.append("r.command=?")
+        params.append(normalized_command)
     if normalized_version:
         where.append("r.app_version LIKE ?")
         params.append(f"%{normalized_version}%")
     if normalized_user_id:
         where.append("r.user_id=?")
         params.append(normalized_user_id)
+    if normalized_device_id:
+        where.append("r.device_id=?")
+        params.append(normalized_device_id)
+    if duration_only:
+        where.append("r.duration_ms>0")
+    if _valid_iso_date(start_date):
+        where.append("date(r.requested_at,'unixepoch','localtime')>=?")
+        params.append(str(start_date))
+    if _valid_iso_date(end_date):
+        where.append("date(r.requested_at,'unixepoch','localtime')<=?")
+        params.append(str(end_date))
+    if not _valid_iso_date(start_date) and not _valid_iso_date(end_date) and str(date_range) in {"today", "7d", "30d"}:
+        today = datetime.fromtimestamp(int(now if now is not None else datetime.now().timestamp())).date()
+        days = {"today": 1, "7d": 7, "30d": 30}[str(date_range)]
+        start = (today - timedelta(days=days - 1)).isoformat()
+        where.append("date(r.requested_at,'unixepoch','localtime')>=?")
+        params.append(start)
     clause = " WHERE " + " AND ".join(where) if where else ""
+    order_sql = "ASC" if str(order).lower() == "asc" else "DESC"
+    sort_expression = WPS_TASK_SORT_FIELDS.get(str(sort), WPS_TASK_SORT_FIELDS["requested_at"])
     requested_page, normalized_size, _ = _page_values(page, page_size)
-    source = "wps_format_requests r JOIN wps_users u ON u.id=r.user_id LEFT JOIN wps_devices d ON d.id=r.device_id"
+    source_query = {
+        "current": _CURRENT_FORMAT_REQUESTS,
+        "legacy": _LEGACY_FORMAT_REQUESTS,
+    }.get(normalized_source, _ALL_FORMAT_REQUESTS)
     with sql_lock:
         conn = connect_func()
         try:
-            total = conn.execute(f"SELECT COUNT(*) FROM {source}{clause}", params).fetchone()[0]
+            total = conn.execute(f"SELECT COUNT(*) FROM {source_query}{clause}", params).fetchone()[0]
             requested_page, offset = _page_for_total(total, requested_page, normalized_size)
             rows = conn.execute(
-                f"""SELECT r.*, u.username, COALESCE(d.device_name, '') AS device_name,
-                           COALESCE(d.platform, '') AS platform
-                   FROM {source}{clause}
-                   ORDER BY r.requested_at DESC, r.request_id DESC
+                f"""SELECT r.* FROM {source_query}{clause}
+                   ORDER BY {sort_expression} {order_sql}, r.request_id DESC
                    LIMIT ? OFFSET ?""",
                 [*params, normalized_size, offset],
             ).fetchall()
@@ -281,30 +439,56 @@ def list_format_requests(
     return _page_result(rows, total, requested_page, normalized_size)
 
 
+def format_request_detail(request_id: str, *, connect_func: Callable, sql_lock) -> dict:
+    """Return one exact WPS request with its safe filename and machine identity."""
+    normalized_id = _clean_text(request_id, limit=160)
+    if not normalized_id:
+        return {}
+    source = _ALL_FORMAT_REQUESTS
+    with sql_lock:
+        conn = connect_func()
+        try:
+            row = conn.execute(
+                f"""SELECT r.*, r.user_id AS account_id FROM {source} WHERE r.request_id=?""",
+                (normalized_id,),
+            ).fetchone()
+        finally:
+            conn.close()
+    return dict(row) if row is not None else {}
+
+
 def overview_trend(*, connect_func: Callable, sql_lock, now: int, days: int = 7) -> list[dict]:
-    """Return only real WPS request trend rows from the requested recent window."""
+    """Return one local-calendar-day trend row for current machine-code tasks only."""
     normalized_days = max(1, min(31, int(days)))
-    cutoff = int(now) - normalized_days * 24 * 60 * 60
+    last_day = datetime.fromtimestamp(int(now)).date()
+    first_day = last_day - timedelta(days=normalized_days - 1)
+    cutoff = max(0, int(now) - normalized_days * 86_400)
     with sql_lock:
         conn = connect_func()
         try:
             rows = conn.execute(
-                """SELECT strftime('%Y-%m-%d', requested_at, 'unixepoch') AS date,
+                f"""SELECT strftime('%Y-%m-%d', requested_at, 'unixepoch', 'localtime') AS date,
                            COUNT(*) AS total,
                            SUM(CASE WHEN status='success' THEN 1 ELSE 0 END) AS success,
                            SUM(CASE WHEN status='failed' THEN 1 ELSE 0 END) AS failed
-                    FROM wps_format_requests
+                    FROM {_CURRENT_FORMAT_REQUESTS}
                     WHERE requested_at>=?
-                    GROUP BY strftime('%Y-%m-%d', requested_at, 'unixepoch')
+                    GROUP BY strftime('%Y-%m-%d', requested_at, 'unixepoch', 'localtime')
                     ORDER BY date ASC""",
                 (cutoff,),
             ).fetchall()
         finally:
             conn.close()
-    return [dict(row) for row in rows]
+    recorded = {str(row["date"]): dict(row) for row in rows}
+    result = []
+    for offset in range(normalized_days):
+        current = first_day + timedelta(days=offset)
+        key = current.isoformat()
+        result.append(recorded.get(key, {"date": key, "total": 0, "success": 0, "failed": 0}))
+    return result
 
 
-def user_detail(user_id: str, *, connect_func: Callable, sql_lock, now: int) -> dict:
+def user_detail(user_id: str, *, connect_func: Callable, sql_lock, now: int, device_id: str = "") -> dict:
     """Return user identity and summary fields; list tabs are paged separately."""
     threshold = int(now) - WPS_OFFLINE_AFTER_SECONDS
     with sql_lock:
@@ -325,15 +509,19 @@ def user_detail(user_id: str, *, connect_func: Callable, sql_lock, now: int) -> 
                         WHERE r.user_id=? AND r.status IN ('success','failed')) AS average_duration_ms""",
                 (user_id, user_id, threshold, user_id, user_id, user_id, user_id, user_id),
             ).fetchone()
+            normalized_device_id = _clean_text(device_id, limit=120)
             current_device = conn.execute(
-                """SELECT d.id,d.device_name,d.platform,d.app_version,d.status,d.last_seen_at,d.created_at,
+                """SELECT d.id,COALESCE(NULLIF(d.machine_code,''),(SELECT c.machine_code FROM wps_device_credentials c WHERE c.device_id=d.id ORDER BY c.created_at LIMIT 1),'') AS machine_code,d.device_name,d.platform,d.app_version,d.status,
+                           d.last_seen_at,d.created_at,d.last_ip,d.last_ip_country,
+                           d.last_ip_region,d.last_ip_city,
                            CASE WHEN d.status='active' AND d.last_seen_at>=? THEN 1 ELSE 0 END AS online
                    FROM wps_devices d
-                   WHERE d.user_id=?
-                   ORDER BY CASE WHEN d.status='active' AND d.last_seen_at>=? THEN 1 ELSE 0 END DESC,
+                   WHERE d.user_id=? AND (?='' OR d.id=?)
+                   ORDER BY CASE WHEN ?<>'' THEN 0 ELSE 1 END,
+                            CASE WHEN d.status='active' AND d.last_seen_at>=? THEN 1 ELSE 0 END DESC,
                             d.last_seen_at DESC,d.created_at DESC,d.id DESC
                    LIMIT 1""",
-                (threshold, user_id, threshold),
+                (threshold, user_id, normalized_device_id, normalized_device_id, normalized_device_id, threshold),
             ).fetchone()
         finally:
             conn.close()
@@ -342,55 +530,6 @@ def user_detail(user_id: str, *, connect_func: Callable, sql_lock, now: int) -> 
         "summary": dict(summary),
         "current_device": dict(current_device) if current_device is not None else None,
     }
-
-
-def _audit_values(
-    actor: Mapping[str, object], correlation_id: object
-) -> tuple[str, str, str]:
-    """Validate the minimal, non-reusable administrator audit context."""
-    actor_type = str(actor.get("actor_type") or "").strip()
-    if actor_type not in _ADMIN_ACTOR_TYPES:
-        raise WpsAdminError("WPS_ADMIN_AUDIT_ACTOR_INVALID", "管理员审计上下文无效")
-    session_short = str(actor.get("actor_session_id_short") or "").strip()[:32]
-    if actor_type == "session" and not session_short:
-        raise WpsAdminError("WPS_ADMIN_AUDIT_ACTOR_INVALID", "管理员审计上下文无效")
-    if actor_type == "legacy_token":
-        session_short = ""
-    normalized_correlation = str(correlation_id or "").strip()[:96]
-    if not normalized_correlation:
-        raise WpsAdminError("WPS_ADMIN_CORRELATION_INVALID", "管理员请求关联编号无效")
-    return actor_type, session_short, normalized_correlation
-
-
-def _write_admin_audit(
-    conn,
-    *,
-    actor_type: str,
-    actor_session_id_short: str,
-    target_user_id: str,
-    event: str,
-    result: str,
-    error_code: str,
-    correlation_id: str,
-    now: int,
-) -> None:
-    """Write one successful or denied management fact in the caller transaction."""
-    conn.execute(
-        """INSERT INTO wps_admin_audit_logs
-           (audit_id,actor_type,actor_session_id_short,target_user_id,event,result,error_code,correlation_id,created_at)
-           VALUES (?,?,?,?,?,?,?,?,?)""",
-        (
-            f"waud_{uuid.uuid4().hex}",
-            actor_type,
-            actor_session_id_short,
-            target_user_id,
-            event,
-            result,
-            error_code,
-            correlation_id,
-            int(now),
-        ),
-    )
 
 
 def list_admin_audit_logs(
@@ -422,379 +561,3 @@ def list_admin_audit_logs(
         finally:
             conn.close()
     return _page_result(rows, total, requested_page, normalized_size)
-
-
-def set_user_status(
-    user_id: str,
-    status: str,
-    *,
-    connect_func: Callable,
-    sql_lock,
-    now: int,
-    actor: Mapping[str, object],
-    correlation_id: str,
-) -> str:
-    """Set a user status, revoke disabled sessions, and commit its audit fact together."""
-    if status not in _USER_STATUSES:
-        raise WpsAdminError("WPS_ADMIN_STATUS_INVALID", "账号状态无效")
-    actor_type, session_short, request_id = _audit_values(actor, correlation_id)
-    normalized_user_id = _clean_text(user_id, limit=120)
-    LOGGER.info(
-        "wps.admin.user.status.start | user_id=%s status=%s correlation_id=%s",
-        normalized_user_id[:12],
-        status,
-        request_id,
-    )
-    with sql_lock:
-        conn = connect_func()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            cursor = conn.execute(
-                "UPDATE wps_users SET status=?,updated_at=? WHERE id=?",
-                (status, int(now), normalized_user_id),
-            )
-            if cursor.rowcount != 1:
-                raise WpsAdminError("WPS_USER_NOT_FOUND", "WPS 用户不存在", 404)
-            if status == "disabled":
-                conn.execute("DELETE FROM wps_sessions WHERE user_id=?", (normalized_user_id,))
-            _write_admin_audit(
-                conn,
-                actor_type=actor_type,
-                actor_session_id_short=session_short,
-                target_user_id=normalized_user_id,
-                event="wps.admin.user.status.updated",
-                result="success",
-                error_code="",
-                correlation_id=request_id,
-                now=now,
-            )
-            conn.commit()
-        except Exception:
-            if conn.in_transaction:
-                conn.rollback()
-            LOGGER.exception(
-                "wps.admin.user.status.error | user_id=%s status=%s correlation_id=%s",
-                normalized_user_id[:12],
-                status,
-                request_id,
-            )
-            raise
-        finally:
-            conn.close()
-    LOGGER.info(
-        "wps.admin.user.status.success | user_id=%s status=%s correlation_id=%s",
-        normalized_user_id[:12],
-        status,
-        request_id,
-    )
-    return normalized_user_id
-
-
-def set_device_status(
-    device_id: str,
-    status: str,
-    *,
-    connect_func: Callable,
-    sql_lock,
-    now: int,
-    actor: Mapping[str, object],
-    correlation_id: str,
-) -> str:
-    """Set a device status, revoke disabled sessions, and commit its audit fact together."""
-    if status not in _USER_STATUSES:
-        raise WpsAdminError("WPS_ADMIN_STATUS_INVALID", "设备状态无效")
-    actor_type, session_short, request_id = _audit_values(actor, correlation_id)
-    normalized_device_id = _clean_text(device_id, limit=120)
-    LOGGER.info(
-        "wps.admin.device.status.start | device_id=%s status=%s correlation_id=%s",
-        normalized_device_id[:12],
-        status,
-        request_id,
-    )
-    target_user_id = ""
-    with sql_lock:
-        conn = connect_func()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            device = conn.execute(
-                "SELECT user_id FROM wps_devices WHERE id=?", (normalized_device_id,)
-            ).fetchone()
-            if device is None:
-                raise WpsAdminError("WPS_DEVICE_NOT_FOUND", "WPS 设备不存在", 404)
-            target_user_id = str(device["user_id"])
-            conn.execute(
-                "UPDATE wps_devices SET status=? WHERE id=?",
-                (status, normalized_device_id),
-            )
-            if status == "disabled":
-                conn.execute("DELETE FROM wps_sessions WHERE device_id=?", (normalized_device_id,))
-            _write_admin_audit(
-                conn,
-                actor_type=actor_type,
-                actor_session_id_short=session_short,
-                target_user_id=target_user_id,
-                event="wps.admin.device.status.updated",
-                result="success",
-                error_code="",
-                correlation_id=request_id,
-                now=now,
-            )
-            conn.commit()
-        except Exception:
-            if conn.in_transaction:
-                conn.rollback()
-            LOGGER.exception(
-                "wps.admin.device.status.error | device_id=%s status=%s correlation_id=%s",
-                normalized_device_id[:12],
-                status,
-                request_id,
-            )
-            raise
-        finally:
-            conn.close()
-    LOGGER.info(
-        "wps.admin.device.status.success | device_id=%s status=%s correlation_id=%s",
-        normalized_device_id[:12],
-        status,
-        request_id,
-    )
-    LOGGER.info(
-        "wps.device.%s | device_id=%s",
-        "enabled" if status == "active" else "disabled",
-        normalized_device_id[:12],
-    )
-    return target_user_id
-
-
-def reset_user_password(
-    user_id: str,
-    password: str,
-    *,
-    connect_func: Callable,
-    sql_lock,
-    now: int,
-    actor: Mapping[str, object],
-    correlation_id: str,
-) -> str:
-    """Replace a user password, revoke sessions, and audit the committed mutation."""
-    normalized_password = validate_password(password)
-    password_hash = _hash_wps_password(normalized_password)
-    actor_type, session_short, request_id = _audit_values(actor, correlation_id)
-    normalized_user_id = _clean_text(user_id, limit=120)
-    LOGGER.info(
-        "wps.admin.user.password_reset.start | user_id=%s correlation_id=%s",
-        normalized_user_id[:12],
-        request_id,
-    )
-    with sql_lock:
-        conn = connect_func()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            cursor = conn.execute(
-                "UPDATE wps_users SET password_hash=?,updated_at=? WHERE id=?",
-                (password_hash, int(now), normalized_user_id),
-            )
-            if cursor.rowcount != 1:
-                raise WpsAdminError("WPS_USER_NOT_FOUND", "WPS 用户不存在", 404)
-            conn.execute("DELETE FROM wps_sessions WHERE user_id=?", (normalized_user_id,))
-            _write_admin_audit(
-                conn,
-                actor_type=actor_type,
-                actor_session_id_short=session_short,
-                target_user_id=normalized_user_id,
-                event="wps.admin.user.password_reset",
-                result="success",
-                error_code="",
-                correlation_id=request_id,
-                now=now,
-            )
-            conn.commit()
-        except Exception:
-            if conn.in_transaction:
-                conn.rollback()
-            LOGGER.exception(
-                "wps.admin.user.password_reset.error | user_id=%s correlation_id=%s",
-                normalized_user_id[:12],
-                request_id,
-            )
-            raise
-        finally:
-            conn.close()
-    LOGGER.info(
-        "wps.admin.user.password_reset.success | user_id=%s correlation_id=%s",
-        normalized_user_id[:12],
-        request_id,
-    )
-    return normalized_user_id
-
-
-def send_notification(
-    user_id: str,
-    title: str,
-    body: str,
-    level: str,
-    *,
-    connect_func: Callable,
-    sql_lock,
-    now: int,
-    actor: Mapping[str, object],
-    correlation_id: str,
-) -> str:
-    """Persist one plain-text account notification and its audit fact atomically."""
-    normalized_title, normalized_body, normalized_level = validate_notification_content(
-        title,
-        body,
-        level,
-    )
-    actor_type, session_short, request_id = _audit_values(actor, correlation_id)
-    normalized_user_id = _clean_text(user_id, limit=120)
-    notification_id = f"wnot_{uuid.uuid4().hex}"
-    LOGGER.info(
-        "wps.admin.notification.send.start | user_id=%s level=%s correlation_id=%s",
-        normalized_user_id[:12],
-        normalized_level,
-        request_id,
-    )
-    with sql_lock:
-        conn = connect_func()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            if conn.execute(
-                "SELECT 1 FROM wps_users WHERE id=?", (normalized_user_id,)
-            ).fetchone() is None:
-                raise WpsAdminError("WPS_USER_NOT_FOUND", "WPS 用户不存在", 404)
-            conn.execute(
-                """INSERT INTO wps_notifications
-                   (notification_id,user_id,title,body,level,created_at,acknowledged_at)
-                   VALUES (?,?,?,?,?,?,0)""",
-                (
-                    notification_id,
-                    normalized_user_id,
-                    normalized_title,
-                    normalized_body,
-                    normalized_level,
-                    int(now),
-                ),
-            )
-            _write_admin_audit(
-                conn,
-                actor_type=actor_type,
-                actor_session_id_short=session_short,
-                target_user_id=normalized_user_id,
-                event="wps.admin.notification.sent",
-                result="success",
-                error_code="",
-                correlation_id=request_id,
-                now=now,
-            )
-            conn.commit()
-        except Exception:
-            if conn.in_transaction:
-                conn.rollback()
-            LOGGER.exception(
-                "wps.admin.notification.send.error | user_id=%s level=%s correlation_id=%s",
-                normalized_user_id[:12],
-                normalized_level,
-                request_id,
-            )
-            raise
-        finally:
-            conn.close()
-    LOGGER.info(
-        "wps.admin.notification.send.success | user_id=%s level=%s correlation_id=%s",
-        normalized_user_id[:12],
-        normalized_level,
-        request_id,
-    )
-    return notification_id
-
-
-def delete_user(
-    user_id: str,
-    confirmation_username: str,
-    *,
-    connect_func: Callable,
-    sql_lock,
-    now: int,
-    actor: Mapping[str, object],
-    correlation_id: str,
-) -> str:
-    """Hard-delete one WPS user and dependent data while retaining the audit fact."""
-    actor_type, session_short, request_id = _audit_values(actor, correlation_id)
-    normalized_user_id = _clean_text(user_id, limit=120)
-    confirmation = _clean_text(confirmation_username, limit=80)
-    LOGGER.info(
-        "wps.admin.user.delete.start | user_id=%s correlation_id=%s",
-        normalized_user_id[:12],
-        request_id,
-    )
-    denied_error = None
-    with sql_lock:
-        conn = connect_func()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-            user = conn.execute(
-                "SELECT username FROM wps_users WHERE id=?", (normalized_user_id,)
-            ).fetchone()
-            if user is None:
-                raise WpsAdminError("WPS_USER_NOT_FOUND", "WPS 用户不存在", 404)
-            if confirmation != str(user["username"]):
-                _write_admin_audit(
-                    conn,
-                    actor_type=actor_type,
-                    actor_session_id_short=session_short,
-                    target_user_id=normalized_user_id,
-                    event="wps.admin.user.delete.denied",
-                    result="denied",
-                    error_code="WPS_ADMIN_DELETE_CONFIRMATION_INVALID",
-                    correlation_id=request_id,
-                    now=now,
-                )
-                conn.commit()
-                denied_error = WpsAdminError(
-                    "WPS_ADMIN_DELETE_CONFIRMATION_INVALID",
-                    "删除确认账号不匹配",
-                )
-            else:
-                conn.execute("DELETE FROM wps_sessions WHERE user_id=?", (normalized_user_id,))
-                conn.execute("DELETE FROM wps_format_requests WHERE user_id=?", (normalized_user_id,))
-                conn.execute("DELETE FROM wps_notifications WHERE user_id=?", (normalized_user_id,))
-                conn.execute("DELETE FROM wps_devices WHERE user_id=?", (normalized_user_id,))
-                conn.execute("DELETE FROM wps_users WHERE id=?", (normalized_user_id,))
-                _write_admin_audit(
-                    conn,
-                    actor_type=actor_type,
-                    actor_session_id_short=session_short,
-                    target_user_id=normalized_user_id,
-                    event="wps.admin.user.deleted",
-                    result="success",
-                    error_code="",
-                    correlation_id=request_id,
-                    now=now,
-                )
-                conn.commit()
-        except Exception:
-            if conn.in_transaction:
-                conn.rollback()
-            LOGGER.exception(
-                "wps.admin.user.delete.error | user_id=%s correlation_id=%s",
-                normalized_user_id[:12],
-                request_id,
-            )
-            raise
-        finally:
-            conn.close()
-    if denied_error is not None:
-        LOGGER.warning(
-            "wps.admin.user.delete.denied | user_id=%s correlation_id=%s error_code=%s",
-            normalized_user_id[:12],
-            request_id,
-            denied_error.code,
-        )
-        raise denied_error
-    LOGGER.info(
-        "wps.admin.user.delete.success | user_id=%s correlation_id=%s",
-        normalized_user_id[:12],
-        request_id,
-    )
-    return normalized_user_id

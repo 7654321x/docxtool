@@ -10,6 +10,7 @@ from typing import Any
 from lxml import etree
 
 from docxtool.document.text.punctuation import PunctuationReplacement, plan_punctuation_replacements
+from docxtool.ooxml import parse_xml
 from docxtool.security.docx_integrity import validate_docx_integrity
 
 
@@ -164,8 +165,7 @@ def _normalize_paragraph(paragraph: etree._Element, mode: str) -> int:
 
 
 def _normalize_xml_part(data: bytes, part_name: str, mode: str, scope: PunctuationScope) -> tuple[bytes, int, int]:
-    parser = etree.XMLParser(resolve_entities=False, remove_blank_text=False)
-    root = etree.fromstring(data, parser=parser)
+    root = parse_xml(data, remove_blank_text=False)
     changed_paragraphs = 0
     replacements = 0
 

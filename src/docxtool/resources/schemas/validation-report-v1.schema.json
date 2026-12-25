@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://docxtool.local/schemas/validation-report-v1.schema.json",
-  "title": "DocxTool ValidationReport v1",
+  "title": "一键排版工具 ValidationReport v1",
   "description": "Text-free schema and semantic validation result.",
   "type": "object",
   "required": ["valid", "errors", "warnings"],

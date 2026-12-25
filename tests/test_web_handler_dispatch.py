@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
+import pytest
+
+from docxtool.document.diagnostics import logging as diagnostics_logging
 from docxtool.web import app as web_app
 from docxtool.web.handler import Handler
-from docxtool.web.handler_dispatch import dispatch_delete, dispatch_get, dispatch_post, dispatch_put
+from docxtool.web.handler_lifecycle import dispatch_http_method
+from docxtool.web.handler_dispatch import (
+    dispatch_delete,
+    dispatch_get,
+    dispatch_head,
+    dispatch_post,
+    dispatch_put,
+)
 
 
 class FakeHandler:
@@ -45,8 +56,8 @@ class FakeHandler:
         self._record("require_preset")
         return self.preset
 
-    def _handle_status_route(self, task_id: str) -> None:
-        """传入任务 ID，模拟状态路由 wrapper 并返回 None。"""
+    def _handle_status_route(self, task_id: str, _parsed=None) -> None:
+        """传入任务 ID 与可选查询参数，模拟状态路由 wrapper 并返回 None。"""
         if not self._require_file_api():
             return
         self._record("status", task_id)
@@ -116,7 +127,7 @@ class FakeHandler:
     def __getattr__(self, name: str):
         """传入未知处理方法名，返回记录调用的方法桩。"""
         if name.startswith("_handle_") or name.startswith("_serve_"):
-            return lambda *args: self._record(name, args[0] if args else "")
+            return lambda *args, **kwargs: self._record(name, args[0] if args else "")
         raise AttributeError(name)
 
 
@@ -131,7 +142,7 @@ def test_dispatch_get_calls_public_and_legacy_compatibility_handlers() -> None:
     dispatch_get(handler, parsed, "/missing")
 
     assert handler.calls == [
-        ("_serve_html", ""),
+        ("_serve_frontend_resource", "index.html"),
         ("require_file_api", ""),
         ("status", "task-1"),
         ("legacy_log", "task-2"),
@@ -148,17 +159,37 @@ def test_dispatch_get_stops_when_file_api_auth_fails() -> None:
     assert handler.calls == [("require_file_api", "")]
 
 
+def test_dispatch_get_calls_public_wps_client_version_handler() -> None:
+    """公开 WPS 客户端版本路由应进入统一 WPS API 处理器。"""
+    handler = FakeHandler()
+
+    dispatch_get(handler, SimpleNamespace(), "/wps-api/v1/client/version")
+
+    assert handler.calls == [("_handle_wps_api", "client_version")]
+
+
+def test_dispatch_head_serves_frontend_resource_without_body() -> None:
+    """HEAD 前端资源路由应复用 GET 路由匹配并关闭正文。"""
+    handler = FakeHandler()
+
+    dispatch_head(handler, SimpleNamespace(), "/download")
+
+    assert handler.calls == [("_serve_frontend_resource", "download.html")]
+
+
 def test_dispatch_get_calls_workspace_secondary_routes_with_canonical_sections() -> None:
     handler = FakeHandler()
     parsed = SimpleNamespace()
 
     dispatch_get(handler, parsed, "/admin/web/logs")
+    dispatch_get(handler, parsed, "/admin/system")
     dispatch_get(handler, parsed, "/admin/wps")
     dispatch_get(handler, parsed, "/admin/wps/devices")
     dispatch_get(handler, parsed, "/admin/wps/tasks")
 
     assert handler.calls == [
         ("admin_web", "logs"),
+        ("_handle_admin_system", parsed),
         ("wps_overview", ""),
         ("wps_devices", ""),
         ("wps_tasks", ""),
@@ -198,10 +229,15 @@ def test_dispatch_put_and_delete_respect_preset_auth() -> None:
     allowed = FakeHandler()
 
     dispatch_put(denied, parsed, "/presets/user-template")
+    dispatch_put(allowed, parsed, "/paper/overlays/xizheng")
     dispatch_delete(allowed, parsed, "/presets/user-template")
 
     assert denied.calls == [("require_preset", "")]
-    assert allowed.calls == [("require_preset", ""), ("preset_delete", "user-template")]
+    assert allowed.calls == [
+        ("_handle_paper_overlay_update_route", parsed),
+        ("require_preset", ""),
+        ("preset_delete", "user-template"),
+    ]
 
 
 def test_legacy_admin_redirect_creates_session_before_dropping_legacy_token(monkeypatch) -> None:
@@ -294,8 +330,8 @@ def test_workspace_session_handoff_preserves_allowed_deep_link_state(monkeypatch
     ]
 
 
-def test_canonical_web_detail_queries_dispatch_to_shared_detail_handlers(monkeypatch) -> None:
-    """规范安全页和日志页带详情选择器时应进入共享壳的详情处理器。"""
+def test_ip_detail_dispatches_and_legacy_logs_redirect_to_task_detail(monkeypatch) -> None:
+    """安全 IP 详情仍走保护处理器，旧日志入口映射到 canonical 任务详情。"""
     instance = object.__new__(Handler)
     instance._query_ip = lambda _parsed: "203.0.113.1"
     calls: list[tuple[str, object]] = []
@@ -305,18 +341,101 @@ def test_canonical_web_detail_queries_dispatch_to_shared_detail_handlers(monkeyp
         "_protected_route_handle_admin",
         lambda _parsed, *, require_admin, action: calls.append(("ip", action.__name__)),
     )
-    monkeypatch.setattr(
-        web_app,
-        "_protected_route_handle_admin_resource",
-        lambda _parsed, resource_id, *, require_admin, action: calls.append(
-            ("log", (resource_id, action.__name__))
-        ),
-    )
+    redirects = []
+    instance._redirect_legacy_admin_to_workspace = lambda _parsed, target: redirects.append(target)
 
     Handler._handle_admin_web(instance, SimpleNamespace(query="ip=203.0.113.1"), "security")
     Handler._handle_admin_web(instance, SimpleNamespace(query="task_id=task-1"), "logs")
 
-    assert calls == [
-        ("ip", "_handle_ip_detail"),
-        ("log", ("task-1", "_handle_log")),
-    ]
+    assert calls == [("ip", "_handle_ip_detail")]
+    assert redirects == ["/admin/web/tasks?task_id=task-1"]
+
+
+def test_http_lifecycle_logs_unhandled_request_failure_and_reraises(caplog):
+    error = RuntimeError("private token and local path")
+    handler = SimpleNamespace(
+        path="/auth/login?token=private-token",
+        command="POST",
+    )
+
+    def fail_dispatch(_handler, _parsed, _path):
+        raise error
+
+    with caplog.at_level(logging.DEBUG, logger=diagnostics_logging.LOGGER_NAME):
+        with pytest.raises(RuntimeError) as exc_info:
+            dispatch_http_method(
+                handler,
+                route_path=lambda path: path,
+                dispatch=fail_dispatch,
+                authorize=lambda _path: True,
+            )
+
+    assert exc_info.value is error
+    failure = next(
+        record for record in caplog.records
+        if getattr(record, "event", "") == "web.http.request.failed"
+    )
+    assert failure.levelno == logging.ERROR
+    assert failure.stage == "request_dispatch"
+    assert failure.http_method == "POST"
+    assert failure.exception_chain == "RuntimeError"
+    assert "private token and local path" not in caplog.text
+    assert "private-token" not in caplog.text
+    assert "/auth/login" not in caplog.text
+
+
+def test_http_lifecycle_does_not_duplicate_an_owner_failure_diagnostic(caplog):
+    logger = logging.getLogger("docx_tool.web.auth")
+    cause = RuntimeError("private database detail")
+    error = RuntimeError("private request detail")
+    error.__cause__ = cause
+    handler = SimpleNamespace(path="/auth/login", command="POST")
+
+    def fail_dispatch(_handler, _parsed, _path):
+        diagnostics_logging.log_event(
+            logger,
+            logging.ERROR,
+            "web.auth.login.failed",
+            "用户登录数据库操作失败",
+            module="web",
+            component="auth",
+            error=cause,
+        )
+        raise error
+
+    with caplog.at_level(logging.DEBUG, logger=diagnostics_logging.LOGGER_NAME):
+        with pytest.raises(RuntimeError) as exc_info:
+            dispatch_http_method(
+                handler,
+                route_path=lambda path: path,
+                dispatch=fail_dispatch,
+                authorize=lambda _path: True,
+            )
+
+    assert exc_info.value is error
+    events = [getattr(record, "event", "") for record in caplog.records]
+    assert "web.auth.login.failed" in events
+    assert "web.http.request.failed" not in events
+    assert "private database detail" not in caplog.text
+    assert "private request detail" not in caplog.text
+
+
+def test_http_lifecycle_does_not_log_expected_client_disconnect(caplog):
+    handler = SimpleNamespace(path="/download/task", command="GET")
+
+    def fail_dispatch(_handler, _parsed, _path):
+        raise BrokenPipeError("private client detail")
+
+    with caplog.at_level(logging.DEBUG, logger=diagnostics_logging.LOGGER_NAME):
+        with pytest.raises(BrokenPipeError):
+            dispatch_http_method(
+                handler,
+                route_path=lambda path: path,
+                dispatch=fail_dispatch,
+                authorize=lambda _path: True,
+            )
+
+    assert not any(
+        getattr(record, "event", "") == "web.http.request.failed"
+        for record in caplog.records
+    )

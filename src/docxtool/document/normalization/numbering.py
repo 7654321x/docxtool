@@ -118,6 +118,12 @@ def assign_heading_numbering(
             continue
         if paragraph.meta.get("heading2_cont"):
             continue
+        if paragraph.meta.get("unnumbered_heading"):
+            # Keep the structural heading level (and therefore heading-one
+            # typography) without consuming or rendering a visible number.
+            paragraph.meta["numbering"] = ""
+            counters["b"] = counters["c"] = counters["d"] = 0
+            continue
         key = level_map.get(paragraph.type_id)
         if key is None:
             continue

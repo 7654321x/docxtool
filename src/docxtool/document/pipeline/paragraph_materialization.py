@@ -33,6 +33,16 @@ def materialize_non_text_item(item: tuple) -> Optional[ParagraphData]:
             features=None,
             meta={"image_xml": item[1]},
         )
+    if item[0] == "semantic_paragraph_xml":
+        return ParagraphData(
+            text="", type_id="__preserved_source__", original_text="", features=item[2],
+            meta={"paragraph_xml": item[1], "native_numbering": item[2].native_numbering},
+        )
+    if item[0] == "semantic_body_xml":
+        return ParagraphData(
+            text="", type_id="__preserved_block__", original_text="", features=None,
+            meta={"source_element": item[1], "source_part": item[2]},
+        )
     if item[0] == "protected_paragraph_xml":
         caption_text = item[1].text
         return ParagraphData(

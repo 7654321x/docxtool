@@ -1,9 +1,11 @@
 from docx import Document
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
+from lxml import etree
 
 from docxtool.document.engine.preservation import (
     append_body_element,
+    remap_image_relationships,
     sanitize_relationship_xml,
     set_object_caption_zero_spacing,
 )
@@ -53,6 +55,38 @@ def test_append_body_element_inserts_before_body_section_properties() -> None:
     assert children[-1].tag == qn("w:sectPr")
 
 
+def test_remap_image_relationships_preserves_vml_imagedata_without_registered_prefix() -> None:
+    """python-docx 未注册 v 前缀时，旧式 VML 图片关系仍必须复制到目标包。"""
+    source = etree.fromstring(
+        b'<w:p xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" '
+        b'xmlns:v="urn:schemas-microsoft-com:vml" '
+        b'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+        b'<w:r><w:pict><v:shape><v:imagedata r:id="rId7"/></v:shape></w:pict></w:r></w:p>'
+    )
+
+    class RelatedPart:
+        blob = b"legacy-vml-image-bytes"
+
+    class SourcePart:
+        related_parts = {"rId7": RelatedPart()}
+
+    class TargetPart:
+        def __init__(self) -> None:
+            self.blobs = []
+
+        def get_or_add_image(self, stream):
+            self.blobs.append(stream.read())
+            return "rId2", object()
+
+    target = TargetPart()
+    remap_image_relationships(source, SourcePart(), target)
+
+    imagedata = source.find(".//{urn:schemas-microsoft-com:vml}imagedata")
+    assert imagedata is not None
+    assert imagedata.get(qn("r:id")) == "rId2"
+    assert target.blobs == [b"legacy-vml-image-bytes"]
+
+
 def test_set_object_caption_zero_spacing_only_normalizes_spacing() -> None:
     """题注保留对象只归零段前段后，不删除原段落属性。"""
     paragraph = OxmlElement("w:p")
@@ -73,4 +107,27 @@ def test_set_object_caption_zero_spacing_only_normalizes_spacing() -> None:
     assert spacing.get(qn("w:after")) == "0"
     assert spacing.get(qn("w:beforeLines")) == "0"
     assert spacing.get(qn("w:afterLines")) == "0"
-    assert spacing.get(qn("w:beforeAutospacing")) is None
+    assert spacing.get(qn("w:beforeAutospacing")) == "0"
+    assert spacing.get(qn("w:afterAutospacing")) == "0"
+
+
+def test_caption_resolves_source_document_default_theme_only_for_inherited_latin_slots():
+    from copy import deepcopy
+    from docxtool.document.effective_format import ParagraphFormatContext
+    from docxtool.document.engine.special_items import _preserve_caption_latin_defaults
+
+    doc = Document()
+    p = doc.add_paragraph()
+    inherited = p.add_run("2026")
+    direct = p.add_run("ab")
+    direct.font.name = "Courier New"
+    p.add_run("注释")
+    copied = deepcopy(p._p)
+    fmt = ParagraphFormatContext(p)
+    expected, origin = fmt.font_slot(inherited, "ascii")
+    assert expected and origin == "doc_defaults"
+    _preserve_caption_latin_defaults(p, copied)
+    target = copied.findall(qn("w:r"))
+    assert target[0].rPr.rFonts.get(qn("w:ascii")) == expected
+    assert target[1].rPr.rFonts.get(qn("w:ascii")) == "Courier New"
+    assert target[2].rPr is None and inherited._r.rPr is None

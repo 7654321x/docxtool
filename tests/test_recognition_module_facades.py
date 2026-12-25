@@ -14,6 +14,7 @@ def test_candidate_facade_reexports_provider_types() -> None:
     assert candidates.CandidateProvider is providers.CandidateProvider
     assert candidates.StructuralCandidateProvider is providers.StructuralCandidateProvider
     assert candidates.StyleCandidateProvider is providers.StyleCandidateProvider
+    assert candidates.HeadingRecoveryCandidateProvider is providers.HeadingRecoveryCandidateProvider
 
 
 def test_candidate_provider_registration_order_is_stable() -> None:
@@ -22,6 +23,7 @@ def test_candidate_provider_registration_order_is_stable() -> None:
         "structural",
         "key-value",
         "numbering",
+        "heading-recovery",
         "semantic",
         "front-metadata",
         "source-list-numbering",

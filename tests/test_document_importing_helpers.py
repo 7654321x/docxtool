@@ -3,11 +3,15 @@ from __future__ import annotations
 import zipfile
 from xml.etree import ElementTree as ET
 
+import pytest
 from docx import Document
+from docx.enum.style import WD_STYLE_TYPE
 from docx.enum.text import WD_BREAK
 from docx.oxml import OxmlElement
+from docx.oxml.ns import qn
 from lxml import etree
 
+from docxtool.document.importer import DocxImporter
 from docxtool.document.models import DocumentData
 from docxtool.document.importing.images import (
     contains_visible_image,
@@ -27,6 +31,7 @@ from docxtool.document.importing.numbering import (
     word_list_level_prefix,
 )
 from docxtool.document.models import ParagraphFeatures
+from docxtool.document.style_config import StyleRule
 from docxtool.document.importing.relationships import repair_broken_rels
 from docxtool.document.importing.sections import (
     collect_section_header_footer_parts,
@@ -166,6 +171,132 @@ def test_word_list_level_prefix_keeps_native_list_evidence_without_literal_numbe
 
     assert word_list_level_prefix(paragraph._p, paragraph.text) == "@lvl_1"
     assert word_list_level_prefix(paragraph._p, "1.已有字面编号") == ""
+
+
+def test_word_list_level_prefix_ignores_disabled_numbering() -> None:
+    paragraph = Document().add_paragraph("正文内嵌引导句。后续仍是正文。")
+    p_pr = paragraph._p.get_or_add_pPr()
+    num_pr = OxmlElement("w:numPr")
+    ilvl = OxmlElement("w:ilvl")
+    ilvl.set(qn("w:val"), "0")
+    num_id = OxmlElement("w:numId")
+    num_id.set(qn("w:val"), "0")
+    num_pr.extend((ilvl, num_id))
+    p_pr.append(num_pr)
+
+    assert word_list_level_prefix(paragraph._p, paragraph.text) == ""
+
+
+@pytest.mark.parametrize("strategy", ["structural", "strict"])
+def test_disabled_numbering_bold_leads_stay_whole_body_paragraphs(tmp_path, strategy) -> None:
+    source = tmp_path / "disabled-numbering-inline-leads.docx"
+    document = Document()
+    document.add_paragraph("提案工作情况报告")
+    document.add_paragraph("四、深化协同联动，凝聚提案办理整体合力")
+    leads = (
+        ("领导重视是提案工作行稳致远的根本保证。", False),
+        ("严把提案质量是提升履职实效的核心基础。", True),
+        ("闭环跟踪督办是破解提案落实的关键抓手。", False),
+        ("协同联动全过程协商是凝聚共识的重要路径。", True),
+    )
+    body_tail = "后续内容继续说明具体工作安排和实际成效，仍属于同一正文段落。"
+    for lead, disabled_numbering in leads:
+        paragraph = document.add_paragraph()
+        paragraph.add_run(lead).bold = True
+        paragraph.add_run(body_tail)
+        if disabled_numbering:
+            num_pr = OxmlElement("w:numPr")
+            ilvl = OxmlElement("w:ilvl")
+            ilvl.set(qn("w:val"), "0")
+            num_id = OxmlElement("w:numId")
+            num_id.set(qn("w:val"), "0")
+            num_pr.extend((ilvl, num_id))
+            paragraph._p.get_or_add_pPr().append(num_pr)
+    document.save(source)
+
+    data = DocxImporter().load(
+        str(source),
+        StyleRule.from_config(),
+        features={"processing": {"strategy": strategy}},
+        recognition_mode="authoritative",
+    )
+    imported = [
+        item for item in data.paragraphs
+        if item.features is not None
+        and item.features.source_physical_paragraph_index in {2, 3, 4, 5}
+    ]
+
+    assert len(imported) == 4
+    assert [item.type_id for item in imported] == ["body"] * 4
+    assert all(item.meta.get("inline_lead_bold") is True for item in imported)
+    expected_texts = [lead + body_tail for lead, _disabled in leads]
+    assert [item.text for item in imported] == expected_texts
+    assert [item.original_text for item in imported] == expected_texts
+    assert [
+        (item.features.source_start_utf16, item.features.source_end_utf16)
+        for item in imported
+    ] == [(0, len(item.features.source_physical_text)) for item in imported]
+
+
+@pytest.mark.parametrize("strategy", ["strict", "structural"])
+def test_heading_marker_precedes_safe_punctuation_even_with_manual_page(tmp_path, strategy):
+    source = tmp_path / "heading-marker.docx"
+    doc = Document()
+    doc.add_paragraph("测试材料")
+    doc.add_paragraph("一、前一部分")
+    doc.add_paragraph("正文内容完整保留。")
+    doc.add_paragraph("二.存在的问题").add_run().add_break(WD_BREAK.PAGE)
+    doc.add_paragraph("后续正文内容完整保留。")
+    doc.save(source)
+    data = DocxImporter().load(
+        str(source), StyleRule.from_config(),
+        features={"processing": {"strategy": strategy}, "punctuation": {"enabled": True, "mode": "safe"}},
+        recognition_mode="authoritative",
+    )
+    item, = [p for p in data.paragraphs if p.features and p.features.source_physical_paragraph_index == 3]
+    assert item.type_id == "heading1" and item.features.numbering_prefix == "二."
+    assert item.inline_tokens[-1].kind == "page_break"
+
+
+def test_strict_lead_emphasis_uses_source_weight_and_preserves_structural_tokens(tmp_path):
+    source = tmp_path / "strict-inline-leads.docx"
+    doc = Document()
+    doc.add_paragraph("一、工作安排")
+    style = doc.styles.add_style("Lead emphasis", WD_STYLE_TYPE.CHARACTER)
+    style.font.bold = True
+    lead = "统筹推进重点任务。"
+    tail = "各单位按工作计划落实责任，及时协调解决实际问题。"
+    for case in ("inherited", "plain", "whole", "middle", "page_break"):
+        p = doc.add_paragraph()
+        p.add_run(lead, style=style if case in ("inherited", "whole", "page_break") else None)
+        if case == "page_break":
+            p.add_run().add_break(WD_BREAK.PAGE)
+        p.add_run(tail).bold = case in ("whole", "middle")
+    doc.save(source)
+    data = DocxImporter().load(
+        str(source), StyleRule.from_config(), features={"processing": {"strategy": "strict"}},
+        recognition_mode="authoritative",
+    )
+    rows = data.paragraphs[1:]
+    assert data.strict_preservation and [p.text for p in rows] == [lead + tail] * 5
+    assert [bool(p.meta.get("inline_lead_bold")) for p in rows] == [True, False, False, False, True]
+    assert [token.kind for token in rows[-1].inline_tokens] == ["text", "page_break", "text"]
+
+
+def test_strict_neighbours_use_logical_lines_without_changing_physical_sources(tmp_path):
+    doc = Document()
+    lines = ["关于做好重点工作的通知", "一、工作安排", "各单位要按工作计划落实责任，及时协调解决实际问题。",
+             "各项工作应当有序推进。\n市教育局", "", "2026年1月2日", "请有关单位抓好落实，确保工作取得实效。",
+             "市教育局\n2026年1月3日", "附件", "", "工作任务清单"]
+    for line in lines:
+        doc.add_paragraph(line)
+    source = tmp_path / "logical-neighbours.docx"
+    doc.save(source)
+    data = DocxImporter().load(str(source), StyleRule.from_config(), features={"processing": {"strategy": "strict"}},
+                               recognition_mode="authoritative")
+    assert [p.text for p in data.paragraphs] == lines
+    assert [p.features.source_physical_paragraph_index for p in data.paragraphs] == list(range(len(lines)))
+    assert [data.paragraphs[i].type_id for i in (5, 8, 10)] == ["sign_date", "attachment_page_mark", "attachment_title"]
 
 
 def test_heading_style_prefix_supports_chinese_and_english_heading_names() -> None:

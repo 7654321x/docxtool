@@ -35,7 +35,7 @@ def generate(directory: Path) -> tuple[Path, ...]:
     directory.mkdir(parents=True, exist_ok=True)
 
     document = Document()
-    document.add_paragraph("DocxTool WPS 验收：基础标题与正文")
+    document.add_paragraph("WPS一键排版工具验收：基础标题与正文")
     document.add_paragraph("一、总体要求")
     document.add_paragraph("这是可直接判断为正文的脱敏示例内容，用于验证批注和格式应用。")
     _save(document, directory, "01-basic-heading-body.docx")
@@ -108,7 +108,7 @@ def generate(directory: Path) -> tuple[Path, ...]:
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--output-dir", type=Path, default=Path("test_docx") / "wps_validation")
+    parser.add_argument("--output-dir", type=Path, default=Path("var") / "generated-fixtures" / "wps_validation")
     args = parser.parse_args()
     for path in generate(args.output_dir.resolve()):
         print(path)

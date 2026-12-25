@@ -14,6 +14,15 @@ MARK_DISPLAY_MODES = {"agency_with_document", "agency_only"}
 JOINT_MARK_SCOPES = {"all_agencies", "sponsor_only"}
 EXISTING_POLICIES = {"preserve_external"}
 SEPARATOR_STYLES = {"straight", "star"}
+# Use red tones that remain identifiable if WPS exports the mark without its managed style.
+MARK_COLORS = {"FF0000", "C00000", "B22222"}
+MARK_FONT_NAME = "方正小标宋简体"
+MARK_FONT_SIZE_PT = 42.0
+MARK_COLOR = "FF0000"
+SEPARATOR_COLOR = "FF0000"
+DOCUMENT_NUMBER_FONT_NAME = "仿宋_GB2312"
+SIGNER_FONT_NAME = "楷体_GB2312"
+DOCUMENT_NUMBER_FONT_SIZE_PT = SIGNER_FONT_SIZE_PT = 16.0
 
 MAX_AGENCIES = 10
 MAX_AGENCY_NAME = 80
@@ -31,6 +40,13 @@ def default_letterhead_config() -> dict:
         "document_direction": "downward",
         "issuance_mode": "single",
         "mark_display_mode": "agency_with_document",
+        "mark_font_name": MARK_FONT_NAME,
+        "mark_font_size_pt": MARK_FONT_SIZE_PT,
+        "mark_color": MARK_COLOR,
+        "document_number_font_name": DOCUMENT_NUMBER_FONT_NAME,
+        "document_number_font_size_pt": DOCUMENT_NUMBER_FONT_SIZE_PT,
+        "signer_font_name": SIGNER_FONT_NAME,
+        "signer_font_size_pt": SIGNER_FONT_SIZE_PT,
         "joint_mark_scope": "all_agencies",
         "agencies": [
             {
@@ -44,6 +60,7 @@ def default_letterhead_config() -> dict:
         "document_number": {"agency_code": "", "year": None, "sequence": None},
         "signers": [],
         "separator_style": "straight",
+        "separator_color": SEPARATOR_COLOR,
         "auto_recognize": False,
         "existing_policy": "preserve_external",
         "replace_managed": False,
@@ -104,6 +121,12 @@ def _text(field: str, value, maximum: int, *, required: bool = False) -> str:
     return normalized
 
 
+def _font_size(field: str, value, minimum: int, maximum: int):
+    if not isinstance(value, (float, int)) or not minimum <= value <= maximum or value * 2 % 1 != 0:
+        _error(f"letterhead.{field}", f"字号须为 {minimum} 至 {maximum} 磅，以 0.5 磅为步长")
+    return value
+
+
 def normalize_letterhead_config(value) -> dict:
     """Validate and return a privacy-safe normalized copy.
 
@@ -131,6 +154,16 @@ def normalize_letterhead_config(value) -> dict:
         raw.get("mark_display_mode", "agency_with_document"),
         MARK_DISPLAY_MODES,
     )
+    mark_font_name = _text("letterhead.mark_font_name", raw.get("mark_font_name", MARK_FONT_NAME),
+                           80, required=True)
+    mark_font_size_pt = _font_size("mark_font_size_pt", raw.get("mark_font_size_pt", MARK_FONT_SIZE_PT), 26, 72)
+    number_font = _text("letterhead.document_number_font_name",
+                        raw.get("document_number_font_name", DOCUMENT_NUMBER_FONT_NAME), 80, required=True)
+    number_size = _font_size("document_number_font_size_pt",
+                             raw.get("document_number_font_size_pt", DOCUMENT_NUMBER_FONT_SIZE_PT), 10, 36)
+    signer_font = _text("letterhead.signer_font_name", raw.get("signer_font_name", SIGNER_FONT_NAME), 80, required=True)
+    signer_size = _font_size("signer_font_size_pt", raw.get("signer_font_size_pt", SIGNER_FONT_SIZE_PT), 10, 36)
+    mark_color = _enum("letterhead.mark_color", raw.get("mark_color", MARK_COLOR), MARK_COLORS)
     joint_mark_scope = _enum(
         "letterhead.joint_mark_scope",
         raw.get("joint_mark_scope", "all_agencies"),
@@ -143,6 +176,9 @@ def normalize_letterhead_config(value) -> dict:
     )
     replace_managed = _strict_bool(
         "letterhead.replace_managed", raw.get("replace_managed", False)
+    )
+    separator_color = _enum(
+        "letterhead.separator_color", raw.get("separator_color", SEPARATOR_COLOR), MARK_COLORS
     )
     separator_style = _enum(
         "letterhead.separator_style",
@@ -322,6 +358,13 @@ def normalize_letterhead_config(value) -> dict:
         "document_direction": direction,
         "issuance_mode": issuance_mode,
         "mark_display_mode": mark_display_mode,
+        "mark_font_name": mark_font_name,
+        "mark_font_size_pt": mark_font_size_pt,
+        "mark_color": mark_color,
+        "document_number_font_name": number_font,
+        "document_number_font_size_pt": number_size,
+        "signer_font_name": signer_font,
+        "signer_font_size_pt": signer_size,
         "joint_mark_scope": joint_mark_scope,
         "agencies": agencies,
         "document_number": {
@@ -331,6 +374,7 @@ def normalize_letterhead_config(value) -> dict:
         },
         "signers": signers,
         "separator_style": separator_style,
+        "separator_color": separator_color,
         "auto_recognize": auto_recognize,
         "existing_policy": existing_policy,
         "replace_managed": replace_managed,

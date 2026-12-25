@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -16,6 +17,61 @@ def test_managed_storage_usage_deduplicates_nested_roots(tmp_path) -> None:
     (nested / "two.bin").write_bytes(b"4567")
 
     assert storage_capacity.managed_storage_usage_bytes([root, nested]) == 7
+
+
+def test_root_symlink_is_not_resolved_and_counted_as_managed_storage(tmp_path) -> None:
+    target = tmp_path / "target"
+    target.mkdir()
+    (target / "payload.bin").write_bytes(b"x" * 17)
+    link = tmp_path / "managed-link"
+    try:
+        link.symlink_to(target, target_is_directory=True)
+    except (OSError, NotImplementedError) as error:
+        pytest.skip(f"directory symlink creation is unavailable: {type(error).__name__}")
+
+    assert link.is_symlink()
+    assert storage_capacity.managed_storage_usage_bytes([link]) == 0
+    assert storage_capacity.managed_storage_usage_bytes([link, target]) == 17
+
+
+def test_storage_status_accepts_a_precomputed_readiness_measurement(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "managed"
+    root.mkdir()
+    monkeypatch.setattr(
+        storage_capacity,
+        "managed_storage_usage_bytes",
+        lambda _paths: pytest.fail("precomputed readiness usage must be reused"),
+    )
+    monkeypatch.setattr(
+        storage_capacity.shutil,
+        "disk_usage",
+        lambda _path: SimpleNamespace(total=1000, used=0, free=1000),
+    )
+
+    status = storage_capacity.storage_capacity_status(
+        storage_capacity.StorageCapacityPolicy(100, 1),
+        [root],
+        managed_bytes=17,
+    )
+
+    assert status["managed_bytes"] == 17
+    assert status["capacity_ok"] is True
+
+
+def test_root_symlink_detection_does_not_resolve_the_entry(tmp_path, monkeypatch) -> None:
+    root = tmp_path / "managed-link"
+    monkeypatch.setattr(
+        storage_capacity.Path,
+        "resolve",
+        lambda *_args, **_kwargs: pytest.fail("managed roots must preserve symlink identity"),
+    )
+    monkeypatch.setattr(
+        storage_capacity.Path,
+        "is_symlink",
+        lambda path: path == root,
+    )
+
+    assert storage_capacity.managed_storage_usage_bytes([root]) == 0
 
 
 def test_storage_measurement_fails_closed_when_root_cannot_be_scanned(tmp_path, monkeypatch) -> None:
@@ -139,7 +195,7 @@ def test_storage_reservations_also_protect_the_minimum_free_watermark(
 
 
 def test_finished_output_converts_reservation_and_cleans_only_current_output(
-    monkeypatch,
+    monkeypatch, caplog,
 ) -> None:
     events = []
     monkeypatch.setattr(
@@ -167,15 +223,17 @@ def test_finished_output_converts_reservation_and_cleans_only_current_output(
     monkeypatch.setattr(web_compatibility, "_STORAGE_CAPACITY_POLICY", object(), raising=False)
     monkeypatch.setattr(web_compatibility, "_managed_storage_paths", lambda: [], raising=False)
 
-    result = web_compatibility._validate_task_output_capacity(
-        {
-            "status": "done",
-            "output_path": "outputs/current/result.docx",
-            "output_filename": "result.docx",
-        },
-        reservation_id="process:task-1",
-    )
+    with caplog.at_level(logging.DEBUG, logger="docx_tool"):
+        result = web_compatibility._validate_task_output_capacity(
+            {
+                "status": "done",
+                "output_path": "outputs/current/result.docx",
+                "output_filename": "result.docx",
+            },
+            reservation_id="process:task-1",
+        )
 
+    assert any(getattr(record, "event", "") == "web.storage_capacity.output_rejected" for record in caplog.records)
     assert events == [
         ("release", "process:task-1"),
         ("cleanup", "outputs/current/result.docx"),
@@ -185,7 +243,7 @@ def test_finished_output_converts_reservation_and_cleans_only_current_output(
     assert result["output_path"] == ""
 
 
-def test_finished_output_rejects_when_capacity_measurement_fails(monkeypatch) -> None:
+def test_finished_output_rejects_when_capacity_measurement_fails(monkeypatch, caplog) -> None:
     events = []
     monkeypatch.setattr(
         web_compatibility,
@@ -218,15 +276,17 @@ def test_finished_output_rejects_when_capacity_measurement_fails(monkeypatch) ->
         raising=False,
     )
 
-    result = web_compatibility._validate_task_output_capacity(
-        {
-            "status": "done",
-            "output_path": "outputs/current/result.docx",
-            "output_filename": "result.docx",
-        },
-        reservation_id="process:task-1",
-    )
+    with caplog.at_level(logging.DEBUG, logger="docx_tool"):
+        result = web_compatibility._validate_task_output_capacity(
+            {
+                "status": "done",
+                "output_path": "outputs/current/result.docx",
+                "output_filename": "result.docx",
+            },
+            reservation_id="process:task-1",
+        )
 
+    assert any(getattr(record, "event", "") == "web.storage_capacity.output_measurement.failed" for record in caplog.records)
     assert events == [
         ("release", "process:task-1"),
         ("cleanup", "outputs/current/result.docx"),

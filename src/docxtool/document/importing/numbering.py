@@ -54,6 +54,9 @@ def word_list_level_prefix(paragraph_element, text: str) -> str:
     numPr = pPr.find(_qn('w:numPr'))
     if numPr is None:
         return ""
+    num_id_el = numPr.find(_qn('w:numId'))
+    if num_id_el is not None and num_id_el.get(_qn('w:val'), '') == '0':
+        return ""
     ilvl_el = numPr.find(_qn('w:ilvl'))
     lvl = int(ilvl_el.get(_qn('w:val'), '0')) if ilvl_el is not None else 0
     if literal_digit_numbering_present(text):
@@ -217,31 +220,25 @@ def apply_physical_numbering_features(
     样式。异常吞吐、日志和前缀覆盖规则均与迁移前一致，不解析或新增最终
     标题类型，也不构造新的编号元数据。
     """
-    try:
-        native_numbering = extract_native_numbering(paragraph, ordinal=ordinal)
-        if native_numbering is not None:
-            features.native_numbering = native_numbering
-        word_prefix = (
-            f"@lvl_{native_numbering.ilvl}"
-            if native_numbering is not None and not literal_digit_numbering_present(text)
-            else word_list_level_prefix(paragraph._element, text)
+    native_numbering = extract_native_numbering(paragraph, ordinal=ordinal)
+    if native_numbering is not None:
+        features.native_numbering = native_numbering
+    word_prefix = (
+        f"@lvl_{native_numbering.ilvl}"
+        if native_numbering is not None and not literal_digit_numbering_present(text)
+        else word_list_level_prefix(paragraph._element, text)
+    )
+    if word_prefix and not features.numbering_prefix:
+        features.numbering_prefix = word_prefix
+        debug_logger.debug(
+            "[多级列表] 已保留原生编号事实 ilvl=%s chars=%s",
+            int(word_prefix[5:]),
+            len(text),
         )
-        if word_prefix and not features.numbering_prefix:
-            features.numbering_prefix = word_prefix
-            debug_logger.debug(
-                "[多级列表] 已保留原生编号事实 ilvl=%s chars=%s",
-                int(word_prefix[5:]),
-                len(text),
-            )
-    except Exception:
-        raise
 
-    try:
-        style_prefix = heading_style_prefix(features.style_name)
-        if style_prefix:
-            features.numbering_prefix = style_prefix
-    except Exception:
-        pass
+    style_prefix = heading_style_prefix(features.style_name)
+    if style_prefix:
+        features.numbering_prefix = style_prefix
 
 
 def is_auto_numbered_item(features: Any) -> bool:

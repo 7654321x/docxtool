@@ -1,23 +1,15 @@
-# 本地识别 SDK
+# 本地识别模块接口
 
 `docxtool.sdk` 是面向本机集成的只读 DOCX 识别接口。它不启动 Web 服务、不建立用户会话、不写任务数据库，也不生成排版后的 DOCX。
 
 SDK 的设计用途是让 WPS、Word 加载项或其他本地软件先取得文档结构判断，再由宿主软件调用自身 API 修改当前打开的文档。
 
-## 安装
-
-```pwsh
-python -m build
-pip install dist/docxtool-*.whl
-```
-
-支持 Python 3.8 到 3.10。
+本模块随项目提供，支持 Python 3.8 到 3.10。统一通过 `docxtool.sdk` 导入，不再提供独立命令行入口。
 
 ## Python 调用
 
 ```python
 from docxtool.sdk import (
-    RecognitionRequest,
     recognition_request_from_dict,
     validate_recognition_request,
     recognize_docx,
@@ -52,6 +44,10 @@ print(plan.to_dict())
 `recognition_mode` 支持 `legacy`、`shadow`、`authoritative`。生产集成默认使用 `authoritative`。
 
 可通过 `format_config` 传入与网页端相同的格式配置对象；未传入时使用软件内置默认配置。
+
+## 文件前置处理能力
+
+底层 DOCX 导入将使用 `document/importing/preflight.py` 校验源包并且仅尝试安全修复。调用方在 SDK/WPS 宿主需要先把旧版 `.doc`、`.wps` 文件转换为 DOCX 时，可使用 `docxtool.application.formats.prepare_document(source, host=..., converters=...)` 及已登记的 `ConverterRegistry`，该函数是上下文管理器，在退出时清理其任务临时目录。未提供显式转换器的 Web/SDK 不自动支持 `.doc`、`.wps`；缺失但仍被正文引用的图片关系不自动删除，并返回稳定修复错误码。`recognize_docx()` 的 JSON 协议及当前公开签名保持不变。
 
 ## 返回结果
 
@@ -175,42 +171,11 @@ Python 与 WPS TypeScript 端共用的脱敏金标为
 重复文本歧义按物理段落组局部处理。`binding.physical_paragraphs` 会列出
 每组候选宿主段落、最终状态与证据，不会让一个歧义组污染其他唯一段落。
 
-## 命令行
+## 调用结果
 
-```pwsh
-docxtool-recognize input.docx --mode structural --output recognition-plan.json
-```
-
-`--config format.json` 可传入格式配置文件。命令行输出同样不包含正文。
-`--include-text` 与 `--include-raw-text` 均需显式开启；后者仅限本机调试。
-使用 `--host-snapshot snapshot.json` 可在同一次调用中输出脱敏绑定结果。
-
-`2.0` 起新增跨语言统一入口：
-
-```pwsh
-docxtool-sdk manifest
-docxtool-sdk recognize --source input.docx --request request.json --output plan.json
-docxtool-sdk bind --plan plan.json --snapshot snapshot.json --output binding.json
-docxtool-sdk validate --kind recognition-request --input request.json
-docxtool-sdk validate --kind recognition-plan --input plan.json
-docxtool-sdk validate --kind host-snapshot --input snapshot.json
-docxtool-sdk validate --kind recognition-binding --input binding.json
-docxtool-sdk validate --kind validation-report --input report.json
-docxtool-sdk validate --kind host-snapshot-summary --input snapshot-summary.json
-docxtool-sdk summarize-snapshot --snapshot snapshot.json --output snapshot-summary.json
-```
-
-所有新命令都使用统一 envelope：
-
-```json
-{"ok": true, "data": {}}
-```
-
-失败时返回：
-
-```json
-{"ok": false, "error": {"schema_version": "sdk-error-v1", "code": "INVALID_HOST_SNAPSHOT", "message": "简短错误", "retryable": false, "details": {"path": "snapshot_id"}}}
-```
+通过模块直接获取识别计划与绑定对象，需要传递 JSON 时调用 `.to_dict()`。
+捕获 `docxtool.sdk.DocxToolSdkError` 后使用 `exc.to_dict()` 读取脱敏错误信息。
+输出位置、保存及覆盖策略由宿主决定，识别模块不代写结果文件。
 
 ## ValidationReport
 
@@ -230,7 +195,7 @@ docxtool-sdk summarize-snapshot --snapshot snapshot.json --output snapshot-summa
 
 每个问题只包含稳定错误码、JSON 路径、严重级别和白名单详情，不返回正文、绝对路径或 traceback。`strict=False` 允许未知扩展字段并给 warning；`strict=True` 拒绝未知字段。
 
-`summarize_host_snapshot()` / `docxtool-sdk summarize-snapshot` 只输出脱敏计数摘要，不含 `raw_text`，也不能传给 `bind_recognition_plan()`。
+`summarize_host_snapshot()` 只输出脱敏计数摘要，不含 `raw_text`，也不能传给 `bind_recognition_plan()`。
 
 ## Integration Contract v1
 
@@ -252,7 +217,7 @@ docxtool/resources/schemas/
 ```
 
 Python dataclass 只是该协议的一种实现。宿主不能通过包版本猜测能力，应先调用
-`get_sdk_manifest()` 或 `docxtool-sdk manifest` 检查支持的 contract、schema、
+`get_sdk_manifest()` 检查支持的 contract、schema、
 locator、host-text 和 offset encoding 版本。
 
 ## Stable IDs
@@ -373,7 +338,7 @@ RecognitionPlan + HostSnapshot
 → unresolved: 跳过
 ```
 
-宿主适配器负责快照导出、可见段落提取、稳定 paragraph ID、UTF-16 Range 转换、读回验证、格式写入、用户预览、撤销、备份和错误恢复。DocxTool SDK 不实现这些宿主 API。
+宿主适配器负责快照导出、可见段落提取、稳定 paragraph ID、UTF-16 Range 转换、读回验证、格式写入、用户预览、撤销、备份和错误恢复。本工具 SDK 不实现这些宿主 API。
 
 来源定位与宿主适配最小验证：
 

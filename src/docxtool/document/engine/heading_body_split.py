@@ -11,6 +11,7 @@ from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.text.paragraph import Paragraph
 
+from docxtool.ooxml import replace_first_append
 from docxtool.document.engine.inline import segment_writer
 from docxtool.document.engine.inline_effects import INLINE_HEADING_BODY_MIN_CHARS
 from docxtool.document.engine.paragraph_format import apply_rule_paragraph_format, apply_style_safe
@@ -36,6 +37,8 @@ def apply_inline_heading_body_split(
     split_at: int | None = None,
     remove_heading_period: bool = False,
     body_style_id: str = "DCT-Body",
+    default_spacing_before: float = 0.0,
+    default_spacing_after: float = 0.0,
 ):
     """输出标题正文拆分；传入段落、文本和样式规则，返回正文段落或 None。"""
     period = split_at - 1 if split_at is not None else -1
@@ -53,7 +56,13 @@ def apply_inline_heading_body_split(
     body_paragraph.add_run(body_text)
     set_paragraph_style_id(body_paragraph, body_style_id)
     apply_style_safe(body_paragraph, body_rule)
-    apply_rule_paragraph_format(body_paragraph, body_rule, line_twips)
+    apply_rule_paragraph_format(
+        body_paragraph,
+        body_rule,
+        line_twips,
+        default_spacing_before=default_spacing_before,
+        default_spacing_after=default_spacing_after,
+    )
     properties = body_paragraph._element.get_or_add_pPr()
     widow_control = OxmlElement("w:widowControl")
     widow_control.set(qn("w:val"), "0")
@@ -62,7 +71,7 @@ def apply_inline_heading_body_split(
     contextual_spacing.set(qn("w:val"), "0")
     _set_unique(properties, qn("w:contextualSpacing"), contextual_spacing)
     snap = OxmlElement("w:snapToGrid")
-    snap.set(qn("w:val"), "1")
+    snap.set(qn("w:val"), "0" if body_rule.line_spacing_pt is not None else "1")
     _set_unique(properties, qn("w:snapToGrid"), snap)
     return body_paragraph
 
@@ -85,7 +94,4 @@ def verify_inline_heading_body_pair(
 
 def _set_unique(properties, tag, element) -> None:
     """替换同名子节点；传入父节点、标签和新节点，返回 None。"""
-    old = properties.find(tag)
-    if old is not None:
-        properties.remove(old)
-    properties.append(element)
+    replace_first_append(properties, tag, element)

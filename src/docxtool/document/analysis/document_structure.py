@@ -8,7 +8,7 @@ paragraph types and layout policies.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import Enum
 import re
 from typing import Iterable
@@ -227,6 +227,7 @@ def analyze_document_structure(document_data) -> DocumentStructure:
     """Build a deterministic, read-only structure from ``DocumentData``."""
 
     elements = _collect_elements(document_data.paragraphs)
+    elements = _label_protected_attachment_titles(elements, document_data.paragraphs)
     labels = [BlockKind.UNKNOWN for _ in elements]
 
     front_range = _front_matter_range(elements)
@@ -865,6 +866,76 @@ def _attachment_note_range(elements, signature_range, first_attachment):
     return start, end
 
 
+_ATTACHMENT_DIRECTORY_ITEM_RE = re.compile(r"^(?:附件\s*[:：]\s*)?([1-9][0-9]*)\s*[.．、]\s*(\S.*)$")
+_PROTECTED_ATTACHMENT_TITLE_RE = re.compile(r"^附件\s*([1-9][0-9]*)\s*[:：]\s*(\S.*)$")
+PROTECTED_ATTACHMENT_TITLE_EVIDENCE = "structure:directory-confirmed-protected-attachment"
+_DIRECTORY_ATTACHMENT_START = "structure:directory-confirmed-attachment-start"
+
+
+def _label_protected_attachment_titles(elements, paragraphs):
+    """Expose an evidenced attachment heading without treating the graphic as writable text."""
+    existing_starts = _attachment_starts(elements)
+    first = existing_starts[0] if existing_starts else next((
+        index for index, item in enumerate(elements[:-1])
+        if item.kind == ElementKind.ATTACHMENT_TITLE and _attachment_ordinal(item, 0)
+    ), len(elements))
+    if first == len(elements):
+        return elements
+    declared = {}
+    conflicts = set()
+    for item in elements[:first]:
+        if item.kind != ElementKind.ATTACHMENT_NOTE_ITEM:
+            continue
+        match = _ATTACHMENT_DIRECTORY_ITEM_RE.fullmatch(item.text)
+        if match:
+            number, title = int(match[1]), re.sub(r"\s+", "", match[2])
+            if number in declared and declared[number] != title:
+                conflicts.add(number)
+            declared[number] = title
+    if not declared:
+        return elements
+    in_document = {_attachment_ordinal(elements[start + 1], 0) for start in existing_starts}
+    accepted = 0
+    output = list(elements)
+    if not existing_starts:
+        # A plain first attachment may not have been paginated yet. Its
+        # numbered marker and the following catalogue title establish the boundary.
+        marker = elements[first]
+        ordinal = _attachment_ordinal(marker, 0)
+        next_title = re.sub(r"\s+", "", elements[first + 1].text).strip().rstrip("。")
+        if ordinal in conflicts or not next_title or declared.get(ordinal) != next_title:
+            return elements
+        output[first] = replace(marker, evidence=(*marker.evidence, _DIRECTORY_ATTACHMENT_START))
+        accepted = ordinal
+        in_document.add(ordinal)
+    for index, item in enumerate(elements[first + 1:], first + 1):
+        if item.kind == ElementKind.ATTACHMENT_TITLE:
+            accepted = max(accepted, _attachment_ordinal(item, 0))
+        if item.kind != ElementKind.FIGURE or item.source_index is None:
+            continue
+        paragraph = paragraphs[item.source_index]
+        holder = (getattr(paragraph, "meta", {}) or {}).get("image_xml")
+        headline = str(getattr(holder, "text", "") or "").strip()
+        match = _PROTECTED_ATTACHMENT_TITLE_RE.fullmatch(headline)
+        if not match:
+            continue
+        number = int(match[1])
+        title = declared.get(number)
+        if not title or number <= accepted or number in in_document or number in conflicts:
+            continue
+        visible_title = re.sub(r"\s+", "", match[2]).rstrip("。")
+        suffix = visible_title[len(title):] if visible_title.startswith(title) else None
+        if suffix is None or (suffix and suffix[0] not in "与及（("):
+            continue
+        output[index] = replace(
+            item, kind=ElementKind.ATTACHMENT_TITLE, confidence=0.95,
+            evidence=(*item.evidence, PROTECTED_ATTACHMENT_TITLE_EVIDENCE),
+            text=headline, semantic_type_id="attachment_page_mark",
+        )
+        accepted = number
+    return tuple(output)
+
+
 def _attachment_starts(elements):
     starts = []
     for index, item in enumerate(elements):
@@ -873,6 +944,8 @@ def _attachment_starts(elements):
         previous = index - 1
         if previous >= 0 and elements[previous].kind == ElementKind.PAGE_BREAK:
             starts.append(previous)
+        elif PROTECTED_ATTACHMENT_TITLE_EVIDENCE in item.evidence or _DIRECTORY_ATTACHMENT_START in item.evidence:
+            starts.append(index)
     return starts
 
 
@@ -890,14 +963,16 @@ def _label_attachments(elements, labels, starts):
                 span,
                 titles,
                 tuple(item for item in span.elements if item.kind not in {ElementKind.PAGE_BREAK, ElementKind.ATTACHMENT_TITLE}),
-                True,
+                elements[start].kind == ElementKind.PAGE_BREAK,
             )
         )
     return result
 
 
 def _attachment_ordinal(element, fallback):
-    match = _ATTACHMENT_TITLE_RE.fullmatch(element.text.strip())
+    pattern = (_PROTECTED_ATTACHMENT_TITLE_RE if PROTECTED_ATTACHMENT_TITLE_EVIDENCE in element.evidence
+               else _ATTACHMENT_TITLE_RE)
+    match = pattern.fullmatch(element.text.strip())
     if not match or not match.group(1):
         return fallback
     value = match.group(1)

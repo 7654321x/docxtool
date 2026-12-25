@@ -7,432 +7,306 @@ import vm from "node:vm";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..");
-const html = await readFile(join(root, "resources", "frontend", "pages", "index.html"), "utf8");
-const scriptMatch = html.match(/<script>\s*([\s\S]*?)\s*<\/script>/);
-assert.ok(scriptMatch, "index.html should contain the frontend script");
-
-const elements = new Map();
-let styleDomRows = [];
-
-function fakeClassList() {
-  return {
-    add() {},
-    remove() {},
-    toggle() {},
-  };
-}
-
-function fakeElement(id = "") {
-  if (elements.has(id)) return elements.get(id);
-  const element = {
-    checked: false,
-    classList: fakeClassList(),
-    className: "",
-    dataset: {},
-    download: "",
-    href: "",
-    id,
-    style: {},
-    textContent: "",
-    value: "",
-    addEventListener() {},
-    appendChild() {},
-    click() {},
-    closest() {
-      return null;
-    },
-    querySelector() {
-      return null;
-    },
-    querySelectorAll() {
-      return [];
-    },
-    replaceChildren() {},
-    set innerHTML(value) {
-      this._innerHTML = value;
-    },
-    get innerHTML() {
-      return this._innerHTML || "";
-    },
-  };
-  elements.set(id, element);
-  return element;
-}
-
-function makeStyleDomRows(styleRows) {
-  return styleRows.map((row) => ({
-    dataset: { key: row.key },
-    querySelector(selector) {
-      if (selector === ".style-card-title") return { textContent: row.name };
-      const match = selector.match(/^\[data-field="([^"]+)"\]$/);
-      if (!match) return null;
-      const field = match[1];
-      if (field === "bold") return { checked: !!row.bold };
-      return { value: row[field] ?? "" };
-    },
-  }));
-}
-
-const document = {
-  addEventListener() {},
-  createElement(tag) {
-    return fakeElement(`created-${tag}`);
-  },
-  getElementById(id) {
-    return fakeElement(id);
-  },
-  querySelectorAll(selector) {
-    if (selector === "#styleMatrixBody .style-card-row") return styleDomRows;
-    return [];
-  },
-};
-
-const context = {
-  Blob,
-  Buffer,
-  Date,
-  Error,
-  JSON,
-  Promise,
-  RegExp,
-  TextDecoder,
-  TextEncoder,
-  URL: { createObjectURL: () => "blob:test", revokeObjectURL() {} },
-  alert() {},
-  atob(value) {
-    return Buffer.from(value, "base64").toString("binary");
-  },
-  btoa(value) {
-    return Buffer.from(value, "binary").toString("base64");
-  },
-  console,
-  document,
-  fetch: async () => new Response("{}", { status: 200 }),
-  localStorage: {
-    getItem() {
-      return null;
-    },
-    setItem() {},
-  },
-  prompt() {
-    return "";
-  },
-  setTimeout,
-};
-context.globalThis = context;
-
-const script = scriptMatch[1]
-  .replace(/\nbootstrap\(\);\s*$/, "")
-  .replace("}catch(_){}\n  }\n  status('排版超时", "}catch(error){globalThis.__pollErrors=(globalThis.__pollErrors||[]).concat(String(error&&error.stack||error))}\n  }\n  status('排版超时");
-vm.runInNewContext(
-  `${script}
-globalThis.__frontend = {
-  addLetterheadAgency,
-  addLetterheadSigner,
-  applyConfigToForm,
-  applyLetterheadConfig,
-  collectLetterheadConfig,
-  collectConfig,
-  friendlyError,
-  getLetterheadState: () => ({ agencies: letterheadAgencies, signers: letterheadSigners }),
-  initSettings,
-  normalizeConfig,
-  moveLetterheadAgency,
-  removeLetterheadAgency,
-  renderLetterhead,
-  setIssuanceMode,
-  setLetterheadSponsor,
-  styleRows,
-  upload,
-  runUploadWithEnvironment: async (file, fetchImpl, timeoutImpl) => {
-    fetch = fetchImpl;
-    setTimeout = timeoutImpl;
-    return upload(file);
-  },
-  getUploadState: () => ({
-    message: document.getElementById('msg').textContent,
-    resultVisible: document.getElementById('resultCard').style.display === 'block',
-    lastDownloadUrl,
-    lastDownloadName,
-    pollErrors: globalThis.__pollErrors || [],
-  })
-};
-`,
-  context,
+const html = await readFile(join(root, "src", "frontend", "site", "format.html"), "utf8");
+assert.ok(
+  /<script src="\/assets\/format\.js\?v=[0-9a-f]{16}" defer><\/script>/.test(html),
+  "format.html should load the extracted formatting script",
 );
+const formatScript = await readFile(join(root, "src", "frontend", "site", "assets", "format.js"), "utf8");
+assert.ok(formatScript.trim().length > 0, "format.js should contain the formatting script");
+const officialScript = await readFile(join(root, "src", "frontend", "site", "assets", "official-format-settings-core.js"), "utf8");
+const officialWebAdapter = await readFile(join(root, "src", "frontend", "site", "assets", "official-format-settings-web-adapter.js"), "utf8");
+const officialHtml = await readFile(join(root, "src", "frontend", "site", "assets", "official-format-settings.html"), "utf8");
+const officialCss = await readFile(join(root, "src", "frontend", "site", "assets", "official-format-settings.css"), "utf8");
+const formatCss = await readFile(join(root, "src", "frontend", "site", "assets", "format.css"), "utf8");
+const paperCore = await readFile(join(root, "src", "frontend", "site", "assets", "paper-format-settings-core.js"), "utf8");
+const paperWebAdapter = await readFile(join(root, "src", "frontend", "site", "assets", "paper-format-settings-web-adapter.js"), "utf8");
+const paperHtml = await readFile(join(root, "src", "frontend", "site", "assets", "paper-format-settings.html"), "utf8");
+const settingsHtml = html;
 
-const frontend = context.__frontend;
+const toolCss = await readFile(join(root, "src", "frontend", "site", "assets", "format-tool.css"), "utf8");
+const siteCss = await readFile(join(root, "src", "frontend", "site", "assets", "site.css"), "utf8");
+const downloadCss = await readFile(join(root, "src", "frontend", "site", "assets", "download.css"), "utf8");
+const vueUpload = await readFile(join(root, "src", "frontend", "format-app", "src", "components", "UploadPanel.vue"), "utf8");
+const vueTypes = await readFile(join(root, "src", "frontend", "format-app", "src", "components", "FormatTypeSelector.vue"), "utf8");
 
-frontend.initSettings();
-styleDomRows = makeStyleDomRows(frontend.styleRows);
-
-const defaultConfig = frontend.collectConfig();
-assert.equal(defaultConfig.letterhead.enabled, false);
-assert.equal(defaultConfig.letterhead.agencies.length, 1);
-assert.equal(defaultConfig.letterhead.agencies[0].name, "");
-assert.equal(defaultConfig.letterhead.document_number.agency_code, "");
-assert.equal(defaultConfig.letterhead.document_number.year, null);
-assert.equal(defaultConfig.letterhead.document_number.sequence, null);
-assert.equal(defaultConfig.letterhead.issuance_mode, "single");
-assert.equal(defaultConfig.letterhead.separator_style, "straight");
-assert.equal(defaultConfig.letterhead.replace_managed, true);
-assert.equal(defaultConfig.page_number.position, "outside");
-assert.equal(defaultConfig.page_number.first_page, true);
-assert.equal(defaultConfig.page_number.enabled, true);
-assert.equal(defaultConfig.page_number.font_name, "宋体");
-assert.equal(defaultConfig.page_number.font_size_pt, 14);
-assert.equal(defaultConfig.page_number.bold, false);
-assert.equal(defaultConfig.signature_block.mode, "without_seal");
-assert.equal(defaultConfig.output_suffix, "_排版文件");
-assert.equal(defaultConfig.mode, "smart");
-assert.equal(defaultConfig.processing_mode, "smart");
-assert.equal(defaultConfig.styles.length, 10);
-assert.equal(defaultConfig.styles[9].name, "正文上标");
-assert.equal(Object.hasOwn(defaultConfig.features, "page_number_enabled"), false);
-assert.equal(elements.get("letterheadFields").hidden, true);
-assert.equal(defaultConfig.styles[6].name, "数字");
-assert.equal(defaultConfig.styles[7].name, "字母");
-assert.equal(Object.hasOwn(defaultConfig.styles[6], "size"), false);
-assert.equal(Object.hasOwn(defaultConfig.styles[7], "size"), false);
-
-elements.get("numberSize").value = "小四";
-elements.get("letterSize").value = "五号";
-const selectedConfig = frontend.collectConfig();
-assert.equal(selectedConfig.styles[6].size, "小四");
-assert.equal(selectedConfig.styles[7].size, "五号");
-
-const legacyConfig = {
-  styles: [
-    { name: "主标题", size: "" },
-    {},
-    {},
-    {},
-    {},
-    {},
-    { name: "数字", size: "" },
-    { name: "字母", size: "" },
-  ],
-  page: {},
-};
-const migratedConfig = frontend.normalizeConfig(legacyConfig, { id: "custom", name: "旧模板" });
-assert.equal(migratedConfig.styles[0].size, "");
-assert.equal(Object.hasOwn(migratedConfig.styles[6], "size"), false);
-assert.equal(Object.hasOwn(migratedConfig.styles[7], "size"), false);
-assert.equal(migratedConfig.letterhead.enabled, false);
-assert.equal(migratedConfig.signature_block.mode, "preserve");
-
-const legacyPageNumberConfig = frontend.normalizeConfig(
-  { features: { page_number_enabled: false } },
-  { id: "legacy-page", name: "旧页码模板" },
-);
-assert.equal(legacyPageNumberConfig.page_number.enabled, false);
-const canonicalPageNumberConfig = frontend.normalizeConfig(
-  { features: { page_number_enabled: true }, page_number: { enabled: false, style: "cn_total", position: "center" } },
-  { id: "canonical-page", name: "新版页码模板" },
-);
-assert.equal(canonicalPageNumberConfig.page_number.enabled, false);
-frontend.applyConfigToForm(canonicalPageNumberConfig);
-assert.equal(elements.get("pageNumberEnabled").checked, false);
-assert.equal(elements.get("pageStyle").value, "cn_total");
-assert.equal(elements.get("pagePosition").value, "center");
-frontend.applyConfigToForm(frontend.normalizeConfig(
-  { page_number: { style: "chinese_total", position: "centre" } },
-  { id: "legacy-page-aliases", name: "旧页码别名" },
-));
-assert.equal(elements.get("pageStyle").value, "cn_total");
-assert.equal(elements.get("pagePosition").value, "center");
-
-elements.get("paperSize").value = "Letter";
-elements.get("pageStyle").value = "cn";
-elements.get("pagePosition").value = "right";
-elements.get("outputSuffix").value = "_测试";
-const effectiveGlobalConfig = frontend.collectConfig();
-assert.equal(effectiveGlobalConfig.page.paper_size, "Letter");
-assert.equal(effectiveGlobalConfig.page.width_cm, 21.59);
-assert.equal(effectiveGlobalConfig.page.height_cm, 27.94);
-assert.equal(effectiveGlobalConfig.page_number.style, "cn");
-assert.equal(effectiveGlobalConfig.page_number.position, "right");
-assert.equal(effectiveGlobalConfig.output_suffix, "_测试");
-
-elements.get("signatureBlockMode").value = "with_seal";
-assert.equal(frontend.collectConfig().signature_block.mode, "with_seal");
-elements.get("settingMode").value = "strict";
-assert.equal(frontend.collectConfig().processing_mode, "strict");
-
-assert.match(html, /href="#settingLetterhead"><span>01<\/span>版头设置/);
-assert.match(html, /letterhead-block-head[^>]*><h3>版头设置<\/h3><label class="switch" title="启用版头设置">/);
-assert.doesNotMatch(html, />生成版头</);
-assert.doesNotMatch(html, /生成正文流中的机关标志/);
-assert.doesNotMatch(html, /letterheadDisabledNote/);
-assert.match(html, /当前版本仅支持单一机关发文/);
-assert.doesNotMatch(html, /<option value="joint">联合发文<\/option>/);
-assert.match(html, /<option value="star">五角星型<\/option>/);
-assert.match(html, /href="#settingStyles"><span>02<\/span>段落样式/);
-assert.match(html, /href="#settingGlobal"><span>03<\/span>全局设置/);
-assert.match(html, /href="#settingFeatures"><span>04<\/span>功能开关/);
-assert.match(html, /const API_PREFIX = '\/api'/);
-assert.match(html, /加盖印章版式（不生成印章）/);
-assert.doesNotMatch(html, /<h4>正文上标<\/h4>/);
-assert.doesNotMatch(html, /id="pageLanguage"/);
-assert.doesNotMatch(html, /<option>- 1 -<\/option>|<option>1 \/ n<\/option>/);
-assert.match(html, /fetch\(api\('\/upload'\)/);
-assert.match(html, /'X-Format-Config':base64UrlJson\(config\)/);
-assert.match(html, /'X-Format-Config-Encoding':'base64url-json'/);
-assert.match(html, /<form class="auth-form" id="authForm" autocomplete="on"/);
-assert.match(html, /id="authPassword"[^>]*autocomplete="current-password"/);
-assert.match(html, /authPassword'\)\.autocomplete=registering\?'new-password':'current-password'/);
-assert.doesNotMatch(html, /<form class="auth-form" id="authForm" autocomplete="off"/);
-for (const id of ["styleMatrixBody", "marginTop", "pageNumberEnabled", "specialBold"]) {
-  assert.equal((html.match(new RegExp(`id="${id}"`, "g")) || []).length, 1);
-}
-
-elements.get("letterheadEnabled").checked = true;
-frontend.setIssuanceMode("joint");
-frontend.addLetterheadAgency();
-let letterheadState = frontend.getLetterheadState();
-assert.equal(letterheadState.agencies.length, 1);
-assert.equal(letterheadState.agencies[0].role, "sponsor");
-assert.equal(elements.get("letterheadIssuanceMode").value, "single");
-frontend.removeLetterheadAgency(letterheadState.agencies[0].id);
-assert.equal(frontend.getLetterheadState().agencies.length, 1);
-frontend.addLetterheadAgency();
-letterheadState = frontend.getLetterheadState();
-assert.equal(letterheadState.agencies.length, 1);
-letterheadState.agencies[0].name = "测试机关";
-elements.get("letterheadDirection").value = "upward";
-elements.get("letterheadAgencyCode").value = "测发";
-elements.get("letterheadYear").value = "2026";
-elements.get("letterheadSequence").value = "8";
-frontend.renderLetterhead();
-letterheadState = frontend.getLetterheadState();
-assert.equal(elements.get("letterheadFields").hidden, false);
-assert.equal(letterheadState.agencies[0].role, "sponsor");
-assert.equal(letterheadState.signers.length, 1);
-assert.match(elements.get("previewLetterheadMark").textContent, /测试机关/);
-assert.equal(elements.get("letterheadNumberPreview").value, "测发〔2026〕8号");
-letterheadState.signers[0].name = "张三";
-frontend.addLetterheadSigner(letterheadState.agencies[0].id);
-elements.get("letterheadSeparatorStyle").value = "star";
-const collectedLetterhead = frontend.collectLetterheadConfig();
-assert.equal(collectedLetterhead.issuance_mode, "single");
-assert.equal(collectedLetterhead.document_direction, "upward");
-assert.deepEqual(
-  JSON.parse(JSON.stringify(collectedLetterhead.agencies.map((agency) => agency.order))),
-  [1],
-);
-assert.equal(collectedLetterhead.signers.length, 1);
-assert.equal(collectedLetterhead.separator_style, "star");
-assert.equal(collectedLetterhead.document_number.agency_code, "测发");
-assert.equal(collectedLetterhead.document_number.year, 2026);
-assert.equal(collectedLetterhead.document_number.sequence, 8);
-assert.equal(collectedLetterhead.replace_managed, true);
-
-assert.equal(
-  frontend.friendlyError("styles[6].size: 不能为空", "FORMAT_CONFIG_INVALID", {
-    field: "styles[6].size",
-    reason: "不能为空",
-  }),
-  "排版设置无效：数字字号不能为空。",
-);
-assert.equal(
-  frontend.friendlyError("styles[1].size: 不能为空", "FORMAT_CONFIG_INVALID", {
-    field: "styles[1].size",
-    reason: "不能为空",
-  }),
-  "排版设置无效：styles[1].size 不能为空。",
-);
-
-function webResponse(payload, { ok = true, status = 200, contentType = "application/json" } = {}) {
-  return {
-    ok,
-    status,
-    headers: { get: (name) => name.toLowerCase() === "content-type" ? contentType : null },
-    async json() { return payload; },
-    async blob() { return new Blob([JSON.stringify(payload)], { type: contentType }); },
-  };
-}
-
-async function runUploadScenario(statuses, { download } = {}) {
-  let statusIndex = 0;
-  const observed = [];
-  const paths = [];
-  const fetchImpl = async (url) => {
-    const path = String(url);
-    paths.push(path);
-    if (path.endsWith("/upload")) return webResponse({ task_id: "task-acceptance", status: "queued", queue_ahead: 0 });
-    if (path.includes("/status/")) {
-      const next = statuses[Math.min(statusIndex, statuses.length - 1)];
-      statusIndex += 1;
-      observed.push(next instanceof Error ? "ERROR" : next);
-      if (next instanceof Error) throw next;
-      return webResponse({ status: next });
-    }
-    if (path.includes("/download/")) return download || webResponse("docx", { contentType: "application/vnd.openxmlformats-officedocument.wordprocessingml.document" });
-    throw new Error(`UNEXPECTED_URL:${path}`);
-  };
-  await frontend.runUploadWithEnvironment({
-    name: "acceptance.docx",
-    size: 100,
-    async arrayBuffer() { return new ArrayBuffer(8); },
-  }, fetchImpl, (callback) => { callback(); return 1; });
-  return { ...frontend.getUploadState(), statusCalls: statusIndex, observed, paths };
-}
-
-await test("Web polling waits through 15 seconds queued plus 35 seconds processing", async () => {
-  const result = await runUploadScenario([
-    ...Array(15).fill("queued"),
-    ...Array(35).fill("processing"),
-    "done",
-  ]);
-  assert.equal(result.message, "下载完成");
-});
-
-await test("Web polling waits through 55 seconds processing", async () => {
-  const result = await runUploadScenario([...Array(55).fill("processing"), "done"]);
-  assert.equal(result.message, "下载完成");
-});
-
-for (const terminal of ["failed", "timeout", "interrupted", "expired"]) {
-  await test(`Web renders server terminal state ${terminal} without a client timeout`, async () => {
-    const result = await runUploadScenario([terminal]);
-    assert.notEqual(result.message, "排版超时，请稍后重试或重新上传");
-    assert.equal(result.statusCalls, 1);
-  });
-}
-
-await test("Web polling recovers after one status network error", async () => {
-  const result = await runUploadScenario([new Error("network"), "done"]);
-  assert.deepEqual(result.observed.slice(0, 2), ["ERROR", "done"]);
-  assert.ok(result.paths.some((path) => path.includes("/download/")));
-  assert.equal(result.pollErrors.length, 0, String(result.pollErrors[0] || ""));
-  assert.equal(result.message, "下载完成");
-});
-
-await test("Web stops after three consecutive status network errors", async () => {
-  const result = await runUploadScenario([
-    new Error("network-1"),
-    new Error("network-2"),
-    new Error("network-3"),
-  ]);
-  assert.equal(result.statusCalls, 3);
-  assert.match(result.message, /状态查询连续失败/);
-  assert.equal(result.resultVisible, false);
-});
-
-for (const statusCode of [403, 404, 500]) {
-  await test(`Web rejects JSON download error ${statusCode} instead of saving DOCX`, async () => {
-    const result = await runUploadScenario(["done"], {
-      download: webResponse({ code: "DOWNLOAD_FAILED", error: "download failed" }, { ok: false, status: statusCode }),
+for (const [label, receipt, expectedReason] of [
+  ["broken JSON", () => Promise.reject(new SyntaxError()), "invalid_json"],
+  ["missing task id", async () => ({}), "invalid_task_id"],
+  ["valid task id", async () => ({ task_id: "5043ee4c-5092-4293-a7f9-b567635dae63" }), null],
+]) {
+  test("Web upload handles " + label + " without using stale progress", async () => {
+    const source = formatScript.slice(formatScript.indexOf("async function upload(f)"), formatScript.indexOf("function triggerDownload"));
+    const urls = [];
+    const phases = [];
+    const warnings = [];
+    const context = vm.createContext({
+      uploadInProgress: false, maxUploadSizeMb: 10, document_type: "official",
+      publishShell() {}, updateFormatContext() {}, renderFormatTypes() {},
+      setTaskPhase(phase) { phases.push(phase); },
+      ensureOfficialSettingsReady: async () => {}, safeCollectConfig: () => ({}),
+      getWebDeviceId() {}, templateStore: [], currentPresetId: "", normalizePresetId: x => x,
+      document: { getElementById: () => null }, templateType: () => "builtin", base64UrlJson: () => "e30",
+      console: { warn: (...args) => warnings.push(args) }, warnSuffix: () => "", friendlyError: x => x,
+      api: x => x, setTimeout: callback => callback(),
+      async fetch(url) {
+        urls.push(url);
+        if (url === "/upload") return { ok: true, status: 200, json: receipt };
+        return { ok: true, json: async () => ({ status: "failed", message: "intentional test terminal state" }) };
+      },
     });
-    assert.equal(result.resultVisible, false);
-    assert.notEqual(result.message, "下载完成");
+    await vm.runInContext(source + ' ;upload({name: "sample.docx", size: 100})', context);
+    assert.equal(context.uploadInProgress, false);
+    assert.equal(phases.at(-1), "failed");
+    if (expectedReason) {
+      assert.deepEqual(urls, ["/upload"]);
+      assert.equal(warnings[0][0], "[WEB][upload] web.upload.receipt.invalid");
+      assert.equal(warnings[0][1].reason, expectedReason);
+      assert.equal(phases.includes("queued"), false);
+    } else {
+      assert.ok(urls[1]?.startsWith("/v2/status/5043ee4c-5092-4293-a7f9-b567635dae63?"));
+      assert.equal(warnings.length, 0);
+    }
   });
 }
 
-await test("Web rejects a successful download with the wrong content type", async () => {
-  const result = await runUploadScenario(["done"], {
-    download: webResponse("not-docx", { contentType: "text/plain" }),
-  });
-  assert.match(result.message, /未返回 DOCX 文件/);
-  assert.equal(result.resultVisible, false);
+test("Full-width workspace keeps settings as a modal and moves actions to the compact footer", () => {
+  assert.match(html, /class="format-fullwidth-container"/);
+  assert.match(html, /id="formatActionsHost"/);
+  assert.match(html, /id="homeTemplateSelect"/);
+  assert.match(html, /id="paperRuleTemplateSelect"/);
+  assert.match(html, /id="settingsModal" role="dialog"/);
+  assert.doesNotMatch(html, /class="page-hero format-hero"/);
+  assert.match(html, /format-tool\.css\?v=/);
+  assert.match(toolCss, /\.format-workspace\{display:flex;flex-direction:column/);
+  assert.match(toolCss, /\.format-upload-section\{display:flex;flex-direction:column/);
+  assert.match(toolCss, /\.format-text-editor\{display:block;width:100%/);
+  assert.match(toolCss, /@media\(max-width:640px\)/);
+});
+
+test("Formatting home shares the download page palette without shrinking the editor", () => {
+  assert.match(html, /class="format-brand-group">\s*<a class="brand"[\s\S]*?<\/a>\s*<h1 id="format-page-title">在线排版<\/h1>/);
+  assert.match(vueUpload, /上传 Word<\/button>\s*<\/div>/);
+  assert.doesNotMatch(vueUpload, /class="format-input-description"/);
+  assert.match(siteCss, /--primary:#174c43;--primary-hover:#236458/);
+  assert.match(downloadCss, /\.download-page\{background:var\(--bg\)\}/);
+  assert.match(toolCss, /\.format-shell\{[^}]*background:var\(--bg\)\}/);
+  assert.match(toolCss, /\.format-shell \.site-header>\.container\{width:var\(--workspace-width\)/);
+  assert.match(toolCss, /--workspace-width:min\(1360px,calc\(100% - 48px\)\)/);
+  assert.match(toolCss, /\.format-type-tab\.active\{[^}]*background:var\(--primary-bg\)/);
+  assert.match(siteCss, /\.btn\{[^}]*background:var\(--primary\)/);
+  assert.doesNotMatch(toolCss, /\.format-vue-primary-actions \.btn-primary\{[^}]*background:/);
+  assert.match(toolCss, /\.format-text-editor:focus\{[^}]*border-color:var\(--primary\)/);
+  assert.doesNotMatch(toolCss, /#1758ec|#175bf2|#1a58e7|#eaf1ff/);
+  assert.match(toolCss, /@media\(max-width:900px\)/);
+  assert.match(toolCss, /@media\(max-width:640px\)/);
+  assert.match(toolCss, /@media\(prefers-reduced-motion:reduce\)/);
+});
+
+test("Formatting UI provides document type choices, paste/upload modes and preserved settings", () => {
+  assert.match(vueTypes, /:aria-pressed="type.id === selectedId"/);
+  assert.match(vueTypes, /class="format-type-tab"/);
+  assert.match(vueUpload, /粘贴文字/);
+  assert.match(vueUpload, /上传 Word/);
+  assert.match(vueUpload, /start-text-format/);
+  assert.match(vueUpload, /send\('open-settings'\)/);
+  assert.match(vueUpload, /Teleport to="#formatActionsHost"/);
+  assert.match(officialHtml, /id="templateSelect"/);
+  assert.match(settingsHtml, /id="paperSettingsView"/);
+});
+
+test("Official Web table dimensions use a responsive two-column row", () => {
+  const tableRow = officialHtml.match(/<div class="table-dimensions-grid">([\s\S]*?)<\/div>\s*<\/div>\s*<\/section>/);
+  assert.ok(tableRow, "table dimensions must share the same row");
+  assert.match(tableRow[1], /<label for="tableWidthPct">表格宽度<\/label>/);
+  assert.match(tableRow[1], /<label for="tableCellMarginCm">单元格内边距<\/label>/);
+  assert.match(officialCss, /\.official-settings-root \.table-dimensions-grid\s*\{[^}]*grid-template-columns:repeat\(2,minmax\(0,1fr\)\)/s);
+  assert.match(officialCss, /@media\s*\(max-width:620px\)\s*\{[^}]*\.official-settings-root \.table-dimensions-grid\s*\{grid-template-columns:minmax\(0,1fr\)\}/s);
+});
+
+test("Official Web template add flow uses real custom templates without legacy placeholders", () => {
+  assert.doesNotMatch(officialScript, /id:'custom',name:'自定义设置'/);
+  assert.match(officialWebAdapter, /DEFAULT_CUSTOM_TEMPLATE_NAME='自定义设置'/);
+  assert.match(officialWebAdapter, /function nextCustomTemplateName\(\)/);
+  assert.match(officialWebAdapter, /suffix\+=1/);
+  assert.doesNotMatch(officialWebAdapter, /openTemplateCreateDialog|templateCreateModal|trim\(\)\|\|\'新的排版模板\'/);
+  assert.doesNotMatch(formatScript, /templateCreateModal|closeTemplateCreateDialog/);
+  assert.match(officialHtml, /data-action="create-template">＋ 添加模板<\/button>/);
+  assert.doesNotMatch(officialHtml, /data-action="save-(?:new-)?template"/);
+  assert.match(officialHtml, /id="wpsProfileDelete"[^>]*data-action="delete-template"[^>]*disabled/);
+  assert.doesNotMatch(officialHtml.match(/<button id="wpsProfileDelete"[^>]*>/)?.[0] || "", /\shidden(?:\s|>)/);
+  assert.match(officialHtml, /data-action="save">保存设置<\/button>/);
+  assert.doesNotMatch(officialWebAdapter, /querySelector\('\[data-action="save-template"\]'\)/);
+  assert.match(officialWebAdapter, /deleteButton\.hidden=false;deleteButton\.disabled=!custom/);
+  assert.doesNotMatch(settingsHtml, /data-action="save-(?:new-)?template"/);
+  assert.match(settingsHtml, /data-action="delete-template"/);
+  assert.doesNotMatch(settingsHtml, /id="templateCreateModal"|value="新的排版模板"/);
+});
+
+test("Official Web template operation errors have an accessible Web-only dialog region", () => {
+  assert.match(officialHtml, /id="webTemplateOperationError"[^>]*role="alert"[^>]*aria-live="assertive"[^>]*hidden/);
+  assert.match(officialCss, /body:not\(\[data-host="wps"\]\) \.web-only-inline:not\(\[hidden\]\)/);
+  assert.match(officialCss, /\.web-only-inline\s*\{\s*display:\s*none !important/);
+  assert.match(officialCss, /\.official-settings-root > \.template-operation-error:not\(\[hidden\]\)/);
+  assert.match(officialWebAdapter, /function showTemplateOperationError\(operation,stage='unexpected',message=''\)/);
+  assert.doesNotMatch(officialWebAdapter, /status\(error\?\.message\|\|/);
+});
+
+test("Official Web embeds WPS-named page header/footer margin controls", () => {
+  const embedded = html.split("<!-- DOCXTOOL_EMBED_OFFICIAL_SETTINGS_START -->")[1]
+    .split("<!-- DOCXTOOL_EMBED_OFFICIAL_SETTINGS_END -->")[0].trim();
+  assert.equal(embedded, officialHtml.trim());
+  assert.match(officialHtml, /<label for="headerTopCm">页眉上边距（厘米）<\/label><input id="headerTopCm" type="number"[^>]*value="1.50"/);
+  assert.match(officialHtml, /<label for="footerBottomCm">页脚下边距（厘米）<\/label><input id="footerBottomCm" type="number"[^>]*value="2.50"/);
+  assert.match(officialScript, /header_top_cm:collectPageDistance\('headerTopCm'/);
+  assert.match(officialScript, /footer_bottom_cm:collectPageDistance\('footerBottomCm'/);
+  assert.match(officialScript, /setPageDistance\('headerTopCm',page.header_top_cm,1.5\)/);
+  assert.match(officialScript, /setPageDistance\('footerBottomCm',page.footer_bottom_cm,2.5\)/);
+});
+
+test("Official Web page layout keeps margins first and like settings in three rows", () => {
+  const markup=officialHtml.split('class="official-form-grid official-form-grid-4 page-layout-grid">')[1];
+  assert.ok(markup);
+  const actual=[...markup.matchAll(/^\s*<div class="field[^"]*"><label for="([^"]+)"/gm)].slice(0,11).map(x=>x[1]);
+  assert.deepEqual(actual,["marginTop","marginBottom","marginLeft","marginRight","paperSize","lineSpacing","linesPerPage","charsPerLine","gridAlign","spaceBefore","spaceAfter"]);
+  assert.match(officialCss,/#settingGlobal \.official-form-grid-4\.page-layout-grid\{\s*grid-template-columns:repeat\(4,minmax\(0,1fr\)\)/);
+  assert.match(officialCss,/#settingGlobal \.page-layout-grid \.line-spacing-field\{\s*grid-column:auto/);
+  assert.match(officialCss,/#settingGlobal \.page-layout-grid \.page-grid-wide\{\s*grid-column:span 2/);
+});
+
+test("Official Web fixed line spacing supports compact decimal entry without shortcut controls", () => {
+  const embedded = html.split("<!-- DOCXTOOL_EMBED_OFFICIAL_SETTINGS_START -->")[1]
+    .split("<!-- DOCXTOOL_EMBED_OFFICIAL_SETTINGS_END -->")[0].trim();
+  assert.equal(embedded, officialHtml.trim(), "Web entry must embed the canonical Official settings");
+  assert.match(officialHtml, /<label for="lineSpacing">网格行距（磅）<\/label>/);
+  assert.match(officialHtml, /class="line-spacing-input-row"><input id="lineSpacing"[^>]*><\/div>/);
+  assert.match(officialHtml, /id="lineSpacing" type="number" min="1" max="200" step="0\.05"/);
+  assert.match(officialCss, /\.line-spacing-input-row input\{\s*width:100%/);
+  assert.match(html, /id="lineSpacing" type="number" min="1" max="200" step="0\.05"/);
+  assert.doesNotMatch(officialHtml, /lineSpacingPreset|line-spacing-presets|lineSpacingHint/);
+  assert.doesNotMatch(html, /lineSpacingPreset|line-spacing-presets|lineSpacingHint/);
+  assert.doesNotMatch(officialScript, /LINE_SPACING_PRESETS|lineSpacingPreset|lineSpacingHint/);
+  assert.match(officialScript, /function collectLineSpacing\(/);
+  assert.match(officialScript, /line_spacing_pt:collectLineSpacing\(\)/);
+  assert.match(officialScript, /setLineSpacingValue\(page\.line_spacing_pt\?\?page\.line_spacing\?\?defaults\.line_spacing_pt\)/);
+  assert.doesNotMatch(officialScript, /lineSpacings=\[\]/);
+  assert.doesNotMatch(officialCss, /line-spacing-presets|line-spacing-hint/);
+  assert.match(officialHtml, /id="lineSpacing"[^>]*title="最多两位小数，按0.05磅递增，范围 1—200 磅"/);
+});
+
+test("Official Web uses seven structure menus and paper-like style property groups", () => {
+  assert.match(officialHtml, /class="settings-workspace official-editor-layout"/);
+  assert.doesNotMatch(officialHtml, /id="officialSectionNumber"/);
+  assert.match(officialHtml, /id="officialSectionTitle">页面与全局</);
+  const sections = [
+    ["settingGlobal", "01", "页面与全局"],
+    ["settingFrontMatter", "02", "文首信息"],
+    ["settingTitles", "03", "标题与正文"],
+    ["settingSpecial", "04", "特殊段落"],
+    ["settingAttachments", "05", "附件"],
+    ["settingSignatures", "06", "落款"],
+    ["settingFeatures", "07", "功能开关"],
+  ];
+  for (const [section, number, label] of sections) {
+    assert.match(officialHtml, new RegExp(`href="#${section}"><span>${number}<\\/span>${label}`));
+    assert.match(officialHtml, new RegExp(`id="${section}"[^>]*data-official-section`));
+  }
+  assert.match(officialHtml, /id="settingLetterhead"/);
+  assert.match(officialHtml, /id="letterheadStatus" role="status" aria-live="polite"/);
+  assert.match(officialScript, /function letterheadPreflight\(/);
+  assert.match(officialScript, /自动识别模式/);
+  assert.match(officialScript, /手动生成尚未就绪/);
+  assert.match(officialCss, /letterhead-status\[data-state="review"\]/);
+  assert.doesNotMatch(officialHtml, /id="settingLetterhead"[^>]*data-official-section/);
+  const frontMatterStart = officialHtml.indexOf('id="settingFrontMatter"');
+  const titlesStart = officialHtml.indexOf('id="settingTitles"');
+  const letterheadStart = officialHtml.indexOf('id="settingLetterhead"');
+  const frontMatterEnd = officialHtml.indexOf("</section>", frontMatterStart);
+  assert.ok(frontMatterStart < titlesStart);
+  assert.ok(frontMatterStart < letterheadStart && letterheadStart < frontMatterEnd);
+  assert.doesNotMatch(officialHtml, /id="officialSectionDescription"/);
+  assert.doesNotMatch(officialHtml, /纸张、页边距、公文网格和段落间距。|统一页码字体、字号、样式与位置。|设置数字、英文字母和正文上标的字体与字号。/);
+  assert.doesNotMatch(officialScript, /function styleDescription\(/);
+  assert.match(officialScript, /description\.hidden=!meta\.description/);
+  for (const section of ["settingTitles", "settingFrontMatter", "settingSpecial", "settingAttachments", "settingSignatures"]) {
+    assert.match(officialHtml, new RegExp(`data-style-section="${section}"`));
+  }
+  assert.match(officialHtml, /for="superscriptFont"/);
+  assert.match(officialHtml, /for="superscriptSize"/);
+  assert.match(officialScript, /const DEFAULT_STYLE_ROWS=\[/);
+  assert.match(officialScript, /settingTitles:\[0,1,2,3,4,5,14\]/);
+  assert.match(officialScript, /settingFrontMatter:\[10,11,12,13\]/);
+  assert.match(officialScript, /settingAttachments:\[17,18,19,20,21\]/);
+  assert.match(officialScript, /font:\{title:'字体与对齐'/);
+  assert.match(officialScript, /paragraph:\{title:'段落与间距'/);
+  assert.match(officialScript, /font:\{title:'字体与对齐',fields:\['font','size','bold','align','lineSpacingPt'\]\}/);
+  assert.match(officialScript, /paragraph:\{title:'段落与间距',fields:\['indent','leftIndent','rightIndent','spacingBefore','spacingAfter'\]\}/);
+  assert.doesNotMatch(officialScript, /title:'行距设置'/);
+  assert.match(officialScript, /settingTitles:'font'/);
+  assert.match(officialScript, /step="0\.05"/);
+  assert.match(officialScript, /leftIndent:'文本之前'/);
+  assert.match(officialScript, /rightIndent:'文本之后'/);
+  assert.match(officialScript, /spacingBefore:'段前'/);
+  assert.match(officialScript, /spacingAfter:'段后'/);
+  assert.match(officialScript, /function mergeStyleConfig\(baseStyle,item,index\)/);
+  assert.match(officialScript, /const styles=styleRows\.map\(\(row,index\)=>mergeStyleConfig\(baseStyles\[index\],styleConfigItem\(row,index\),index\)\)/);
+  assert.doesNotMatch(officialScript, /slice\(0,6\)/);
+  assert.match(officialScript, /if\(index===12\)return '作者 \/ 会议信息'/);
+  assert.match(officialScript, /renderStyleSection\(sectionId\)/);
+  assert.match(officialCss, /\.official-style-groups/);
+  assert.match(officialCss, /\.official-style-matrix/);
+  assert.match(officialCss, /\.official-form-grid-3/);
+  assert.match(formatCss, /#settingsModal \.settings\{[^}]*width:min\(1080px,calc\(100vw - 64px\)\);height:min\(720px,calc\(100vh - 80px\)\)/);
+  assert.doesNotMatch(formatCss, /backdrop-filter:blur\((?:8|10)px\)/);
+});
+assert.match(html, /data-official-settings-static="true"/);
+assert.match(html, /DOCXTOOL_EMBED_OFFICIAL_SETTINGS_START/);
+assert.match(html, /DOCXTOOL_EMBED_PAPER_SETTINGS_START/);
+assert.equal((html.match(/id="templateConflictActions"/g) || []).length, 1);
+assert.equal((html.match(/id="paperConflictActions"/g) || []).length, 1);
+for (const action of ["resolve-template-server", "resolve-template-copy"]) assert.match(officialHtml, new RegExp(`data-action="${action}"`));
+
+test("Web paragraph settings round trip explicit zero, automatic, and global spacing", () => {
+  const context=vm.createContext({});
+  const output=vm.runInContext(officialScript + `
+    const old={font:'宋体',align:'奇右偶左',spacing_before:0,spacing_after_follow_global:true,spacing_after:3};
+    const row=styleRowFromConfig(old,2);
+    const first=mergeStyleConfig(old,styleConfigItem(row,2),2);
+    const next=mergeStyleConfig(first,styleConfigItem({...row,spacingAfter:'自动',spacingBefore:'跟随全局'},2),2);
+    const restored=styleRowFromConfig(next,2);
+    JSON.stringify({first,next,restored,alignmentMarkup:styleFieldControl(2,'align'),
+       label:styleConfigItem(styleRowFromConfig({glossary_label_font:'宋体'},16),16).glossary_label_font,
+       automaticSignature:mergeStyleConfig({right_indent:2},styleConfigItem({...styleRowFromConfig({},22)},22),22)})
+  `,context);
+  const result=JSON.parse(output);
+  assert.equal(result.first.align,"左对齐");
+  assert.equal(result.first.spacing_before,0);
+  assert.equal(result.first.spacing_after_follow_global,true);
+  assert.equal(Object.hasOwn(result.first,"spacing_after"),false);
+  assert.equal(result.restored.spacingBefore,"跟随全局");
+  assert.equal(result.restored.spacingAfter,"自动");
+  assert.equal(Object.hasOwn(result.next,"spacing_after_follow_global"),false);
+  assert.equal(Object.hasOwn(result.automaticSignature,"right_indent"),false);
+  assert.equal(result.label,"宋体");
+  assert.doesNotMatch(result.alignmentMarkup,/奇右偶左/);
+});
+
+test("Web letterhead typography is read from controls and serialized with the active template", () => {
+  for(const id of ["letterheadMarkFont","letterheadMarkSize","letterheadMarkColor","letterheadNumberFont",
+    "letterheadNumberSize","letterheadSignerFont","letterheadSignerSize","letterheadSeparatorColor"]){
+    assert.ok(html.includes('id="'+id+'"'));
+    assert.ok(officialHtml.includes('id="'+id+'"'));
+  }
+  const controls={
+    letterheadMarkFont:{value:"宋体"},letterheadMarkSize:{value:"38.5",validity:{valid:true}},
+    letterheadMarkColor:{value:"C00000"},letterheadSeparatorColor:{value:"B22222"},
+    letterheadNumberSize:{value:"18",validity:{valid:true}}
+  };
+  const context=vm.createContext({document:{getElementById:id=>controls[id]??null}});
+  const saved=JSON.parse(vm.runInContext(officialScript+';JSON.stringify(collectLetterheadConfig())',context));
+  assert.equal(saved.mark_font_name,"宋体");
+  assert.equal(saved.mark_font_size_pt,38.5);
+  assert.equal(saved.mark_color,"C00000");
+  assert.equal(saved.separator_color,"B22222");
+  assert.equal(saved.document_number_font_size_pt,18);
 });

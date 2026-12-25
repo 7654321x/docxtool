@@ -57,3 +57,32 @@ def client_ip(headers, client_address, *, trust_proxy_headers: bool, trusted_pro
     if is_ip(x_real_ip):
         return x_real_ip
     return socket_ip
+
+
+def client_ip_location(
+    headers,
+    client_address,
+    *,
+    trust_proxy_headers: bool,
+    trusted_proxy_ips,
+) -> dict[str, str]:
+    """Read only location headers supplied by a trusted Cloudflare Worker."""
+    if not trusted_proxy_source(
+        client_address,
+        trust_proxy_headers=trust_proxy_headers,
+        trusted_proxy_ips=trusted_proxy_ips,
+    ):
+        return {}
+    result = {}
+    for key, header in (
+        ("country", "X-DocxTool-IP-Country"),
+        ("region", "X-DocxTool-IP-Region"),
+        ("city", "X-DocxTool-IP-City"),
+    ):
+        value = headers.get(header, "") if headers else ""
+        if not isinstance(value, str):
+            continue
+        value = value.strip()[:120]
+        if value and not any(ord(character) < 32 for character in value):
+            result[key] = value
+    return result

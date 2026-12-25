@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import base64
 import json
+import logging
 
 import pytest
 
+from docxtool.document.configuration import validation as config_validation
 from docxtool.document.style_config import PageSettings, StyleRule, load_rules_and_settings
 from docxtool.paths import default_format_config_path
 from docxtool.web import app as server
@@ -58,6 +60,22 @@ def test_default_format_config_is_valid_x_format_config() -> None:
     assert rules[17].spacing_before == 1.0
     assert rules[18].spacing_before == 0.0
     assert decoded == data
+
+
+def test_default_format_config_load_failure_is_logged_without_path(monkeypatch, tmp_path, caplog) -> None:
+    missing = tmp_path / "private-default-format.json"
+    monkeypatch.setattr(config_validation, "default_format_config_path", lambda: missing)
+
+    with caplog.at_level(logging.DEBUG, logger="docx_tool"):
+        assert config_validation.load_default_format_config() == {}
+
+    failure = next(
+        record
+        for record in caplog.records
+        if getattr(record, "event", "") == "document.config.default_load.failed"
+    )
+    assert failure.error_type == "FileNotFoundError"
+    assert str(missing) not in caplog.text
 
 
 def test_explicit_empty_style_size_is_rejected_as_x_format_config() -> None:

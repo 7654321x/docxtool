@@ -131,11 +131,11 @@ def test_invalid_processing_mode_is_rejected() -> None:
     assert error.value.field == "processing.mode"
 
 
-def test_default_format_uses_without_seal_signature_layout() -> None:
+def test_default_format_uses_with_seal_signature_layout() -> None:
     config = json.loads(default_format_config_path().read_text(encoding="utf-8"))
 
     assert load_rules_and_settings(config)[2]["signature_block"] == {
-        "mode": "without_seal"
+        "mode": "with_seal"
     }
 
 

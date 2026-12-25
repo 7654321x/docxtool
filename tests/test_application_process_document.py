@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import functools
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from docxtool.application.official_document import OfficialDocumentStageError
 from docxtool.application.process_document import (
     _call_exporter_compat,
     process_uploaded_docx_task,
@@ -169,6 +171,80 @@ def test_process_uploaded_docx_task_returns_done_result(tmp_path: Path) -> None:
     ]
 
 
+def test_process_uploaded_docx_task_uses_canonical_official_entry_points(
+    tmp_path: Path,
+) -> None:
+    recognition = SimpleNamespace(
+        document=_DocData(),
+        rules=("canonical-rule",),
+        settings=_PageSettings(),
+        features={"numbered_bold_enabled": True},
+    )
+    calls = []
+
+    def recognize(filepath, **kwargs):
+        calls.append(("recognize", filepath, kwargs))
+        return recognition
+
+    def format_recognized(value, output_path, **kwargs):
+        calls.append(("format", value, output_path, kwargs))
+        Path(output_path).write_bytes(b"PK canonical output")
+        return SimpleNamespace(export_stats={"compatibility_warnings": ["canonical"]})
+
+    class UnexpectedImporter:
+        def load(self, *_args, **_kwargs):
+            raise AssertionError("legacy importer called")
+
+    def unexpected_export(*_args, **_kwargs):
+        raise AssertionError("legacy exporter called")
+
+    result, state, _logger = _process_task(
+        tmp_path,
+        recognize_official_document_func=recognize,
+        format_recognized_official_document_func=format_recognized,
+        importer_factory=UnexpectedImporter,
+        export_doc_func=unexpected_export,
+    )
+
+    assert result["status"] == "done"
+    assert result["compatibility_warnings"] == ["canonical"]
+    assert [event[0] for event in calls] == ["recognize", "format"]
+    assert calls[1][1] is recognition
+    assert calls[1][3]["style_profile"] == "docxtool"
+    assert state.get("importer_call") is None
+    assert state["export_calls"] == []
+
+
+def test_process_uploaded_docx_task_maps_canonical_integrity_stage_to_public_error(
+    tmp_path: Path,
+) -> None:
+    recognition = SimpleNamespace(
+        document=_DocData(),
+        rules=(),
+        settings=_PageSettings(),
+        features={},
+    )
+    cause = _IntegrityError("BROKEN", "missing media")
+
+    def recognize(_filepath, **_kwargs):
+        return recognition
+
+    def format_recognized(_recognition, _output_path, **_kwargs):
+        raise OfficialDocumentStageError("integrity_validation") from cause
+
+    result, _state, logger = _process_task(
+        tmp_path,
+        recognize_official_document_func=recognize,
+        format_recognized_official_document_func=format_recognized,
+    )
+
+    assert result["status"] == "error"
+    assert result["error_code"] == "OUTPUT_DOCX_INVALID"
+    assert result["error_message"] == "sanitized:BROKEN: missing media"
+    assert result["paragraphs"] == 2
+    assert logger.errors
+
+
 def test_process_uploaded_docx_task_uses_output_suffix_from_format_config(tmp_path: Path) -> None:
     result, _state, _logger = _process_task(
         tmp_path, format_config={"mode": "smart", "output_suffix": "_最终版"}
@@ -216,9 +292,16 @@ def test_process_uploaded_docx_task_returns_sanitized_internal_error(tmp_path: P
     assert result["recognition_summary"] == {}
     assert state["reset_tokens"]
     assert any(
+        record[2].get("event") == "document.process.failed.diagnostic"
+        and record[2].get("error_type") == "RuntimeError"
+        and record[2].get("exception_chain") == "RuntimeError"
+        and record[3] is False
+        for record in logger.records
+    )
+    assert any(
         record[2].get("event") == "document.process.failed"
         and record[2].get("error_type") == "RuntimeError"
-        and record[3]
+        and record[3] is False
         for record in logger.records
     )
 

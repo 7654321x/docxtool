@@ -2,21 +2,40 @@
 
 from __future__ import annotations
 
+import logging
 import time
 from collections import OrderedDict
 from typing import Any, Callable, MutableMapping, Sequence
 
+from docxtool.document.diagnostics import log_event
 from docxtool.web.client_ip import is_ip
 
 
-def allow(ip: str, *, rate_limit: MutableMapping[str, float], rate_lock, rate_window: int, now: float | None = None) -> bool:
-    """传入 IP、限流桶、锁和窗口秒数，返回本次普通上传频率检查是否允许。"""
+_LOGGER = logging.getLogger("docx_tool.web.rate_limits")
+
+
+def allow(
+    ip: str,
+    *,
+    rate_limit: MutableMapping[str, float],
+    rate_lock,
+    rate_window: int,
+    now: float | None = None,
+    max_buckets: int = 4096,
+) -> bool:
+    """传入 IP、限流桶、锁和窗口秒数，返回允许状态并将桶数量限制在上限内。"""
     current = time.time() if now is None else float(now)
+    bucket_limit = max(1, int(max_buckets))
     with rate_lock:
-        last = rate_limit.get(ip, 0)
-        if current - last < rate_window:
+        last = rate_limit.get(ip)
+        if last is not None and current - last < rate_window:
             return False
+        # Reinsert allowed IPs at the end so the oldest bucket is evicted first.
+        rate_limit.pop(ip, None)
         rate_limit[ip] = current
+        while len(rate_limit) > bucket_limit:
+            oldest_ip = next(iter(rate_limit))
+            rate_limit.pop(oldest_ip, None)
         return True
 
 
@@ -34,6 +53,7 @@ def auth_rate_allow(
     """传入限流作用域、键、窗口和次数上限，返回是否允许及重试等待秒数。"""
     current = time.time() if now is None else float(now)
     bucket_key = f"{scope}:{key}"
+    bucket_limit = max(1, int(max_buckets))
     with rate_lock:
         values = [stamp for stamp in auth_rate_limit.get(bucket_key, []) if current - stamp < window]
         if len(values) >= limit:
@@ -41,7 +61,7 @@ def auth_rate_allow(
         values.append(current)
         auth_rate_limit[bucket_key] = values
         auth_rate_limit.move_to_end(bucket_key)
-        while len(auth_rate_limit) > max_buckets:
+        while len(auth_rate_limit) > bucket_limit:
             auth_rate_limit.popitem(last=False)
     return True, 0
 
@@ -79,11 +99,31 @@ def limit_settings(
     enabled = settings_get("upload_limit_enabled", "0", connect=connect, sql_lock=sql_lock) == "1"
     try:
         window_seconds = int(settings_get("upload_limit_window_seconds", str(default_window_seconds), connect=connect, sql_lock=sql_lock))
-    except ValueError:
+    except ValueError as exc:
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "web.rate_limit.settings.invalid",
+            "上传限流时间窗口配置无效，已回退默认值",
+            module="web",
+            component="rate_limit",
+            fields={"stage": "window_seconds"},
+            error=exc,
+        )
         window_seconds = default_window_seconds
     try:
         count = int(settings_get("upload_limit_count", str(default_count), connect=connect, sql_lock=sql_lock))
-    except ValueError:
+    except ValueError as exc:
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "web.rate_limit.settings.invalid",
+            "上传限流次数配置无效，已回退默认值",
+            module="web",
+            component="rate_limit",
+            fields={"stage": "count"},
+            error=exc,
+        )
         count = default_count
     return {
         "enabled": enabled,

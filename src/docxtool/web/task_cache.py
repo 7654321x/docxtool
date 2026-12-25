@@ -19,8 +19,14 @@ def prune_task_cache(tasks: MutableMapping, max_tasks: int, max_cached_tasks: in
     recent = list(tasks.items())
     active = [(key, value) for key, value in recent if value.get("status") in ACTIVE_STATUSES]
     done = [(key, value) for key, value in recent if value.get("status") not in ACTIVE_STATUSES]
-    ordered = active + done
-    for key, value in ordered[-cache_limit:]:
+    # Active tasks are part of admission accounting and must never be evicted.
+    # The configured cache limit applies to terminal history only when active
+    # entries already consume some or all of the budget.
+    retained = active
+    remaining = max(0, cache_limit - len(active))
+    if remaining:
+        retained.extend(done[-remaining:])
+    for key, value in retained:
         keep[key] = value
     tasks.clear()
     tasks.update(keep)

@@ -133,6 +133,10 @@ def _first_page_policy(options: Mapping[str, Any]) -> str:
 
 
 def _set_footer_distance(section, options: Mapping[str, Any]) -> None:
+    # The Official page-layout owner already wrote the explicit footer distance.
+    # Keep the legacy offset behavior only for independent page-number calls.
+    if options.get("_layout_owns_footer_distance"):
+        return
     if options.get("offset_from_text_mm") is None:
         return
     try:

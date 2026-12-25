@@ -30,11 +30,11 @@ from docxtool.document.importer import DocxImporter  # noqa: E402
 from docxtool.document.letterhead_config import default_letterhead_config  # noqa: E402
 from docxtool.document.style_config import PageSettings, StyleRule  # noqa: E402
 
-INPUT_DIR = ROOT / "test_docx" / "tset1" / "test1"
-TEMPLATE_DIR = ROOT / "test_docx" / "tset1" / "test1正确格式"
-OUTPUT_DIR = ROOT / "test_docx" / "tset1" / "test1测试结果"
-SPECIAL_INPUT_DIR = ROOT / "test_docx" / "test2" / "test2"
-SPECIAL_TEMPLATE_DIR = ROOT / "test_docx" / "test2" / "test2正确格式"
+INPUT_DIR = ROOT / "test_docx" / "test0" / "03_随机格式"
+TEMPLATE_DIR = ROOT / "test_docx" / "专项精选" / "03_参考基准"
+OUTPUT_DIR = ROOT / "var" / "test-runs" / "tset1"
+SPECIAL_INPUT_DIR = ROOT / "test_docx" / "test2" / "初稿"
+SPECIAL_TEMPLATE_DIR = ROOT / "test_docx" / "test2" / "排版终稿"
 SPECIAL_OUTPUT_DIR = ROOT / "test_docx" / "test2" / "测试结果"
 COMPARISON_VERSION = "structural-alignment-v4"
 _DISPATCH_NUMBER_RE = re.compile(r"^(?P<agency_code>.+?)〔(?P<year>\d{4})〕(?P<sequence>\d+)号$")

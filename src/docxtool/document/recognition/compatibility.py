@@ -10,15 +10,15 @@ TYPE_ID_MAP = {
     ParagraphType.TITLE_CONTINUATION: "title_cont",
     ParagraphType.DISPATCH_NUMBER: "dispatch_number",
     ParagraphType.RECIPIENT: "addressing",
-    ParagraphType.ADDRESSING: "addressing",
     ParagraphType.BODY: "body",
     ParagraphType.HEADING_1: "heading1",
     ParagraphType.HEADING_2: "heading2",
     ParagraphType.HEADING_3: "heading3",
     ParagraphType.HEADING_4: "heading4",
-    ParagraphType.KEY_VALUE: "responsibility_line",
+    ParagraphType.KEY_VALUE: "key_value_line",
     ParagraphType.MEETING_META: "meeting_meta",
     ParagraphType.MEETING_TITLE_META: "meeting_title_meta",
+    ParagraphType.MEETING_OCCASION: "location_line",
     ParagraphType.SIGNATURE_ORG: "sign_org",
     ParagraphType.SIGNATURE_DATE: "sign_date",
     ParagraphType.SOURCE_NOTE: "note",
@@ -57,6 +57,11 @@ def to_type_id(paragraph_type: ParagraphType) -> str | None:
     return to_paragraph_type(paragraph_type)
 
 
+def to_format_role(type_id: str) -> str:
+    """Map legacy renderer IDs to the single semantic role used by recognition UI."""
+    return "recipient" if type_id in {"addressing", "recipient"} else type_id
+
+
 # These are deliberately explicit instead of relying on renderer ``dict.get``
 # defaults.  The legacy renderer remains the implementation of the actual
 # style rules, while this table documents the safe compatibility contract.
@@ -66,10 +71,11 @@ RULE_INDEX_MAP = {
     ParagraphType.BODY: 5, ParagraphType.HEADING_1: 1, ParagraphType.HEADING_2: 2,
     ParagraphType.HEADING_3: 3, ParagraphType.HEADING_4: 4, ParagraphType.KEY_VALUE: 5,
     ParagraphType.MEETING_META: 5, ParagraphType.MEETING_TITLE_META: 12,
+    ParagraphType.MEETING_OCCASION: 12,
     ParagraphType.SIGNATURE_ORG: 22,
     ParagraphType.SIGNATURE_DATE: 23, ParagraphType.SOURCE_NOTE: 5,
     ParagraphType.EMBEDDED_DOCUMENT_TITLE: 0, ParagraphType.ATTACHMENT_NOTE: 17,
-    ParagraphType.ATTACHMENT_TITLE: 20, ParagraphType.ADDRESSING: 10,
+    ParagraphType.ATTACHMENT_TITLE: 20,
     ParagraphType.DATE_LINE: 11, ParagraphType.AUTHOR_LINE: 12, ParagraphType.ROLE_NAME: 13,
     ParagraphType.TITLE2: 14, ParagraphType.GLOSSARY_TITLE: 0, ParagraphType.GLOSSARY_ITEM: 16,
     ParagraphType.ATTACHMENT_NOTE_ITEM: 18, ParagraphType.ATTACHMENT_PAGE_MARK: 19,
@@ -86,12 +92,14 @@ STYLE_ID_MAP.update({
     ParagraphType.EMBEDDED_DOCUMENT_TITLE: "DCT-Title", ParagraphType.HEADING_1: "DCT-Heading1",
     ParagraphType.HEADING_2: "DCT-Heading2", ParagraphType.HEADING_3: "DCT-Heading3",
     ParagraphType.HEADING_4: "DCT-Heading4",
-    ParagraphType.RECIPIENT: "DCT-Recipient", ParagraphType.ADDRESSING: "DCT-Recipient",
-    ParagraphType.KEY_VALUE: "DCT-Responsibility", ParagraphType.SIGNATURE_ORG: "DCT-Signature",
+    ParagraphType.RECIPIENT: "DCT-Recipient",
+    ParagraphType.KEY_VALUE: "DCT-Body", ParagraphType.SIGNATURE_ORG: "DCT-Signature",
     ParagraphType.SIGNATURE_DATE: "DCT-Date", ParagraphType.DATE_LINE: "DCT-Date",
     ParagraphType.MEETING_TITLE_META: "DCT-Author",
+    ParagraphType.MEETING_OCCASION: "DCT-Author",
     ParagraphType.ROLE_NAME: "DCT-RoleName", ParagraphType.ATTACHMENT_NOTE: "DCT-AttachmentNote",
     ParagraphType.ATTACHMENT_NOTE_ITEM: "DCT-AttachmentNoteItem", ParagraphType.ATTACHMENT_TITLE: "DCT-AttachmentTitle",
+    ParagraphType.ATTACHMENT_PAGE_MARK: "DCT-AttachmentMark",
     ParagraphType.ATTACHMENT_BODY: "DCT-AttachmentBody",
 })
 

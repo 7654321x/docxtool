@@ -1,10 +1,17 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 import threading
+import json
 from pathlib import Path
 
-from docxtool.web.database_schema import initialize_web_database
+from docxtool.web.admin_auth import get_admin_session, admin_session_hash
+from docxtool.web.database_schema import (
+    ADMIN_SESSION_HASH_MIGRATION_KEY,
+    TASK_FORMAT_MODE_BACKFILL_KEY,
+    initialize_web_database,
+)
 
 
 def _connect_factory(db_path: Path):
@@ -55,7 +62,7 @@ def test_initialize_web_database_creates_core_tables_and_indexes(tmp_path: Path)
         conn.close()
 
     assert seeded == [True]
-    assert {"tasks", "daily_stats", "banned_ips", "settings", "presets", "users", "user_sessions"} <= tables
+    assert {"tasks", "daily_stats", "web_page_visits_daily", "banned_ips", "settings", "presets", "users", "user_sessions"} <= tables
     assert {"idx_tasks_ip", "idx_tasks_created", "idx_presets_owner_visibility"} <= indexes
     assert dict(preset) == {"id": "official_document", "is_system": 1, "is_default": 1}
 
@@ -110,7 +117,7 @@ def test_initialize_web_database_migrates_legacy_presets_without_losing_rows(tmp
     assert rows["official_document"] == ("", "public")
 
 
-def test_initialize_web_database_adds_task_owner_column_for_existing_tasks(tmp_path: Path) -> None:
+def test_initialize_web_database_adds_task_owner_and_web_device_columns_for_existing_tasks(tmp_path: Path) -> None:
     db_path = tmp_path / "tasks.db"
     conn = _connect_factory(db_path)()
     try:
@@ -135,9 +142,122 @@ def test_initialize_web_database_adds_task_owner_column_for_existing_tasks(tmp_p
     conn = _connect_factory(db_path)()
     try:
         columns = _table_columns(conn, "tasks")
-        row = conn.execute("SELECT id, owner_id FROM tasks WHERE id='t1'").fetchone()
+        row = conn.execute("SELECT id, owner_id, web_device_id, ip_location FROM tasks WHERE id='t1'").fetchone()
+        cache_table = conn.execute("SELECT name FROM sqlite_master WHERE type='table' AND name='ip_geolocation_cache'").fetchone()
     finally:
         conn.close()
 
     assert "owner_id" in columns
-    assert dict(row) == {"id": "t1", "owner_id": ""}
+    assert "web_device_id" in columns
+    assert "ip_location" in columns
+    assert cache_table is not None
+    assert dict(row) == {"id": "t1", "owner_id": "", "web_device_id": "", "ip_location": ""}
+
+
+def test_initialize_web_database_backfills_only_explicit_task_format_modes(tmp_path: Path, caplog) -> None:
+    db_path = tmp_path / "legacy-format-mode.db"
+    conn = _connect_factory(db_path)()
+    try:
+        conn.execute(
+            "CREATE TABLE tasks (id TEXT PRIMARY KEY, ip TEXT NOT NULL, created_at TEXT, processing_options TEXT)"
+        )
+        rows = (
+            ("paper", json.dumps({"request_meta": {"format_mode": "paper"}})),
+            ("official", json.dumps({"request_meta": {"format_mode": "official"}})),
+            ("unknown", json.dumps({"request_meta": {"format_mode": "other"}})),
+            ("missing", json.dumps({"request_meta": {"processing_mode": "smart"}})),
+            ("invalid", "{"),
+        )
+        conn.executemany(
+            "INSERT INTO tasks(id,ip,created_at,processing_options) VALUES(?,?,?,?)",
+            [(task_id, "127.0.0.1", "2026-09-01", options) for task_id, options in rows],
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.database"):
+        initialize_web_database(_connect_factory(db_path), threading.Lock(), lambda _conn: None)
+
+    conn = _connect_factory(db_path)()
+    try:
+        values = dict(conn.execute("SELECT id,format_mode FROM tasks").fetchall())
+        marker = conn.execute("SELECT value FROM settings WHERE key=?", (TASK_FORMAT_MODE_BACKFILL_KEY,)).fetchone()
+    finally:
+        conn.close()
+
+    assert values == {"paper": "paper", "official": "official", "unknown": "", "missing": "", "invalid": ""}
+    assert marker["value"] == "done"
+    failure = next(record for record in caplog.records if getattr(record, "event", "") == "web.database.task_mode_backfill.decode.failed")
+    assert failure.error_type == "JSONDecodeError"
+    assert failure.exception_chain == "JSONDecodeError"
+
+
+def test_task_format_mode_backfill_runs_once(tmp_path: Path) -> None:
+    db_path = tmp_path / "format-mode-backfill-once.db"
+    initialize_web_database(_connect_factory(db_path), threading.Lock(), lambda _conn: None)
+
+    conn = _connect_factory(db_path)()
+    try:
+        conn.execute(
+            "INSERT INTO tasks(id,ip,processing_options) VALUES(?,?,?)",
+            ("late-legacy-row", "127.0.0.1", json.dumps({"request_meta": {"format_mode": "paper"}})),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    initialize_web_database(_connect_factory(db_path), threading.Lock(), lambda _conn: None)
+
+    conn = _connect_factory(db_path)()
+    try:
+        row = conn.execute("SELECT format_mode FROM tasks WHERE id='late-legacy-row'").fetchone()
+    finally:
+        conn.close()
+
+    assert row["format_mode"] == ""
+
+
+def test_initialize_web_database_hashes_legacy_admin_sessions_without_invalidating_cookies(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy-admin-sessions.db"
+    conn = _connect_factory(db_path)()
+    try:
+        conn.execute("CREATE TABLE settings(key TEXT PRIMARY KEY,value TEXT DEFAULT '')")
+        conn.execute(
+            """CREATE TABLE admin_sessions(
+                session_id TEXT PRIMARY KEY, csrf_token TEXT NOT NULL,
+                user_agent TEXT DEFAULT '', remote_ip TEXT DEFAULT '',
+                created_at INTEGER NOT NULL, last_seen_at INTEGER NOT NULL,
+                expires_at INTEGER NOT NULL
+            )"""
+        )
+        conn.execute(
+            "INSERT INTO admin_sessions VALUES(?,?,?,?,?,?,?)",
+            ("legacy-cookie-token", "legacy-csrf", "ua", "127.0.0.1", 1, 2, 100),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+    connect = _connect_factory(db_path)
+    initialize_web_database(connect, threading.Lock(), lambda _conn: None)
+    initialize_web_database(connect, threading.Lock(), lambda _conn: None)
+
+    conn = connect()
+    try:
+        stored = conn.execute("SELECT session_id FROM admin_sessions").fetchone()[0]
+        marker = conn.execute(
+            "SELECT value FROM settings WHERE key=?", (ADMIN_SESSION_HASH_MIGRATION_KEY,)
+        ).fetchone()[0]
+    finally:
+        conn.close()
+    session = get_admin_session(
+        "legacy-cookie-token", connect=connect, sql_lock=threading.Lock(),
+        ttl_seconds=60, now_func=lambda: 10,
+    )
+
+    assert stored == admin_session_hash("legacy-cookie-token")
+    assert marker == "done"
+    assert session["session_id"] == "legacy-cookie-token"
+    assert session["csrf_token"] == "legacy-csrf"
+    assert session["expires_at"] == 70

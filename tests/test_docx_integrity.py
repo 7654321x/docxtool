@@ -138,6 +138,22 @@ def test_missing_relationship_target_rejected() -> None:
     assert error.value.code == "MISSING_REL_TARGET"
 
 
+def test_invalid_relationship_target_mode_rejected() -> None:
+    archive = _minimal_docx_bytes(
+        {
+            "word/_rels/document.xml.rels": _rels_xml(
+                _relationship("rId7", "document.xml", target_mode="Bogus"),
+            ),
+        },
+        _document_xml("<w:p><w:hyperlink r:id='rId7'/></w:p>"),
+    )
+
+    with pytest.raises(DocxIntegrityError) as error:
+        validate_docx_integrity(archive)
+
+    assert error.value.code == "BROKEN_RELS"
+
+
 def test_duplicate_relationship_id_rejected() -> None:
     archive = _minimal_docx_bytes(
         {
@@ -288,3 +304,21 @@ def test_missing_content_type_coverage_rejected() -> None:
         validate_docx_integrity(archive)
 
     assert error.value.code == "MISSING_CONTENT_TYPE"
+
+
+def test_unsafe_xml_declaration_after_first_4096_bytes_is_rejected() -> None:
+    padding = "<!--" + ("x" * 5000) + "-->"
+    unsafe_document = (
+        "<?xml version='1.0' encoding='UTF-8'?>"
+        + padding
+        + "<!DOCTYPE w:document [<!ENTITY injected 'unsafe'>]>"
+        + f"<w:document xmlns:w='{W_NS}'><w:body><w:p><w:r><w:t>&injected;</w:t></w:r></w:p>"
+        + "<w:sectPr/></w:body></w:document>"
+    )
+    archive = _minimal_docx_bytes(document_xml=unsafe_document)
+
+    with pytest.raises(DocxIntegrityError) as error:
+        validate_docx_integrity(archive)
+
+    assert error.value.code == "UNSAFE_XML"
+    assert "word/document.xml" in error.value.message

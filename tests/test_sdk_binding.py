@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from pathlib import Path
 
 import pytest
@@ -16,7 +15,6 @@ from docxtool.document.source_tape import (
     canonicalize_host_paragraph_text,
 )
 from docxtool.sdk import bind_recognition_plan, recognize_docx
-from docxtool.sdk.cli import main as sdk_main
 from docxtool.sdk.recognition import _build_plan
 
 
@@ -355,14 +353,10 @@ def test_host_binding_refuses_ambiguous_duplicate_occurrences(tmp_path: Path) ->
     assert "SOURCE_OCCURRENCE_AMBIGUOUS" in binding.blocks[0].binding_warnings
 
 
-def test_sdk_cli_can_bind_a_local_snapshot_without_default_text_output(tmp_path: Path) -> None:
+def test_module_binds_snapshot_without_returning_source_text(tmp_path: Path) -> None:
     source = tmp_path / "source.docx"
-    output = tmp_path / "plan.json"
-    snapshot = tmp_path / "snapshot.json"
     _write_document(source, ["普通正文内容"])
-    snapshot.write_text(json.dumps(_snapshot(["普通正文内容"]), ensure_ascii=False), encoding="utf-8")
-
-    assert sdk_main([str(source), "--host-snapshot", str(snapshot), "--output", str(output)]) == 0
-    payload = json.loads(output.read_text(encoding="utf-8"))
-    assert payload["binding"]["blocks"][0]["binding_status"] == "confirmed"
-    assert "recognized_text" not in payload["data"]["blocks"][0]
+    plan = recognize_docx(source)
+    binding = bind_recognition_plan(plan, _snapshot(["普通正文内容"]))
+    assert binding.blocks[0].binding_status == "confirmed"
+    assert "recognized_text" not in plan.to_dict()["blocks"][0]

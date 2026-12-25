@@ -304,6 +304,8 @@ def build_segment_features(
     child = ParagraphFeatures(
         font_name=parent.font_name,
         font_size_pt=parent.font_size_pt,
+        first_line_indent=parent.first_line_indent,
+        first_line_indent_known=parent.first_line_indent_known,
         bold=parent.bold,
         alignment=parent.alignment,
         style_name=parent.style_name,
@@ -349,6 +351,8 @@ def build_unresolved_empty_segment_features(
     child = ParagraphFeatures(
         font_name=parent.font_name,
         font_size_pt=parent.font_size_pt,
+        first_line_indent=parent.first_line_indent,
+        first_line_indent_known=parent.first_line_indent_known,
         bold=parent.bold,
         alignment=parent.alignment,
         style_name=parent.style_name,

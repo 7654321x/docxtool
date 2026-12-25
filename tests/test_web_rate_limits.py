@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import sqlite3
 import tempfile
 import threading
@@ -72,6 +73,19 @@ def test_allow_uses_time_window() -> None:
     assert allow("203.0.113.8", rate_limit=rate_limit, rate_lock=lock, rate_window=2, now=13)
 
 
+def test_allow_evicts_oldest_bucket_and_keeps_the_configured_capacity() -> None:
+    rate_limit: dict[str, float] = {}
+    lock = threading.Lock()
+
+    for index in range(5):
+        assert allow(
+            f"203.0.113.{index}", rate_limit=rate_limit, rate_lock=lock,
+            rate_window=0, now=100 + index, max_buckets=3,
+        )
+
+    assert list(rate_limit) == ["203.0.113.2", "203.0.113.3", "203.0.113.4"]
+
+
 def test_auth_rate_allow_prunes_window_and_old_buckets() -> None:
     buckets: OrderedDict[str, list[float]] = OrderedDict()
     lock = threading.Lock()
@@ -82,6 +96,32 @@ def test_auth_rate_allow_prunes_window_and_old_buckets() -> None:
     assert not allowed
     assert retry == 8
     assert auth_rate_allow("login", "user", 10, 2, auth_rate_limit=buckets, rate_lock=lock, now=111) == (True, 0)
+
+
+def test_auth_rate_allow_caps_lru_buckets_without_refreshing_denied_entries() -> None:
+    buckets: OrderedDict[str, list[float]] = OrderedDict()
+    lock = threading.Lock()
+
+    for index in range(3):
+        assert auth_rate_allow(
+            "login", f"user-{index}", 100, 1,
+            auth_rate_limit=buckets, rate_lock=lock, now=10 + index, max_buckets=3,
+        ) == (True, 0)
+    assert auth_rate_allow(
+        "login", "user-0", 100, 1,
+        auth_rate_limit=buckets, rate_lock=lock, now=13, max_buckets=3,
+    )[0] is False
+    assert auth_rate_allow(
+        "login", "user-3", 100, 1,
+        auth_rate_limit=buckets, rate_lock=lock, now=14, max_buckets=3,
+    ) == (True, 0)
+
+    assert list(buckets) == ["login:user-1", "login:user-2", "login:user-3"]
+    assert auth_rate_allow(
+        "login", "user-4", 100, 1,
+        auth_rate_limit=buckets, rate_lock=lock, now=15, max_buckets=0,
+    ) == (True, 0)
+    assert len(buckets) == 1
 
 
 def test_settings_and_upload_limit_are_persisted(db_tools) -> None:
@@ -102,6 +142,27 @@ def test_settings_and_upload_limit_are_persisted(db_tools) -> None:
         "window_seconds": 1800,
         "count": 2,
     }
+
+
+def test_invalid_persisted_upload_limit_values_log_safe_fallbacks(db_tools, caplog) -> None:
+    connect, lock = db_tools
+    settings_set("upload_limit_window_seconds", "private-window-value", connect=connect, sql_lock=lock)
+    settings_set("upload_limit_count", "private-count-value", connect=connect, sql_lock=lock)
+
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.rate_limits"):
+        result = limit_settings(
+            connect=connect,
+            sql_lock=lock,
+            default_window_seconds=3600,
+            default_count=10,
+        )
+
+    assert result == {"enabled": False, "window_seconds": 3600, "count": 10}
+    failures = [record for record in caplog.records if getattr(record, "event", "") == "web.rate_limit.settings.invalid"]
+    assert {record.stage for record in failures} == {"window_seconds", "count"}
+    assert all(record.error_type == "ValueError" for record in failures)
+    assert "private-window-value" not in caplog.text
+    assert "private-count-value" not in caplog.text
 
 
 def test_ban_unban_and_activity_queries(db_tools) -> None:

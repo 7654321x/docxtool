@@ -8,11 +8,15 @@ It never changes paragraph text, ordering, or legacy classifications.
 
 from __future__ import annotations
 
-import re
 from statistics import median
 
 from ..features import ParagraphFeatures
-from ...text.front_matter import is_meeting_title_descriptor
+from ...text.front_matter import (
+    is_meeting_agenda_material_marker,
+    is_meeting_occasion_line,
+    is_meeting_title_descriptor,
+)
+from ...text.title_shapes import title_shape_score
 from .front import (
     _FRONT_SCAN_SOFT_THRESHOLD,
     _SPEECH_TITLE_RE,
@@ -21,6 +25,7 @@ from .front import (
     _front_scan_positions,
     _front_semantic_item,
     _front_recipient_line,
+    _front_title_anchor,
     _head_date_line,
     _head_meeting_title_date,
     _head_role_name,
@@ -29,8 +34,26 @@ from .front import (
     _style_name,
     _title_metadata,
 )
-from .model import DocumentContext, HeadingFamily
-from .numbering import _numbering_ordinal
+from .model import (
+    DocumentContext,
+    HeadingFamily,
+    HeadingRecoveryHint,
+    PhysicalFormatBaseline,
+    PhysicalParagraphEvidence,
+)
+from .front_semantics import score_front_line
+from .regions import infer_document_regions
+from .evidence import (
+    _FRONT_TITLE_VISIBLE_LIMIT as _FRONT_TITLE_VISIBLE_LIMIT,
+    _BODY_FIRST_HEADING_LOOKAHEAD as _BODY_FIRST_HEADING_LOOKAHEAD,
+    _context_heading_level,
+    _sibling_font_conflict,
+    _sibling_alignment_conflict,
+    _sibling_indent_conflict,
+    _document_type_title_suffix,
+    _front_titles_before_body_and_first_heading,
+)
+from .numbering import _numbering_ordinal, manual_prose_list_end, parse_damaged_heading_ordinal
 from .tail import (
     _SIGNATURE_NEGATIVE_STARTS,
     _all_tail_bridge,
@@ -45,85 +68,20 @@ from .tail import (
 )
 
 
-_DOCUMENT_TYPE_TITLE_SUFFIX_RE = re.compile(
-    r"(?:决议|决定|命令|公报|公告|通告|意见|通知|通报|报告|请示|批复|议案|函|纪要|令|汇报)"
-    r"(?:[（(][^（）()]{1,12}[）)])?$"
-)
 _DOCUMENT_TYPE_FRONT_VISIBLE_LIMIT = 5
 _PRE_RECIPIENT_TITLE_VISIBLE_LIMIT = 3
-_FRONT_TITLE_VISIBLE_LIMIT = 3
-_BODY_FIRST_HEADING_LOOKAHEAD = 4
 
 
-def _context_heading_level(item: ParagraphFeatures) -> int | None:
-    """Return the canonical heading level used by hierarchy analysis."""
-    if item.heading_shape_level is not None:
-        return item.heading_shape_level
-    return item.native_numbering_level
 
 
-def _document_type_title_suffix(item: ParagraphFeatures) -> bool:
-    """Return whether a short front line ends with a bounded document type."""
-    return bool(
-        4 <= item.text_length <= 60
-        and not item.dispatch_number_match
-        and not item.date_match
-        and not item.recipient_match
-        and not item.key_value_label
-        and not item.attachment_note_match
-        and not item.heading_shape_level
-        and not item.ends_with_sentence_punctuation
-        and not any(mark in item.compact_text for mark in "：:；;")
-        and _DOCUMENT_TYPE_TITLE_SUFFIX_RE.search(item.compact_text)
-    )
 
 
-def _front_titles_before_body_and_first_heading(
-    features: list[ParagraphFeatures],
-) -> set[int]:
-    """Find bounded front title lines supported by prose and a first heading."""
-    semantic_positions = [
-        position for position, item in enumerate(features) if _front_semantic_item(item)
-    ]
-    body_rank = next(
-        (
-            rank
-            for rank, position in enumerate(semantic_positions)
-            if _body_like(features[position])
-            and not features[position].recipient_match
-            and not features[position].key_value_label
-        ),
-        None,
-    )
-    if body_rank is None or not 0 < body_rank <= _FRONT_TITLE_VISIBLE_LIMIT:
-        return set()
 
-    first_heading_level = next(
-        (
-            features[position].heading_shape_level
-            for position in semantic_positions[
-                body_rank + 1 : body_rank + 1 + _BODY_FIRST_HEADING_LOOKAHEAD
-            ]
-            if features[position].heading_shape_level is not None
-        ),
-        None,
-    )
-    if first_heading_level != 1:
-        return set()
 
-    return {
-        position
-        for position in semantic_positions[:body_rank]
-        if 4 <= features[position].text_length <= 60
-        and not features[position].dispatch_number_match
-        and not features[position].date_match
-        and not _front_recipient_line(features[position])
-        and not features[position].key_value_label
-        and not features[position].attachment_note_match
-        and not features[position].heading_shape_level
-        and not features[position].ends_with_sentence_punctuation
-        and not any(mark in features[position].compact_text for mark in "：:；;")
-    }
+
+
+
+
 
 
 def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentContext:
@@ -146,6 +104,9 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
             (),
             (),
             (),
+            PhysicalFormatBaseline(status="weak"),
+            (),
+            (),
         )
 
     body_sizes = [
@@ -154,8 +115,24 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
         if item.weighted_font_size or item.font_size_pt
     ]
     body_size = median(body_sizes) if body_sizes else None
+    front_line_evidences = []
+    for position, item in enumerate(features):
+        previous_position = _previous_semantic_position(features, position - 1)
+        following_position = _next_semantic_position(features, position + 1)
+        previous = features[previous_position] if previous_position is not None else None
+        following = features[following_position] if following_position is not None else None
+        front_line_evidences.append(
+            score_front_line(
+                item,
+                previous=previous,
+                following=following,
+                body_size=body_size,
+            )
+        )
+    front_line_evidences = tuple(front_line_evidences)
     front_scan_positions, front_scan_reason, front_soft_threshold_exceeded = _front_scan_positions(
-        features
+        features,
+        front_line_evidences,
     )
     front_scan_rank = {position: rank for rank, position in enumerate(front_scan_positions)}
     document_type_title_positions = {
@@ -197,6 +174,20 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
         following = features[following_position] if following_position is not None else None
         previous_position = _previous_semantic_position(features, position - 1)
         previous = features[previous_position] if previous_position is not None else None
+        line_evidence = front_line_evidences[position]
+        if line_evidence.evidence:
+            title_scores[position] = line_evidence.title_score
+            title_reasons[position] = line_evidence.evidence
+        semantic_metadata_kind = line_evidence.metadata_kind
+        if (
+            semantic_metadata_kind is not None
+            and front_metadata_kinds[position] is None
+            and (
+                semantic_metadata_kind != "author_line"
+                or line_evidence.title_score < 0.42
+            )
+        ):
+            front_metadata_kinds[position] = semantic_metadata_kind
         within_title_opening_window = bool(
             any(anchor < position for anchor in front_title_anchor_positions)
             and title_opening_window_has_closure
@@ -207,7 +198,43 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
         )
         if not item.compact_text or item.dispatch_number_match or item.recipient_match:
             continue
+        if is_meeting_agenda_material_marker(item.raw_text):
+            # The meeting agenda label identifies this document; the subject
+            # title is a separate paragraph and must remain a MAIN_TITLE.
+            front_metadata_kinds[position] = "meeting_title_meta"
+            title_reasons[position] = (*title_reasons[position], "agenda-material-marker")
+            continue
+        if (
+            is_meeting_occasion_line(item.raw_text)
+            and any(anchor < position for anchor in front_title_anchor_positions)
+            and (
+                (
+                    previous_position is not None
+                    and previous_position in front_title_anchor_positions
+                    and front_metadata_kinds[previous_position] is None
+                )
+                or (
+                    previous_position is not None
+                    and front_metadata_kinds[previous_position]
+                    in {"date_line", "meeting_title_meta", "location_line",
+                        "role_name", "author_line"}
+                )
+            )
+        ):
+            # Position/occasion line follows an established title or its date.
+            # Do not promote an isolated first line or later body occurrence.
+            front_metadata_kinds[position] = "location_line"
+            continue
         if _head_meeting_title_date(item, previous, following):
+            front_metadata_kinds[position] = "meeting_title_meta"
+            continue
+        # A meeting-context line may directly follow the completed title
+        # without a date line (a common official-document title layout).
+        if (
+            previous is not None
+            and _front_title_anchor(previous)
+            and is_meeting_title_descriptor(item.raw_text)
+        ):
             front_metadata_kinds[position] = "meeting_title_meta"
             continue
         if (
@@ -225,6 +252,10 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
             previous,
             following,
             within_title_opening_window=within_title_opening_window,
+            previous_front_metadata_kind=(
+                front_metadata_kinds[previous_position]
+                if previous_position is not None else None
+            ),
         ):
             front_metadata_kinds[position] = "role_name"
             continue
@@ -242,7 +273,7 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
         if item.attachment_note_match or item.key_value_label or _body_like(item):
             continue
         score = 0.12
-        evidence: list[str] = ["front-position"]
+        evidence: list[str] = ["front-position", *line_evidence.evidence]
         if front_scan_rank.get(position) == 0:
             score += 0.13
             evidence.append("first-visible-line")
@@ -251,6 +282,25 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
         if position in document_type_title_positions:
             score += 0.24
             evidence.append("document-type-title-suffix")
+        if (
+            previous is not None
+            and is_meeting_agenda_material_marker(previous.raw_text)
+            and not item.contains_colon
+            and not item.ends_with_sentence_punctuation
+            and 4 <= item.text_length <= 60
+            and (
+                position in document_type_title_positions
+                or item.title_shape_score >= 0.5
+                or _SPEECH_TITLE_RE.fullmatch(item.compact_text)
+                or (
+                    following is not None
+                    and following.recipient_match
+                    and title_shape_score(item.compact_text) >= 0.30
+                )
+            )
+        ):
+            score += 0.35
+            evidence.append("following-agenda-material-marker")
         current_rank = front_scan_rank.get(position, 99)
         if any(
             0 < front_scan_rank[candidate] - current_rank <= 2
@@ -326,8 +376,26 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
                 )
             ):
                 score -= 0.20
+        score = max(score, line_evidence.title_score)
         title_scores[position] = min(0.99, max(0.0, score))
         title_reasons[position] = tuple(dict.fromkeys(evidence))
+
+    # A front block may start with metadata or contain metadata before the
+    # title.  Keep these soft candidates in the existing front region without
+    # imposing an ordering between title, organization, role and date lines.
+    semantic_front_positions = []
+    for position in front_scan_positions:
+        line_evidence = front_line_evidences[position]
+        body_dominates = (
+            line_evidence.body_score >= 0.58
+            and line_evidence.body_score
+            > max(line_evidence.metadata_score, line_evidence.title_score) + 0.10
+        )
+        if body_dominates:
+            continue
+        if line_evidence.metadata_score >= 0.45 or line_evidence.title_score >= 0.35:
+            semantic_front_positions.append(position)
+    front_positions = sorted(set(front_positions).union(semantic_front_positions))
 
     # Short official titles often carry only position, legacy-title and a
     # following recipient/dispatch signal.  The threshold remains above a
@@ -356,6 +424,10 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
             following = features[following_position] if following_position is not None else None
             previous_position = _previous_semantic_position(features, cursor - 1)
             previous = features[previous_position] if previous_position is not None else None
+            if item.key_value_label and not item.heading_shape_level:
+                front_positions.append(cursor)
+                cursor_index += 1
+                continue
             if _title_metadata(item, previous, following) or title_scores[cursor] >= 0.48:
                 front_positions.append(cursor)
                 cursor_index += 1
@@ -364,6 +436,7 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
                 front_positions.append(cursor)
                 break
             break
+    front_positions = sorted(set(front_positions))
 
     body_start = None
     body_reason = "no-body-boundary"
@@ -390,7 +463,16 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
             body_start = position + 1 if position + 1 < count else position
             body_reason = "recipient-following-body" if body_start != position else "recipient"
             break
-        if _body_like(item):
+        line_evidence = front_line_evidences[position]
+        semantic_body_boundary = (
+            line_evidence.body_score >= 0.58
+            and line_evidence.body_score
+            > max(line_evidence.metadata_score, line_evidence.title_score) + 0.10
+        )
+        if item.key_value_label and position in front_scan_positions:
+            # Standalone metadata labels near a title do not close the front.
+            continue
+        if _body_like(item) or semantic_body_boundary:
             body_start, body_reason = position, "body-paragraph"
             break
         if item.heading_shape_level and (front_positions or position > 0):
@@ -403,10 +485,19 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
     supported: dict[tuple[int, tuple[int, ...], str], list[int]] = {}
     heading_reasons: list[tuple[str, ...]] = [()] * count
     active_heading_stack: dict[int, int] = {}
+    manual_list_end = 0
     for position, item in enumerate(features):
+        if position < manual_list_end:
+            heading_reasons[position] = ("manual-numbered-body-list",)
+            continue
         level = _context_heading_level(item)
         if level is None:
             continue
+        if level == 3 and 2 not in active_heading_stack:
+            manual_list_end = manual_prose_list_end(features, position)
+            if manual_list_end > position:
+                heading_reasons[position] = ("manual-numbered-body-list",)
+                continue
         parent_scope = tuple(
             active_heading_stack.get(parent_level, -1) for parent_level in range(1, level)
         )
@@ -660,6 +751,267 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
         if item.compact_text and not _attachment_item_like(item):
             active_note = False
 
+    strong_body_positions: list[int] = []
+    for position, item in enumerate(features):
+        if not item.compact_text:
+            continue
+        if position in front_positions:
+            continue
+        if front_metadata_kinds[position] is not None:
+            continue
+        if title_scores[position] >= 0.35:
+            continue
+        if item.dispatch_number_match or item.date_match:
+            continue
+        if item.heading_shape_level is not None or item.native_numbering_present or bool(item.numbering_prefix):
+            continue
+        if item.recipient_match or _front_recipient_line(item) or item.colon_standalone_addressing:
+            continue
+        if item.key_value_label or item.colon_key_value_candidate:
+            continue
+        if item.attachment_note_match or attachment_item_reasons[position] or attachment_note_reasons[position]:
+            continue
+        if signature_org_reasons[position] or signature_date_reasons[position]:
+            continue
+        if item.is_centered:
+            continue
+        if not _body_like(item) or item.text_length < 12:
+            continue
+        strong_body_positions.append(position)
+
+    total_count = count
+    font_counts: dict[str, int] = {}
+    alignment_counts: dict[str, int] = {}
+    for item in features:
+        if item.dominant_font_name:
+            font_counts[item.dominant_font_name] = font_counts.get(item.dominant_font_name, 0) + 1
+        if item.alignment:
+            alignment_counts[item.alignment] = alignment_counts.get(item.alignment, 0) + 1
+
+    if len(strong_body_positions) < 3:
+        format_baseline = PhysicalFormatBaseline(
+            status="weak",
+            sample_count=len(strong_body_positions),
+            font_counts=font_counts,
+            alignment_counts=alignment_counts,
+        )
+        format_evidences = tuple(
+            PhysicalParagraphEvidence(evidence=("format-baseline-weak",))
+            for _ in range(total_count)
+        )
+    else:
+        body_fonts = [
+            features[p].dominant_font_name
+            for p in strong_body_positions
+            if features[p].dominant_font_name
+        ]
+        body_font = max(set(body_fonts), key=body_fonts.count) if body_fonts else ""
+        body_sizes = [
+            features[p].weighted_font_size or features[p].font_size_pt
+            for p in strong_body_positions
+            if (features[p].weighted_font_size or features[p].font_size_pt)
+        ]
+        body_size_pt = median(body_sizes) if body_sizes else None
+        body_indents = [
+            features[p].first_line_indent
+            for p in strong_body_positions
+            if features[p].first_line_indent_known
+        ]
+        body_indent_known = len(body_indents) > 0
+        body_indent = median(body_indents) if body_indents else 0.0
+        body_bolds = [features[p].bold_char_ratio for p in strong_body_positions]
+        body_bold_ratio = median(body_bolds) if body_bolds else 0.0
+        body_aligns = [features[p].alignment for p in strong_body_positions if features[p].alignment]
+        body_alignment = max(set(body_aligns), key=body_aligns.count) if body_aligns else ""
+
+        format_baseline = PhysicalFormatBaseline(
+            status="normal",
+            body_font=body_font,
+            body_size_pt=body_size_pt,
+            body_indent=body_indent,
+            body_indent_known=body_indent_known,
+            body_bold_ratio=body_bold_ratio,
+            body_alignment=body_alignment,
+            sample_count=len(strong_body_positions),
+            body_indent_sample_count=len(body_indents),
+            font_counts=font_counts,
+            alignment_counts=alignment_counts,
+        )
+
+        ev_list: list[PhysicalParagraphEvidence] = []
+        for position, item in enumerate(features):
+            ev_tokens: list[str] = []
+            font_diff = False
+            if body_font and item.dominant_font_name and item.dominant_font_name != body_font:
+                font_diff = True
+                ev_tokens.append("font-differs-from-body")
+                if any(hf in item.dominant_font_name for hf in ("黑体", "楷体", "小标宋", "标宋")):
+                    ev_tokens.append("heading-font-name-weak")
+            font_rarity = 0.0
+            if total_count >= 5 and item.dominant_font_name:
+                cnt = font_counts.get(item.dominant_font_name, 0)
+                font_rarity = 1.0 - (cnt / total_count)
+                if cnt / total_count <= 0.15:
+                    ev_tokens.append("font-rarity-high")
+            size_contrast = 0.0
+            curr_size = item.weighted_font_size or item.font_size_pt
+            if body_size_pt and curr_size:
+                size_contrast = curr_size - body_size_pt
+                if size_contrast >= 0.8:
+                    ev_tokens.append("size-larger-than-body")
+                elif size_contrast <= -0.8:
+                    ev_tokens.append("size-smaller-than-body")
+            bold_contrast = 0.0
+            if body_bold_ratio <= 0.2 and item.bold_char_ratio >= 0.7:
+                bold_contrast = item.bold_char_ratio - body_bold_ratio
+                ev_tokens.append("bold-contrast-high")
+            indent_contrast = 0.0
+            if body_indent_known and item.first_line_indent_known:
+                if body_indent >= 0.65 and item.first_line_indent < 0.25:
+                    indent_contrast = body_indent - item.first_line_indent
+                    ev_tokens.append("zero-indent-contrast")
+                elif abs(item.first_line_indent - body_indent) >= 0.5:
+                    indent_contrast = abs(item.first_line_indent - body_indent)
+                    ev_tokens.append("indent-differs-from-body")
+            align_rare = False
+            if item.alignment and body_alignment and item.alignment != body_alignment:
+                align_rare = True
+                if item.alignment in {"center", "right"}:
+                    ev_tokens.append(f"alignment-{item.alignment}")
+            ev_list.append(
+                PhysicalParagraphEvidence(
+                    font_differs_from_body=font_diff,
+                    font_rarity=font_rarity,
+                    size_contrast_pt=size_contrast,
+                    bold_contrast=bold_contrast,
+                    indent_contrast=indent_contrast,
+                    alignment_rare=align_rare,
+                    evidence=tuple(ev_tokens),
+                )
+            )
+        format_evidences = tuple(ev_list)
+
+    heading_recovery_hints: list[HeadingRecoveryHint] = []
+    for position, item in enumerate(features):
+        if _context_heading_level(item) is not None:
+            continue
+        if (
+            item.text_length > 40
+            or not item.compact_text
+            or item.ends_with_sentence_punctuation
+            or item.date_match
+            or item.recipient_match
+            or item.attachment_note_match
+            or _signature_org_shape(item)
+            or item.key_value_label
+            or item.colon_key_value_candidate
+            or item.dispatch_number_match
+            or position in front_positions
+            or front_metadata_kinds[position] is not None
+            or signature_org_reasons[position]
+            or signature_date_reasons[position]
+            or attachment_note_reasons[position]
+            or attachment_item_reasons[position]
+        ):
+            continue
+
+        ord_val, poss_level, damage_ev = parse_damaged_heading_ordinal(item)
+        if ord_val is None or poss_level is None or damage_ev is None:
+            continue
+
+        matched_family = None
+        for fam in families:
+            if fam.level != poss_level or fam.count < 2:
+                continue
+            prev_members = [p for p in fam.positions if p < position]
+            next_members = [p for p in fam.positions if p > position]
+            if not prev_members or not next_members:
+                continue
+            p_prev = prev_members[-1]
+            p_next = next_members[0]
+            ord_prev = _numbering_ordinal(features[p_prev])
+            ord_next = _numbering_ordinal(features[p_next])
+            if ord_prev is None or ord_next is None:
+                continue
+            if ord_prev + 1 == ord_val == ord_next - 1:
+                has_higher_level_between = any(
+                    _context_heading_level(features[p]) is not None
+                    and (_context_heading_level(features[p]) or 99) < fam.level
+                    for p in range(p_prev + 1, p_next)
+                    if p != position
+                )
+                if has_higher_level_between:
+                    continue
+                sib = features[p_prev]
+                sib_next = features[p_next]
+                sib_size = sib.weighted_font_size or sib.font_size_pt or 0.0
+                cur_size = item.weighted_font_size or item.font_size_pt or 0.0
+                if sib_size and cur_size and abs(cur_size - sib_size) > 1.0:
+                    continue
+                if (sib.is_bold or sib.bold_char_ratio >= 0.5) and not (item.is_bold or item.bold_char_ratio >= 0.5):
+                    continue
+                if _sibling_font_conflict(sib.dominant_font_name, item.dominant_font_name):
+                    continue
+                if _sibling_font_conflict(sib_next.dominant_font_name, item.dominant_font_name):
+                    continue
+                if _sibling_alignment_conflict(sib.alignment, item.alignment):
+                    continue
+                if _sibling_alignment_conflict(sib_next.alignment, item.alignment):
+                    continue
+                if _sibling_indent_conflict(
+                    sib.first_line_indent,
+                    sib.first_line_indent_known,
+                    item.first_line_indent,
+                    item.first_line_indent_known,
+                ):
+                    continue
+                if _sibling_indent_conflict(
+                    sib_next.first_line_indent,
+                    sib_next.first_line_indent_known,
+                    item.first_line_indent,
+                    item.first_line_indent_known,
+                ):
+                    continue
+                matched_family = fam
+                break
+
+        if matched_family is None:
+            continue
+
+        next_pos = _next_semantic_position(features, position + 1)
+        if next_pos is None:
+            continue
+        next_item = features[next_pos]
+        next_lvl = _context_heading_level(next_item)
+        has_support = _body_like(next_item) or (next_lvl is not None and next_lvl > poss_level)
+        if not has_support:
+            continue
+
+        evs = [
+            f"numbered-heading-level-{poss_level}",
+            damage_ev,
+            "heading-recovery-sequence-filled",
+            "sibling-format-matched",
+            "following-body-or-heading",
+        ]
+        heading_recovery_hints.append(
+            HeadingRecoveryHint(
+                position=position,
+                level=poss_level,
+                ordinal=ord_val,
+                damage_evidence=damage_ev,
+                evidences=tuple(evs),
+            )
+        )
+
+    region_evidences = infer_document_regions(
+        features,
+        body_start=body_start,
+        front_positions=tuple(front_positions),
+        attachment_notes=tuple(attachment_note_reasons),
+        signature_orgs=tuple(signature_org_reasons),
+        signature_dates=tuple(signature_date_reasons),
+    )
     return DocumentContext(
         tuple(front_positions),
         tuple(title_scores),
@@ -676,4 +1028,9 @@ def analyze_document_context(features: list[ParagraphFeatures]) -> DocumentConte
         tuple(attachment_item_reasons),
         tuple(signature_date_reasons),
         tuple(signature_org_reasons),
+        format_baseline,
+        tuple(format_evidences),
+        tuple(heading_recovery_hints),
+        front_line_evidences=front_line_evidences,
+        region_evidences=region_evidences,
     )

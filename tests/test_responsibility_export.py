@@ -180,7 +180,7 @@ def test_generic_key_value_line_is_detected_from_source_document(tmp_path: Path)
     )
     key_value = next(paragraph for paragraph in data.paragraphs if paragraph.original_text == "联系人：张三")
 
-    assert key_value.type_id == "responsibility_line"
+    assert key_value.type_id == "key_value_line"
     assert key_value.meta["colon_bold"] is True
 
 

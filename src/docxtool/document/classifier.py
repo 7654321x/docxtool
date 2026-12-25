@@ -7,6 +7,8 @@ from dataclasses import dataclass
 from enum import Enum
 from typing import Iterable
 
+from .role_shape import parse_role_name_shape
+from .text.front_matter import is_meeting_title_descriptor, is_recipient_colon_line
 from docxtool.document.segmentation.boundaries import heading_has_inline_body
 
 
@@ -73,17 +75,24 @@ _SIGN_DATE_RE = re.compile(
 _LEVEL_PATTERNS: tuple[tuple[ParagraphKind, re.Pattern[str]], ...] = (
     (ParagraphKind.HEADING_LEVEL_1, re.compile(rf"^[{_CN_NUM}]{{1,5}}、\S+")),
     (ParagraphKind.HEADING_LEVEL_2, re.compile(rf"^[（(][{_CN_NUM}]{{1,5}}[）)]\S+")),
-    (ParagraphKind.HEADING_LEVEL_3, re.compile(r"^\d{1,2}[.．]\S+")),
+    (ParagraphKind.HEADING_LEVEL_3, re.compile(r"^\d{1,2}[.．](?!\d)\S+")),
     (ParagraphKind.HEADING_LEVEL_3, re.compile(r"^\d{1,2}、\S+")),
     (ParagraphKind.HEADING_LEVEL_4, re.compile(r"^[（(]\d{1,2}[）)]\S+")),
     (ParagraphKind.HEADING_LEVEL_4, re.compile(r"^[①②③④⑤⑥⑦⑧⑨⑩]\S+")),
 )
 _CLOSING_RE = re.compile(r"^(特此(?:报告|通知|函达|批复|公告)|妥否，请批示|请予审示|以上报告)")
-_RECIPIENT_RE = re.compile(r"^[\u4e00-\u9fa5A-Za-z0-9、，,（）()\s]{2,40}[:：]$")
 _CC_RE = re.compile(r"^抄送[:：]\S+")
 _ATTACHMENT_NOTE_RE = re.compile(r"^附件[:：]\s*\S+")
 _ATTACHMENT_TITLE_RE = re.compile(r"^附件\s*([0-9一二三四五六七八九十]+)?$")
 _LAW_ARTICLE_RE = re.compile(r"^第[一二三四五六七八九十百千万0-9]+条")
+
+
+def is_standalone_closing(text: str) -> bool:
+    """Narrow a closing-prefix classification to one complete phrase."""
+    value = text.strip()
+    if value.endswith(("。", "！", ".", "!")):
+        value = value[:-1]
+    return bool(_CLOSING_RE.fullmatch(value))
 
 
 def classify_paragraphs(
@@ -165,7 +174,7 @@ def _classify_one(
         if feat.index <= opts.title_scan_limit:
             evidence.append(("position", "document head", 0.05))
         return _result(ParagraphKind.DISPATCH_NUMBER, min(_sum(evidence), 0.97), evidence, opts, False)
-    if _RECIPIENT_RE.match(text) and not _looks_like_key_value_body(text):
+    if is_recipient_colon_line(text) and not _looks_like_key_value_body(text):
         evidence.append(("pattern", "recipient colon line", 0.78))
         if not seen_body:
             evidence.append(("context", "before body", 0.1))
@@ -303,7 +312,7 @@ def _sum(evidence: list[tuple[str, str, float]]) -> float:
 def _is_main_title_candidate(feat: _Features, opts: ClassificationOptions, seen_main_title: bool, seen_body: bool) -> bool:
     if seen_main_title or seen_body or feat.index > opts.title_scan_limit:
         return False
-    if _DISPATCH_RE.match(feat.text) or _RECIPIENT_RE.match(feat.text):
+    if _DISPATCH_RE.match(feat.text) or is_recipient_colon_line(feat.text):
         return False
     return _is_title_like(feat)
 
@@ -311,7 +320,9 @@ def _is_main_title_candidate(feat: _Features, opts: ClassificationOptions, seen_
 def _is_title_continuation_candidate(feat: _Features, prev_kind: ParagraphKind | None, seen_body: bool) -> bool:
     if seen_body or prev_kind not in {ParagraphKind.MAIN_TITLE, ParagraphKind.TITLE_CONTINUATION}:
         return False
-    if _DISPATCH_RE.match(feat.text) or _RECIPIENT_RE.match(feat.text):
+    if _DISPATCH_RE.match(feat.text) or is_recipient_colon_line(feat.text):
+        return False
+    if _looks_like_date(feat.text) or is_meeting_title_descriptor(feat.text) or parse_role_name_shape(feat.text) is not None:
         return False
     return _is_title_like(feat)
 
@@ -354,7 +365,7 @@ def _has_sentence_punctuation(text: str) -> bool:
 
 
 def _looks_like_date(text: str) -> bool:
-    return bool(re.search(r"(?:19|20)\d{2}年\d{1,2}月\d{1,2}日", text))
+    return bool(re.search(r"(?:19|20)\d{2}\s*年\s*\d{1,2}\s*月\s*\d{1,2}\s*日", text))
 
 
 def _alignment_is(feat: _Features, expected: str) -> bool:
@@ -387,10 +398,7 @@ def _has_native_numbering(paragraph: object) -> bool:
     element = getattr(paragraph, "_element", None)
     if element is None:
         return bool(getattr(paragraph, "native_numbering", False))
-    try:
-        from docx.oxml.ns import qn
+    from docx.oxml.ns import qn
 
-        ppr = element.find(qn("w:pPr"))
-        return ppr is not None and ppr.find(qn("w:numPr")) is not None
-    except Exception:
-        return bool(getattr(paragraph, "native_numbering", False))
+    ppr = element.find(qn("w:pPr"))
+    return ppr is not None and ppr.find(qn("w:numPr")) is not None

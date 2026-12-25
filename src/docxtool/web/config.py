@@ -6,9 +6,15 @@ request bodies, mutate global app state, or touch the database.
 
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import Mapping
 from urllib.parse import urlparse
+
+from docxtool.document.diagnostics import log_event
+
+
+_LOGGER = logging.getLogger("docx_tool.web.config")
 
 
 DEFAULT_PUBLIC_FRONTEND_ORIGIN = "https://docx.toolpp.cn"
@@ -42,7 +48,17 @@ def parse_int_env(name: str, default: int, environ: Mapping[str, str] | None = N
     source = os.environ if environ is None else environ
     try:
         return int(source.get(name, str(default)))
-    except (TypeError, ValueError):
+    except (TypeError, ValueError) as exc:
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "web.config.integer_parse.failed",
+            "Web 整数环境配置无效，已使用默认值",
+            module="web",
+            component="config",
+            fields={"stage": "integer_environment_setting"},
+            error=exc,
+        )
         return default
 
 
@@ -167,7 +183,9 @@ def cors_headers_for_request(origin_header: str, frontend_origin: str = "") -> d
         "Access-Control-Allow-Headers": (
             "Content-Type, X-Filename, X-Proxy-Secret, X-Docxtool-Proxy, "
             "X-Preset-Id, X-Preset-Name, X-Template-Type, X-Processing-Mode, "
-            "X-Format-Config, X-Format-Config-Encoding, X-CSRF-Token"
+            "X-Format-Config, X-Format-Config-Encoding, X-Format-Mode, "
+            "X-Paper-Template-Id, X-Paper-Format-Config, "
+            "X-Paper-Format-Config-Encoding, X-CSRF-Token, X-DocxTool-Web-Device-ID"
         ),
         "Access-Control-Max-Age": "86400",
     }

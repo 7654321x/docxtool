@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from typing import Any
+
+from docxtool.document.diagnostics import log_event
+
+
+_LOGGER = logging.getLogger("docx_tool.web.auth")
 
 
 def read_auth_json_request(handler: Any, *, origin_allowed, json_request_error) -> dict | None:
@@ -86,10 +92,21 @@ def handle_auth_register(
             conn.commit()
             conn.close()
     except Exception as exc:
+        error_code, _message, _status = register_error_from_exception(exc)
+        log_event(
+            _LOGGER,
+            logging.ERROR,
+            "web.auth.register.failed",
+            "用户注册事务失败，已回滚注册写入",
+            module="web",
+            component="auth",
+            fields={"stage": "register_transaction", "error_code": error_code},
+            error=exc,
+        )
         if conn is not None:
             conn.rollback()
             conn.close()
-        handler._json_error_fields(register_error_from_exception(exc))
+        handler._json_error_fields((error_code, _message, _status))
         return
     session = create_user_session(
         user_id,

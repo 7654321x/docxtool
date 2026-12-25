@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from docxtool.web.admin_actions import is_post_only_action_path
+from docxtool.web.frontend_pages import resolve_frontend_resource
 from docxtool.web.request_utils import prefixed_route_last_segment, prefixed_route_tail
 
 
@@ -18,8 +19,11 @@ class RouteMatch:
 
 def match_get_route(path: str) -> RouteMatch:
     """传入已归一化 GET 路径，返回兼容处理器应执行的路由动作。"""
-    if path == "/" or path == "/index.html":
-        return RouteMatch("index")
+    if path == "/__dev/reload":
+        return RouteMatch("dev_reload")
+    resource = resolve_frontend_resource(path)
+    if resource is not None:
+        return RouteMatch("frontend_resource", resource.relative_path)
     if path == "/admin/login":
         return RouteMatch("admin_login")
     if path == "/admin/session":
@@ -30,12 +34,26 @@ def match_get_route(path: str) -> RouteMatch:
         return RouteMatch("ready")
     if path == "/version":
         return RouteMatch("version")
+    if path in {"/client-config", "/api/client-config"}:
+        return RouteMatch("client_config")
+    if path == "/page-visit":
+        return RouteMatch("method_not_allowed")
+    if path == "/paper/templates":
+        return RouteMatch("paper_templates")
+    if path == "/paper/overlays/sync":
+        return RouteMatch("paper_overlays_sync")
+    if path == "/wps-api/v1/client/version":
+        return RouteMatch("wps_client_version")
     if path == "/auth/me":
         return RouteMatch("auth_me")
     if path == "/wps-api/v1/auth/me":
         return RouteMatch("wps_auth_me")
     if path == "/admin":
         return RouteMatch("admin_workspace")
+    if path == "/admin/growth":
+        return RouteMatch("admin_growth")
+    if path == "/admin/system":
+        return RouteMatch("admin_system")
     if path == "/admin/web":
         return RouteMatch("admin_web", "tasks")
     if path.startswith("/admin/web/"):
@@ -44,6 +62,8 @@ def match_get_route(path: str) -> RouteMatch:
             return RouteMatch("admin_web", section)
     if path == "/admin/wps":
         return RouteMatch("admin_wps_overview")
+    if path == "/admin/wps/machines":
+        return RouteMatch("admin_wps_machines")
     if path == "/admin/wps/users":
         return RouteMatch("admin_wps_users")
     if path == "/admin/wps/devices":
@@ -65,8 +85,12 @@ def match_get_route(path: str) -> RouteMatch:
         return RouteMatch("method_not_allowed")
     if path == "/presets":
         return RouteMatch("presets_list")
+    if path == "/presets/sync":
+        return RouteMatch("presets_sync")
     if (preset_id := prefixed_route_tail(path, "/presets/")) is not None:
         return RouteMatch("preset_detail", preset_id)
+    if (task_id := prefixed_route_last_segment(path, "/api/v2/status/", "/v2/status/")) is not None:
+        return RouteMatch("status_v2", task_id)
     if (task_id := prefixed_route_last_segment(path, "/status/", "/api/status/")) is not None:
         return RouteMatch("status", task_id)
     if (file_id := prefixed_route_last_segment(path, "/download/", "/api/download/")) is not None:
@@ -80,6 +104,8 @@ def match_post_route(path: str) -> RouteMatch:
     """传入已归一化 POST 路径，返回兼容处理器应执行的路由动作。"""
     if path == "/upload":
         return RouteMatch("upload")
+    if path == "/page-visit":
+        return RouteMatch("page_visit")
     if path == "/auth/register":
         return RouteMatch("auth_register")
     if path == "/auth/login":
@@ -90,6 +116,22 @@ def match_post_route(path: str) -> RouteMatch:
         return RouteMatch("wps_auth_register")
     if path == "/wps-api/v1/auth/login":
         return RouteMatch("wps_auth_login")
+    if path == "/wps-api/v1/device/identify":
+        return RouteMatch("wps_device_identify")
+    if path == "/wps-api/v1/recognition/relay":
+        return RouteMatch("wps_recognition_relay")
+    if path == "/wps-api/v1/machine/format-result":
+        return RouteMatch("wps_machine_format_result")
+    if path == "/wps-api/v1/machine/format-diagnostic":
+        return RouteMatch("wps_machine_format_diagnostic")
+    if path == "/wps-api/v1/device/session":
+        return RouteMatch("wps_device_session")
+    if path == "/wps-api/v1/device/credential/bind":
+        return RouteMatch("wps_device_credential_bind")
+    if path == "/wps-api/v1/device/credential/rotate":
+        return RouteMatch("wps_device_credential_rotate")
+    if path == "/wps-api/v1/device/credential/revoke":
+        return RouteMatch("wps_device_credential_revoke")
     if path == "/wps-api/v1/auth/logout":
         return RouteMatch("wps_auth_logout")
     if path == "/wps-api/v1/heartbeat":
@@ -143,6 +185,11 @@ def match_put_route(path: str) -> RouteMatch:
     """传入已归一化 PUT 路径，返回兼容处理器应执行的路由动作。"""
     if path == "/upload":
         return RouteMatch("upload")
+    paper_overlay_prefix = "/paper/overlays/"
+    if path.startswith(paper_overlay_prefix):
+        template_id = path[len(paper_overlay_prefix):]
+        if template_id and "/" not in template_id:
+            return RouteMatch("paper_overlay_update", template_id)
     if (preset_id := prefixed_route_tail(path, "/presets/")) is not None:
         return RouteMatch("preset_update", preset_id)
     return RouteMatch("not_found")
@@ -150,6 +197,11 @@ def match_put_route(path: str) -> RouteMatch:
 
 def match_delete_route(path: str) -> RouteMatch:
     """传入已归一化 DELETE 路径，返回兼容处理器应执行的路由动作。"""
+    paper_overlay_prefix = "/paper/overlays/"
+    if path.startswith(paper_overlay_prefix):
+        template_id = path[len(paper_overlay_prefix):]
+        if template_id and "/" not in template_id:
+            return RouteMatch("paper_overlay_delete", template_id)
     if (preset_id := prefixed_route_tail(path, "/presets/")) is not None:
         return RouteMatch("preset_delete", preset_id)
     return RouteMatch("not_found")

@@ -168,6 +168,9 @@ def test_wps_builtin_profile_reuses_quick_styles_and_writes_rule_fonts(tmp_path:
     rules[1].font = "黑体"
     rules[1].font_size_pt = 18
     rules[1].bold = True
+    rules[1].alignment = "居中"
+    rules[1].first_line_indent = 1.0
+    rules[7].font = "Arial"
     rules[5].font = "仿宋_GB2312"
     rules[5].font_size_pt = 16
 
@@ -192,12 +195,23 @@ def test_wps_builtin_profile_reuses_quick_styles_and_writes_rule_fonts(tmp_path:
     assert normal.find("w:name", NS).get(qn("w:val")) == "Normal"
     assert normal.find("w:rPr/w:rFonts", NS).get(qn("w:eastAsia")) == "仿宋_GB2312"
     assert normal.find("w:rPr/w:sz", NS).get(qn("w:val")) == "32"
+    for index, style_id in enumerate(("Normal", "Heading1", "Heading2", "Heading3", "Heading4"), 1):
+        native_style = _style(root, style_id)
+        assert native_style.find("w:qFormat", NS) is not None
+        assert native_style.find("w:semiHidden", NS) is None
+        assert native_style.find("w:uiPriority", NS).get(qn("w:val")) == str(index)
+        color = native_style.find("w:rPr/w:color", NS)
+        assert color is not None
+        assert color.attrib == {qn("w:val"): "000000"}
 
     assert heading1.find("w:name", NS).get(qn("w:val")) == "heading 1"
     assert heading1.find("w:uiPriority", NS) is not None
     assert heading1.find("w:next", NS) is not None
     assert heading1.find("w:link", NS) is not None
     assert heading1.find("w:rPr/w:rFonts", NS).get(qn("w:eastAsia")) == "黑体"
+    assert heading1.find("w:rPr/w:rFonts", NS).get(qn("w:ascii")) == "Arial"
+    assert heading1.find("w:pPr/w:jc", NS).get(qn("w:val")) == "center"
+    assert heading1.find("w:pPr/w:ind", NS).get(qn("w:firstLineChars")) == "100"
     assert heading1.find("w:rPr/w:sz", NS).get(qn("w:val")) == "36"
     assert heading1.find("w:rPr/w:b", NS) is not None
     assert heading1.find("w:pPr/w:outlineLvl", NS).get(qn("w:val")) == "0"
@@ -206,6 +220,13 @@ def test_wps_builtin_profile_reuses_quick_styles_and_writes_rule_fonts(tmp_path:
 
     assert _style(root, "DCT-Title") is not None
     assert _style(root, "DCT-AttachmentBody") is not None
+    for dct_id in ("DCT-Title", "DCT-RoleName", "DCT-Recipient", "DCT-AttachmentBody"):
+        private_style = _style(root, dct_id)
+        assert private_style.find("w:qFormat", NS) is None
+        assert private_style.find("w:semiHidden", NS) is not None
+        assert private_style.find("w:uiPriority", NS).get(qn("w:val")) == "99"
+    for obsolete in ("DCT-Body", "DCT-Heading1", "DCT-Heading2", "DCT-Heading3", "DCT-Heading4"):
+        assert not any(style.get(qn("w:styleId")) == obsolete for style in root.findall("w:style", NS))
 
 
 def test_wps_builtin_profile_requires_existing_builtin_quick_styles() -> None:
@@ -225,3 +246,23 @@ def test_wps_builtin_profile_requires_existing_builtin_quick_styles() -> None:
             PageSettings(),
             style_profile="wps_builtin",
         )
+
+@pytest.mark.parametrize("title_pt,body_pt", [(22, 16), (18.5, 12)])
+def test_wps_owned_title_size_is_configured_even_on_protected_breaks(title_pt, body_pt):
+    doc = Document()
+    para = doc.add_paragraph("上行")
+    mark = para.add_run()
+    mark.add_break()
+    para.add_run("下行")
+    title = doc.styles.add_style("Docxtool Title", 1)
+    title.element.set(qn("w:styleId"), "DCT-Title")
+    title.base_style = doc.styles["Normal"]
+    title.font.italic = True
+    before = mark._r.xml
+    rules = [StyleRule.default_for_row(i) for i in range(24)]
+    rules[0].font_size_pt, rules[5].font_size_pt = title_pt, body_pt
+    ensure_document_styles(doc, rules, PageSettings(), style_profile="wps_builtin")
+    assert title.element.xpath("./w:rPr/w:sz/@w:val") == [str(round(title_pt * 2))]
+    assert title.element.xpath("./w:rPr/w:szCs/@w:val") == [str(round(title_pt * 2))]
+    assert title.font.italic and mark._r.xml == before
+    assert doc.styles["Normal"].font.size.pt == body_pt

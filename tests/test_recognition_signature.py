@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import pytest
+
 from docxtool.document.recognition.signature import (
     blocks_independent_sign_date,
     has_signature_org_shape,
@@ -7,6 +9,50 @@ from docxtool.document.recognition.signature import (
     is_signature_org_candidate,
     starts_with_signature_negative,
 )
+from tests.support.recognition_helpers import _assert_lines_and_locators, _recognize_lines
+
+
+@pytest.mark.parametrize("via_docx", (False, True), ids=("decoder", "docx"))
+@pytest.mark.parametrize("near_organization", (False, True), ids=("tail", "body-org"))
+def test_date_prefixed_prose_is_not_a_signature(tmp_path, via_docx, near_organization) -> None:
+    lines = ["工作情况报告", "各项重点任务稳步推进，服务质量持续提升。"]
+    if near_organization:
+        lines.append("市教育局")
+    date_index = len(lines)
+    lines.append("2026年8月27日，我们完成了全部建设任务。")
+    if near_organization:
+        lines.append("下一步将继续加强监督管理，切实提高服务质量。")
+
+    data = _recognize_lines(lines, tmp_path, via_docx=via_docx)
+
+    assert data.paragraphs[date_index].type_id == "body"
+    diagnostic = data.recognition_diagnostics["paragraphs"][date_index]
+    assert "signature-tail-context" not in diagnostic["evidence_summary"]
+    assert diagnostic["review_level"] == "confirmed"
+    assert diagnostic["review_reasons"] == []
+    if near_organization:
+        assert data.paragraphs[date_index - 1].type_id != "sign_org"
+    _assert_lines_and_locators(data, lines)
+
+
+@pytest.mark.parametrize("via_docx", (False, True), ids=("decoder", "docx"))
+@pytest.mark.parametrize("date", ("2026年8月27日", "二〇二六年八月二十七日"))
+def test_standalone_tail_date_keeps_signature_evidence(tmp_path, via_docx, date) -> None:
+    lines = ["工作情况报告", "各项重点任务稳步推进，服务质量持续提升。", "市教育局", date]
+
+    data = _recognize_lines(lines, tmp_path, via_docx=via_docx)
+
+    assert [item.type_id for item in data.paragraphs[-2:]] == ["sign_org", "sign_date"]
+    diagnostic = data.recognition_diagnostics["paragraphs"][-1]
+    assert "signature-tail-context" in diagnostic["evidence_summary"]
+    assert diagnostic["needs_review"] is False
+    assert diagnostic["review_reasons"] == (
+        [] if via_docx else ["STRUCTURE_CONFIRMED_RECLASSIFICATION"]
+    )
+    # Import keeps the original locator while retaining its existing Chinese
+    # signature-date display normalization.
+    expected_texts = lines[:-1] + ["2026年8月27日"] if via_docx else lines
+    _assert_lines_and_locators(data, lines, expected_texts=expected_texts)
 
 
 def test_signature_org_shape_uses_generic_suffix_not_specific_name() -> None:

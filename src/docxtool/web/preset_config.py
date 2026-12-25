@@ -3,10 +3,16 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
 from typing import Any, Mapping
 
 from docxtool.document.configuration.validation import load_rules_and_settings
+from docxtool.document.diagnostics import log_event
+from docxtool.web.preset_defaults import page_settings_to_dict
+
+
+_LOGGER = logging.getLogger("docx_tool.web.presets")
 
 
 def normalize_template_name(name: str) -> str:
@@ -36,8 +42,11 @@ def validate_template_config(config_obj: Mapping[str, Any], *, core_feature_defa
         raise ValueError("TEMPLATE_CONFIG_INVALID: config_json 必须是 JSON 对象")
     rules, settings, features = load_rules_and_settings(dict(config_obj))
     styles = []
-    for rule in rules:
-        styles.append({
+    source_rows = config_obj.get("styles")
+    for index, rule in enumerate(rules):
+        source = source_rows[index] if isinstance(source_rows, list) and index < len(source_rows) else {}
+        source = source if isinstance(source, dict) else {}
+        style = {
             "name": rule.level_name,
             "font": rule.font,
             "size": rule.font_size_label,
@@ -48,28 +57,39 @@ def validate_template_config(config_obj: Mapping[str, Any], *, core_feature_defa
             "align": rule.alignment,
             "spacing_before": rule.spacing_before,
             "spacing_after": rule.spacing_after,
+            "line_spacing_pt": rule.line_spacing_pt,
             "left_indent": rule.left_indent,
             "right_indent": rule.right_indent,
             "page_break_before": rule.page_break_before,
-        })
+        }
+        # 保存继承关系而非本次计算出的值，避免下一次修改全局设置后失效。
+        for side in ("before", "after"):
+            key = f"spacing_{side}"
+            flag = f"{key}_follow_global"
+            if flag in source:
+                style[flag] = source[flag]
+            if source.get(flag) or key not in source:
+                del style[key]
+        if not rule.first_line_indent_explicit:
+            del style["indent"]
+        if not rule.left_indent_explicit:
+            del style["left_indent"]
+        if not rule.right_indent_explicit:
+            del style["right_indent"]
+        if index in (6, 7) and not rule.font_size_explicit:
+            del style["size"]
+        if index == 16 or "glossary_label_font" in source:
+            style["glossary_label_font"] = rule.glossary_label_font
+        styles.append(style)
     normalized = {
         "schema_version": int(config_obj.get("schema_version", 1) or 1),
         "styles": styles,
-        "page": {
-            "width_cm": settings.page_width_cm,
-            "height_cm": settings.page_height_cm,
-            "margin_top_cm": settings.margin_top_cm,
-            "margin_bottom_cm": settings.margin_bottom_cm,
-            "margin_left_cm": settings.margin_left_cm,
-            "margin_right_cm": settings.margin_right_cm,
-            "lines_per_page": settings.lines_per_page,
-            "chars_per_line": settings.chars_per_line,
-            "line_spacing_pt": settings.line_spacing_value,
-            "space_before_line": settings.space_before_line,
-            "space_after_line": settings.space_after_line,
-            "grid_alignment": settings.grid_alignment,
-        },
+        "page": page_settings_to_dict(settings),
+        "letterhead": features["letterhead"],
+        "chinese_line_break": features["chinese_line_break"],
         "features": {
+            "key_value_follow_body": features["key_value_follow_body"],
+            "page_number_enabled": features["page_number"]["enabled"],
             "numbered_bold_enabled": bool(features.get("numbered_bold_enabled", True)),
             "punctuation_enabled": bool(features.get("punctuation_enabled", True)),
         },
@@ -84,6 +104,8 @@ def validate_template_config(config_obj: Mapping[str, Any], *, core_feature_defa
         "cleanup",
     ):
         normalized[key] = features.get(key, core_feature_defaults[key])
+    if "processing" in config_obj:
+        normalized["processing"] = features["processing"]
     for key in ("mode", "processing_mode", "preset_id", "preset_name", "template_type", "source", "output_suffix", "global"):
         if key in config_obj:
             normalized[key] = config_obj[key]
@@ -96,7 +118,7 @@ def preset_error_from_exception(exc: ValueError, *, not_found_status: int = 404,
     code, message = raw.split(":", 1) if ":" in raw else ("TEMPLATE_INVALID", raw)
     code = code.strip() or "TEMPLATE_INVALID"
     message = message.strip()
-    status = not_found_status if code == "TEMPLATE_NOT_FOUND" else default_status
+    status = 409 if code == "TEMPLATE_VERSION_CONFLICT" else (not_found_status if code == "TEMPLATE_NOT_FOUND" else default_status)
     return code, message, status
 
 
@@ -132,7 +154,17 @@ def preset_row_to_dict(row: Mapping[str, Any], include_config: bool = False) -> 
     if include_config:
         try:
             data["config_json"] = json.loads(data.get("config_json") or "{}")
-        except json.JSONDecodeError:
+        except json.JSONDecodeError as exc:
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "web.preset.config.decode.failed",
+                "已保存模板配置解析失败，回退为空配置",
+                module="web",
+                component="presets",
+                fields={"stage": "preset_config_json_decode"},
+                error=exc,
+            )
             data["config_json"] = {}
     else:
         data.pop("config_json", None)

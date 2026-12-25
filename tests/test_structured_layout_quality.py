@@ -5,9 +5,11 @@ import zipfile
 from pathlib import Path
 from xml.etree import ElementTree as ET
 
+import pytest
 from docx import Document
 from docx.oxml.ns import qn
 
+from docxtool.document.configuration.validation import load_default_format_config, load_rules_and_settings
 from docxtool.document.engine import export_doc
 from docxtool.document.importer import DocxImporter, DocumentData, ParagraphData, ParagraphFeatures
 from docxtool.document.normalization.render_effects import prepare_render_effects
@@ -555,10 +557,29 @@ def test_heading_rules_respect_configured_boldness(tmp_path: Path) -> None:
     assert all(not bold for _text_value, bold in _run_text_and_bold(paragraphs[1]))
 
 
-def test_heading3_followed_by_body_has_no_blank_gap_or_spacing(tmp_path: Path) -> None:
+@pytest.mark.parametrize("style_profile", ["docxtool", "wps_builtin"])
+@pytest.mark.parametrize(("override", "expected"), [
+    (None, "0"),
+    ({}, "0"),
+    ({"spacing_after": 0}, "0"),
+    ({"spacing_after": 1}, "100"),
+    ({"spacing_after": 1.5}, "150"),
+    ({"spacing_after": 1, "spacing_after_follow_global": True}, "200"),
+])
+def test_heading3_followed_by_body_has_no_blank_gap_and_respects_spacing(
+    tmp_path: Path, style_profile: str, override: dict | None, expected: str,
+) -> None:
     output = tmp_path / "output.docx"
-    rules = _rules()
-    rules[3].spacing_after = 1.0
+    config = None
+    if override is not None:
+        config = load_default_format_config()
+        config["page"]["space_after_line"] = 2
+        # A missing heading field is contextual zero, not implicit global spacing.
+        row = config["styles"][3]
+        row.pop("spacing_after", None)
+        row.pop("spacing_after_follow_global", None)
+        row.update(override)
+    rules, settings, _ = load_rules_and_settings(config)
     data = DocumentData(
         paragraphs=[
             ParagraphData("测试测试", "heading3", "1.测试测试", ParagraphFeatures(), meta={"numbering": "1."}),
@@ -567,12 +588,12 @@ def test_heading3_followed_by_body_has_no_blank_gap_or_spacing(tmp_path: Path) -
         filepath="generated.docx",
     )
 
-    export_doc(data, rules, PageSettings(), str(output))
+    export_doc(data, rules, settings, str(output), style_profile=style_profile)
     paragraphs = _paragraphs(_document_xml(output))
     texts = [_text(paragraph) for paragraph in paragraphs]
 
-    assert texts[:2] == ["1.测试测试", "正文内容正文内容正文内容。"]
-    assert _spacing_after_lines(paragraphs[0]) in {None, "0"}
+    assert texts == ["1.测试测试", "正文内容正文内容正文内容。"]
+    assert _spacing_after_lines(paragraphs[0]) == expected
 
 
 def test_heading1_before_nested_heading_does_not_create_keep_chain(tmp_path: Path) -> None:

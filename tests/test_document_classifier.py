@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from docxtool.document.classifier import ParagraphKind, classify_paragraphs
+import pytest
+
+from docxtool.document.classifier import ParagraphKind, _has_native_numbering, classify_paragraphs
 
 
 @dataclass
@@ -17,6 +19,18 @@ class ParagraphStub:
 
 def kinds(paragraphs):
     return [item.kind for item in classify_paragraphs(paragraphs)]
+
+
+def test_unreadable_numbering_ooxml_is_not_silently_classified_as_plain_text():
+    class BrokenElement:
+        def find(self, _tag):
+            raise RuntimeError("unreadable paragraph XML")
+
+    paragraph = ParagraphStub("一、原生编号标题")
+    paragraph._element = BrokenElement()
+
+    with pytest.raises(RuntimeError, match="unreadable paragraph XML"):
+        _has_native_numbering(paragraph)
 
 
 def test_main_title_continuation_and_recipient_are_contextual():
@@ -93,3 +107,24 @@ def test_low_confidence_body_policy_keeps_aggressive_format_off():
     assert result.kind == ParagraphKind.BODY
     assert not result.auto_format
     assert any(item.source == "policy" for item in result.evidence)
+
+def test_decimal_leading_prose_is_not_a_heading() -> None:
+    result = classify_paragraphs([
+        ParagraphStub("15.6米宽幅管廊同步建设。"),
+        ParagraphStub("3.5万元资金已经落实。"),
+        ParagraphStub("12.5%指标已经完成。"),
+    ])
+
+    assert all(item.kind == ParagraphKind.BODY for item in result)
+
+
+def test_explanatory_colon_intro_is_not_a_recipient() -> None:
+    result = classify_paragraphs([
+        ParagraphStub("现将有关事项通知如下："),
+        ParagraphStub("为深入贯彻中央精神，现将有关事项通知如下："),
+        ParagraphStub("各镇人民政府、街道办事处："),
+    ])
+
+    assert result[0].kind == ParagraphKind.BODY
+    assert result[1].kind == ParagraphKind.BODY
+    assert result[2].kind == ParagraphKind.RECIPIENT

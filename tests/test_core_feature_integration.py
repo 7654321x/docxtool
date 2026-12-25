@@ -36,7 +36,7 @@ def _footer_xml(path: Path) -> str:
         )
 
 
-def test_core_feature_options_default_to_safe_off_without_changing_legacy_features() -> None:
+def test_core_feature_options_use_canonical_safe_defaults_without_changing_legacy_features() -> None:
     _, _, features = load_rules_and_settings({})
 
     assert features["punctuation_enabled"] is True
@@ -48,7 +48,7 @@ def test_core_feature_options_default_to_safe_off_without_changing_legacy_featur
         "scope": {"body": True, "tables": False, "headers": False, "footers": False},
     }
     assert features["classification"]["enabled"] is True
-    assert features["numbering"]["enabled"] is False
+    assert features["numbering"]["enabled"] is True
     assert features["page_number"]["enabled"] is True
     assert features["page_number"]["font_name"] == "宋体"
     assert features["page_number"]["font_size_pt"] == 14
@@ -56,6 +56,7 @@ def test_core_feature_options_default_to_safe_off_without_changing_legacy_featur
     assert features["page_number"]["position"] == "outside"
     assert features["page_number"]["first_page"] is True
     assert features["page_number"]["offset_from_text_mm"] == 7
+    assert features["chinese_line_break"]["enabled"] is False
     assert features["table_format"]["enabled"] is False
     assert features["cleanup"]["enabled"] is False
 
@@ -135,16 +136,21 @@ def test_export_doc_applies_explicit_numbering_and_field_page_number_options(tmp
     assert "PAGE" in footer_xml
     assert "NUMPAGES" in footer_xml
     assert 'w:val="center"' in footer_xml
-    assert abs(Document(output).sections[0].footer_distance.cm - 2.8) < 0.02
+    # Official layout owns the footer distance even with legacy page-number offsets.
+    assert abs(Document(output).sections[0].footer_distance.cm - 2.5) < 0.02
 
 
 
-def test_table_format_enabled_true_fails_fast() -> None:
-    """table_format.enabled=true 必须在配置校验边界拒绝。"""
-    with pytest.raises(ConfigValidationError, match="table_format.enabled"):
-        validate_format_config({"table_format": {"enabled": True}})
-    with pytest.raises(ConfigValidationError, match="当前版本暂不支持表格格式化"):
-        validate_format_config({"table_format": True})
+def test_table_format_enabled_true_accepts_validated_safe_options() -> None:
+    validated = validate_format_config({"table_format": {
+        "enabled": True, "header_repeat": True, "header_bold": True,
+        "smart_alignment": True, "cell_margin_cm": 0.1, "width_pct": 100,
+    }})
+    assert validated["table_format"]["enabled"] is True
+    assert load_rules_and_settings(validated)[2]["table_format"]["header_repeat"] is True
+    for field, value in (("cell_margin_cm", -1), ("width_pct", 101), ("header_repeat", "yes")):
+        with pytest.raises(ConfigValidationError, match="table_format."):
+            validate_format_config({"table_format": {"enabled": True, field: value}})
 
 
 def test_table_format_enabled_false_is_accepted() -> None:

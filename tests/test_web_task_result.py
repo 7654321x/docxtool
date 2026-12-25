@@ -186,7 +186,33 @@ def test_record_task_result_cleans_output_and_records_error_for_failed_task(tmp_
     )
 
 
-def test_record_task_result_keeps_memory_update_when_statistics_raise(tmp_path: Path) -> None:
+def test_record_task_result_keeps_terminal_state_when_input_size_read_fails(tmp_path: Path, monkeypatch) -> None:
+    input_path = tmp_path / "input.docx"
+    input_path.write_bytes(b"abc")
+    tasks = OrderedDict({"task-size-failure": {"status": "processing"}})
+    deps = _base_dependencies(tasks)
+
+    def fail_getsize(_path):
+        raise PermissionError("simulated size read failure")
+
+    monkeypatch.setattr("docxtool.web.task_queue.os.path.getsize", fail_getsize)
+
+    record_task_result(
+        "task-size-failure",
+        str(input_path),
+        "input.docx",
+        "203.0.113.10",
+        "ua",
+        {"status": "done", "duration_ms": 100, "output_path": "out.docx"},
+        **{key: value for key, value in deps.items() if not key.startswith("_")},
+    )
+
+    assert deps["_calls"]["log"][0][0][4] == 0
+    assert tasks["task-size-failure"]["status"] == "done"
+    assert deps["_calls"]["prune"] == 1
+
+
+def test_record_task_result_does_not_publish_success_when_persistence_raises(tmp_path: Path) -> None:
     input_path = tmp_path / "input.docx"
     input_path.write_bytes(b"abc")
     tasks = OrderedDict({"task-c": {"status": "processing"}})
@@ -208,6 +234,71 @@ def test_record_task_result_keeps_memory_update_when_statistics_raise(tmp_path: 
         **{key: value for key, value in deps.items() if not key.startswith("_")},
     )
 
-    assert tasks["task-c"]["status"] == "done"
-    assert tasks["task-c"]["output"] == "out.docx"
-    assert deps["_logger"].exception_calls
+    assert tasks["task-c"]["status"] == "processing"
+    assert tasks["task-c"]["persistence_pending"] is True
+    assert tasks["task-c"]["output_path"] == "out.docx"
+    assert not deps["_calls"]["cleanup"]
+    assert not any(extra.get("event") == "task.complete" for _, _, extra, _ in deps["_logger"].records)
+    assert any(
+        level >= 40
+        and extra.get("event") == "task.statistics.persist.failed"
+        and extra.get("error_type") == "RuntimeError"
+        and extra.get("exception_chain") == "RuntimeError"
+        and not exc_info
+        for level, _message, extra, exc_info in deps["_logger"].records
+    )
+
+
+def test_pending_result_survives_restart_and_replay_is_idempotent(tmp_path: Path) -> None:
+    import sqlite3
+    from functools import partial
+    from docx import Document
+    from docxtool.web.database_schema import initialize_web_database
+    from docxtool.web.task_records import record_task_queued
+    from docxtool.web.task_recovery import recover_inflight_tasks_on_startup
+    from docxtool.web.task_result import replay_pending_result
+    from docxtool.web.task_statistics import log_task_result
+
+    task_id = "a" * 32
+    task_dir = tmp_path / task_id
+    task_dir.mkdir()
+    output = task_dir / "result.docx"
+    Document().save(output)
+    before = output.read_bytes()
+    lock = threading.Lock()
+    def connect():
+        conn = sqlite3.connect(tmp_path / "tasks.db")
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def now():
+        return "2026-12-16 12:00:00"
+    initialize_web_database(connect, lock, lambda _: None)
+    record_task_queued(task_id, "127.0.0.1", "ua", "input.docx", owner_id="owner",
+                       connect=connect, sql_lock=lock, now_func=now, safe_download_filename=lambda name: name)
+    tasks = OrderedDict({task_id: {"status": "processing", "owner_id": "owner"}})
+    deps = _base_dependencies(tasks)
+    def unavailable(*args, **kwargs):
+        raise sqlite3.OperationalError("simulated database failure")
+    deps["log_task_result"] = unavailable
+    deps["task_output_dir"] = lambda _: str(task_dir)
+    assert record_task_result(task_id, "", "input.docx", "127.0.0.1", "ua", {
+        "status": "done", "output_path": str(output), "output_dir": str(task_dir),
+        "output_filename": "custom.docx", "paragraphs": 4,
+    }, **{key: value for key, value in deps.items() if not key.startswith("_")}) is False
+    receipt = task_dir / ".pending-result.json"
+    saved_receipt = receipt.read_bytes()
+    assert tasks[task_id]["persistence_pending"] and output.read_bytes() == before
+    persist = partial(log_task_result, connect=connect, sql_lock=lock, now_func=now)
+    def recover(key):
+        return replay_pending_result(str(task_dir), key, persist, deps["_logger"])
+    assert recover_inflight_tasks_on_startup(connect=connect, sql_lock=lock, now_func=now,
+                                            recover_result=recover) == 0
+    assert not receipt.exists()
+    receipt.write_bytes(saved_receipt)  # Simulate a crash after DB commit, before receipt cleanup.
+    assert recover(task_id) is True
+    with connect() as conn:
+        assert tuple(conn.execute("SELECT status,owner_id,output_filename FROM tasks WHERE id=?", (task_id,)).fetchone()) == (
+            "done", "owner", "custom.docx")
+        assert tuple(conn.execute("SELECT total,done FROM daily_stats").fetchone()) == (1, 1)
+    assert output.read_bytes() == before and not receipt.exists()

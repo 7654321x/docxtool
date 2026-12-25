@@ -45,7 +45,8 @@ class ParagraphFeatures:
     font_size_pt: Optional[float] = None
     bold: bool = False
     alignment: str = ""
-    first_line_indent: float = 0.0
+    first_line_indent: float = 0.0  # Physical first-line indent in centimeters (cm)
+    first_line_indent_known: bool = False  # Whether physical indent fact was explicitly read
     numbering_prefix: str = ""
     native_numbering: Optional[NativeNumbering] = None
     paragraph_index: int = 0
@@ -105,6 +106,9 @@ class ParagraphFeatures:
     inline_lead_bold: bool = False
     layout_preservation_hint: bool = False
     layout_preservation_evidence: Tuple[str, ...] = ()
+    explicit_first_line_indent_twips: Optional[int] = None
+    body_continuation_from_previous: bool = False
+    empty_page_break: bool = False
 
 
 @dataclass

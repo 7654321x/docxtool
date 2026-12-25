@@ -164,3 +164,12 @@ def test_prefixed_numeric_expression_keeps_true_label_raw_range(
     assert analysis.label_end_index == expected_range[1]
     assert analysis.separator_index == expected_range[1]
     assert analysis.label == "标签"
+
+def test_colon_analyzer_does_not_treat_explanatory_intro_as_recipient() -> None:
+    intro = analyze_colon_structure("现将有关事项通知如下：")
+    report_intro = analyze_colon_structure("现将有关情况报告如下：")
+    recipient = analyze_colon_structure("各有关单位：")
+
+    assert intro.recipient_candidate is False
+    assert report_intro.recipient_candidate is False
+    assert recipient.recipient_candidate is True

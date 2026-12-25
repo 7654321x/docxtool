@@ -4,10 +4,14 @@ import time
 import unittest
 import zipfile
 from pathlib import Path
+from types import SimpleNamespace
 from urllib.parse import urlparse
 from unittest.mock import patch
 
+from docxtool.application.official_document import OfficialDocumentStageError
 from docxtool.web import app as server
+from docxtool.web import compatibility as web_compatibility
+from docxtool.web.admin_web_pages import render_admin_web_page
 
 
 class ServerProductionControlsTest(unittest.TestCase):
@@ -219,6 +223,32 @@ class ServerProductionControlsTest(unittest.TestCase):
         self.assertEqual(stats["recent"][0]["filename"], "queued.docx")
         self.assertEqual(stats["top_ips"][0]["ip"], "203.0.113.7")
 
+    def test_ip_geolocation_is_scheduled_for_new_and_historical_tasks(self):
+        queued_path = Path(server.OUTPUT_DIR) / "queued-input.docx"
+        queued_path.write_bytes(b"PK queued")
+        scheduled = []
+
+        with patch.object(
+            web_compatibility,
+            "_schedule_ip_geolocation",
+            side_effect=lambda ip: scheduled.append(ip) or True,
+        ):
+            server._enqueue_task(
+                "task-geo",
+                str(queued_path),
+                "queued.docx",
+                "8.8.8.8",
+                "ua",
+            )
+            self.assertEqual(scheduled, ["8.8.8.8"])
+
+            server.get_sql_stats()
+            self.assertEqual(scheduled, ["8.8.8.8", "8.8.8.8"])
+
+            detail = server.get_admin_task_detail("task-geo")
+            self.assertEqual(detail["client_ip"], "8.8.8.8")
+            self.assertEqual(scheduled, ["8.8.8.8", "8.8.8.8", "8.8.8.8"])
+
     def test_enqueue_task_full_does_not_leave_persisted_row(self):
         queued_path = Path(server.OUTPUT_DIR) / "queued-input.docx"
         queued_path.write_bytes(b"PK queued")
@@ -298,11 +328,17 @@ class ServerProductionControlsTest(unittest.TestCase):
             doc_mode = "NORMAL"
             paragraphs = [FakeParagraph()]
 
-        class FakeImporter:
-            def load(self, _input_path, _rules, **_kwargs):
-                return FakeDocData()
+        recognition = SimpleNamespace(
+            document=FakeDocData(),
+            rules=(),
+            settings=SimpleNamespace(),
+            features={},
+        )
 
-        def fake_export_doc(_doc_data, _rules, _settings, output_path, numbered_bold_enabled=True):
+        def fake_recognize(*_args, **_kwargs):
+            return recognition
+
+        def fake_format(_recognition, output_path, **_kwargs):
             Path(output_path).write_bytes(b"PK output")
 
         def fake_log_sql(*_args, **_kwargs):
@@ -312,12 +348,11 @@ class ServerProductionControlsTest(unittest.TestCase):
         with server.TASKS_LOCK:
             server.TASKS["task-a"] = {"status": "processing"}
 
-        with patch.object(server, "DocxImporter", FakeImporter), \
-             patch.object(server, "export_doc", fake_export_doc), \
-             patch.object(server, "validate_docx_integrity"), \
+        with patch.object(server, "recognize_official_document", fake_recognize), \
+             patch.object(server, "format_recognized_official_document", fake_format), \
              patch.object(server, "log_sql", fake_log_sql), \
-             patch.object(server.StyleRule, "from_config", return_value=None), \
-             patch.object(server.PageSettings, "from_config", return_value=None):
+             patch.object(server, "DocxImporter", create=True, side_effect=AssertionError("legacy importer called")), \
+             patch.object(server, "export_doc", create=True, side_effect=AssertionError("legacy exporter called")):
             server._process_task("task-a", str(input_path), "input.docx", "203.0.113.7", "ua")
 
         self.assertEqual(observed_statuses, ["processing"])
@@ -335,11 +370,17 @@ class ServerProductionControlsTest(unittest.TestCase):
             doc_mode = "NORMAL"
             paragraphs = [FakeParagraph()]
 
-        class FakeImporter:
-            def load(self, _input_path, _rules, **_kwargs):
-                return FakeDocData()
+        recognition = SimpleNamespace(
+            document=FakeDocData(),
+            rules=(),
+            settings=SimpleNamespace(),
+            features={},
+        )
 
-        def fake_export_doc(_doc_data, _rules, _settings, output_path, **_kwargs):
+        def fake_recognize(*_args, **_kwargs):
+            return recognition
+
+        def fake_format(_recognition, output_path, **_kwargs):
             with zipfile.ZipFile(output_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
                 zf.writestr(
                     "[Content_Types].xml",
@@ -379,13 +420,18 @@ class ServerProductionControlsTest(unittest.TestCase):
                     "</Relationships>",
                 )
 
+            cause = RuntimeError("MISSING_REL_TARGET: missing media/missing.png")
+            cause.code = "MISSING_REL_TARGET"
+            cause.message = "missing media/missing.png"
+            raise OfficialDocumentStageError("integrity_validation") from cause
+
         with server.TASKS_LOCK:
             server.TASKS["task-invalid"] = {"status": "processing"}
 
-        with patch.object(server, "DocxImporter", FakeImporter), \
-             patch.object(server, "export_doc", fake_export_doc), \
-             patch.object(server.StyleRule, "from_config", return_value=None), \
-             patch.object(server.PageSettings, "from_config", return_value=None):
+        with patch.object(server, "recognize_official_document", fake_recognize), \
+             patch.object(server, "format_recognized_official_document", fake_format), \
+             patch.object(server, "DocxImporter", create=True, side_effect=AssertionError("legacy importer called")), \
+             patch.object(server, "export_doc", create=True, side_effect=AssertionError("legacy exporter called")):
             server._process_task("task-invalid", str(input_path), "input.docx", "203.0.113.7", "ua")
 
         state = server._public_task_state("task-invalid")
@@ -576,21 +622,27 @@ class ServerProductionControlsTest(unittest.TestCase):
             "FILE_TOO_LARGE",
         )
 
-    def test_monitor_links_use_session_forms_not_query_tokens(self):
+    def test_admin_pages_use_session_forms_not_query_tokens(self):
         server.log_sql(
             "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
             "203.0.113.8", "ua", "a.docx", 100, "NORMAL",
             3, 1, 2, 1200, "done",
         )
         session = server._create_admin_session("ua", "203.0.113.8")
-
-        html = server._monitor_html(server.get_sql_stats(), session["csrf_token"])
-
-        self.assertIn('/stats"', html)
-        self.assertIn("永久保留", html)
-        self.assertNotIn('method="post" action="/cleanup"', html.replace("\n", " "))
-        self.assertIn('name="csrf_token" value="' + session["csrf_token"], html)
-        self.assertNotIn('token=', html)
+        stats = server.get_sql_stats()
+        runtime = server._version_payload()
+        self.assertEqual(runtime["file_retention_policy"], "permanent")
+        for section in ("tasks", "security", "runtime"):
+            with self.subTest(section=section):
+                html = render_admin_web_page(
+                    section=section, stats=stats, query=stats["query"],
+                    readiness={"ok": True}, runtime=runtime,
+                    limit=server._limit_settings(),
+                    csrf_input=server._csrf_hidden_input(session["csrf_token"]),
+                )
+                self.assertNotIn('action="/cleanup"', html)
+                self.assertIn('name="csrf_token" value="' + session["csrf_token"], html)
+                self.assertNotIn('token=', html)
 
     def test_monitor_query_keeps_pagination_and_ignores_time_filters(self):
         query = server._monitor_query_from(
@@ -637,7 +689,7 @@ class ServerProductionControlsTest(unittest.TestCase):
         self.assertEqual(stats["recent_page"], 2)
         self.assertEqual(stats["recent_pages"], 3)
         self.assertEqual(len(stats["recent"]), 10)
-        self.assertEqual(stats["recent"][0]["filename"], "file-14.docx")
+        self.assertEqual(stats["recent"][0]["filename"], "file-11.docx")
         self.assertEqual(stats["ip_total"], 3)
         self.assertEqual(stats["ip_pages"], 2)
         self.assertEqual(len(stats["top_ips"]), 2)
@@ -664,7 +716,7 @@ class ServerProductionControlsTest(unittest.TestCase):
         self.assertEqual(stats["ip_pages"], 1)
         self.assertEqual(len(stats["top_ips"]), 3)
 
-    def test_recent_tasks_use_insert_order_when_created_at_is_stale(self):
+    def test_recent_tasks_sort_by_created_at_when_insert_order_differs(self):
         server.log_sql(
             "old-task", "203.0.113.1", "ua", "old.docx",
             100, "NORMAL", 3, 1, 2, 1000, "done",
@@ -681,9 +733,9 @@ class ServerProductionControlsTest(unittest.TestCase):
 
         stats = server.get_sql_stats()
 
-        self.assertEqual(stats["recent"][0]["filename"], "new.docx")
+        self.assertEqual(stats["recent"][0]["filename"], "old.docx")
 
-    def test_active_ips_use_latest_insert_order_before_upload_count(self):
+    def test_active_ips_use_latest_insert_order_when_activity_times_tie(self):
         server.log_sql(
             "old-task-1", "203.0.113.10", "ua", "old-1.docx",
             100, "NORMAL", 3, 1, 2, 1000, "done",
@@ -696,56 +748,33 @@ class ServerProductionControlsTest(unittest.TestCase):
             "new-task", "203.0.113.99", "ua", "new.docx",
             100, "NORMAL", 3, 1, 2, 1000, "done",
         )
+        with server._SQL_LOCK:
+            conn = server._sql()
+            conn.execute(
+                "UPDATE tasks SET created_at=? WHERE id IN (?,?,?)",
+                ("2026-01-01 12:00:00", "old-task-1", "old-task-2", "new-task"),
+            )
+            conn.commit()
+            conn.close()
 
         stats = server.get_sql_stats()
 
         self.assertEqual(stats["top_ips"][0]["ip"], "203.0.113.99")
         self.assertEqual(stats["top_ips"][0]["last_filename"], "new.docx")
 
-    def test_monitor_html_excludes_time_filter_and_keeps_pagination_links(self):
-        stats = server.get_sql_stats({
-            "recent_page": 2,
-            "recent_size": 20,
-            "ip_page": 1,
-            "ip_size": 20,
-        })
-
-        html = server._monitor_html(stats, "secret")
-
-        self.assertNotIn('name="start"', html)
-        self.assertNotIn('name="end"', html)
-        self.assertNotIn('type="date"', html)
-        self.assertNotIn('时间查询', html)
-        self.assertNotIn('id="filterForm"', html)
-        self.assertIn('显示设置', html)
-        self.assertIn('name="recent_size"', html)
-        self.assertIn('name="ip_size"', html)
-        self.assertIn('Noto Sans CJK SC', html)
-        self.assertIn('WenQuanYi Micro Hei', html)
-        self.assertIn('recent_page=1', html)
-        self.assertNotIn('start=', html)
-
-    def test_monitor_auto_refresh_is_kept_without_filter_form(self):
-        html = server._monitor_html(server.get_sql_stats(), "secret")
-
+    def test_current_task_center_uses_canonical_filters_and_links(self):
+        stats = server.get_sql_stats({"recent_page": 2, "recent_size": 20})
+        html = render_admin_web_page(
+            section="tasks", stats=stats, query=stats["query"],
+            readiness={"ok": True}, runtime={}, limit={}, csrf_input="",
+        )
+        self.assertIn('href="/admin/web/tasks', html)
+        self.assertIn('name="page_size"', html)
+        self.assertIn('name="date_range"', html)
+        self.assertNotIn('name="recent_size"', html)
+        self.assertNotIn('href="/monitor?', html)
         self.assertNotIn('http-equiv="refresh"', html)
-        self.assertNotIn('id="filterForm"', html)
-        self.assertNotIn('monitorAutoRefreshPaused', html)
-        self.assertIn('setInterval', html)
-
-    def test_monitor_uses_admin_workbench_sections(self):
-        html = server._monitor_html(server.get_sql_stats(), "secret")
-
-        self.assertIn("管理员工作台", html)
-        self.assertIn('id="overview"', html)
-        self.assertIn('id="tasks"', html)
-        self.assertIn('id="security"', html)
-        self.assertIn('id="runtime"', html)
-        self.assertIn('id="logs"', html)
-        self.assertIn("当前排队", html)
-        self.assertIn("当前处理", html)
-        self.assertIn("任务趋势", html)
-        self.assertIn("运行状态", html)
+        self.assertNotIn('token=', html)
 
     def test_admin_log_redacts_sensitive_headers(self):
         source = "\n".join([

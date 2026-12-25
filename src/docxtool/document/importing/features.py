@@ -17,11 +17,13 @@ def extract_paragraph_features(paragraph, index: int, *, detect_numbering_prefix
     返回值是 `ParagraphFeatures`，包含源文本 locator、run 字体字号、加粗比例、
     对齐、缩进、图片和 Word 自动编号事实；本函数只读取物理事实，不判断最终类型。
     """
-    text = paragraph.text.strip()
-    features = source_locator_module.build_physical_source_features(paragraph.text, index)
+    raw_text = paragraph.text
+    text = raw_text.strip()
+    features = source_locator_module.build_physical_source_features(raw_text, index)
 
-    if paragraph.style:
-        features.style_name = paragraph.style.name or ""
+    style = paragraph.style
+    if style:
+        features.style_name = style.name or ""
 
     physical_format_module.apply_physical_format_features(paragraph, features)
 

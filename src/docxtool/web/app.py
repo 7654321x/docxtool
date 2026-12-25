@@ -17,6 +17,7 @@ import json
 import uuid
 import time
 import socket
+import sqlite3
 import threading
 import logging
 import shutil
@@ -24,13 +25,13 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from collections import OrderedDict
 from urllib.parse import urlparse, parse_qs
 
-from docxtool.document.importer import DocxImporter
-from docxtool.document.engine import export_doc
+from docxtool.document.official_service import (
+    format_recognized_official_document,
+    recognize_official_document,
+)
 from docxtool.application.process_document import process_uploaded_docx_task as _application_process_uploaded_docx_task
-from docxtool.security import DocxIntegrityError, validate_docx_integrity
 from docxtool.security.docx_validator import DocxValidationError, detect_docx_complexity, validate_docx_upload
 from docxtool.document.configuration.models import PageSettings, StyleRule
-from docxtool.document.configuration.validation import load_rules_and_settings
 from docxtool.document.diagnostics.logging import (
     configure_logging,
     get_logger,
@@ -54,6 +55,7 @@ from docxtool.web.config import (
 from docxtool.web.database_schema import initialize_web_database as _schema_initialize_web_database
 from docxtool.web.client_ip import (
     client_ip as _client_ip_from_headers,
+    client_ip_location as _client_ip_location_from_headers,
     compare_secret as _client_compare_secret,
     is_ip as _client_is_ip,
     split_ip_header as _client_split_ip_header,
@@ -95,7 +97,6 @@ from docxtool.web.auth_route_handlers import (
     read_auth_json_request as _auth_route_read_json_request,
 )
 from docxtool.wps_server.config import (
-    WPS_ADMIN_MUTATIONS_ENABLED as _WPS_ADMIN_MUTATIONS_ENABLED,
     require_separate_database_paths as _wps_require_separate_database_paths,
     resolve_wps_database_path as _wps_resolve_database_path,
 )
@@ -104,7 +105,8 @@ from docxtool.wps_server.database import (
     database_ready as _wps_database_ready_check,
     initialize_database as _wps_initialize_database,
 )
-from docxtool.wps_server.format_config import load_active_format_profile as _wps_load_active_format_profile
+from docxtool.document.configuration.wps_profile import load_active_format_profile as _wps_load_active_format_profile
+from docxtool.wps_server.diagnostic_store import DiagnosticStore as _WpsDiagnosticStore
 from docxtool.wps_server.route_handlers import handle_wps_action as _wps_route_handle_action
 from docxtool.web.admin_auth import (
     admin_authorized as _admin_auth_authorized,
@@ -133,18 +135,23 @@ from docxtool.web.admin_actions import (
 )
 from docxtool.web.admin_forms import parse_admin_login_token as _admin_forms_parse_login_token
 from docxtool.web.admin_pages import render_admin_login_html as _admin_pages_render_login_html
+from docxtool.web.admin_growth import get_growth_data as _admin_growth_get_data
+from docxtool.web.page_visit_route_handlers import handle_page_visit as _page_visit_route_handle
 from docxtool.web.admin_workspace_page import (
+    render_admin_growth_page as _admin_growth_render_page,
     render_admin_home_page as _admin_workspace_render_home,
     render_admin_web_ip_detail_page as _admin_workspace_render_ip_detail,
     render_admin_web_page as _admin_workspace_render_web,
     render_admin_web_task_log_page as _admin_workspace_render_task_log,
     render_wps_devices_page as _admin_workspace_render_devices,
+    render_wps_machines_page as _admin_workspace_render_machines,
     render_wps_overview_page as _admin_workspace_render_wps_overview,
     render_wps_tasks_page as _admin_workspace_render_tasks,
     render_wps_user_page as _admin_workspace_render_user,
     render_wps_users_page as _admin_workspace_render_users,
 )
 from docxtool.web.admin_workspace_routes import (
+    handle_growth_page as _admin_workspace_route_handle_growth,
     handle_web_page as _admin_workspace_route_handle_web,
     ip_compat_target as _admin_workspace_ip_compat_target,
     log_compat_target as _admin_workspace_log_compat_target,
@@ -166,6 +173,7 @@ from docxtool.web.admin_session_routes import (
 )
 from docxtool.wps_server.admin_routes import (
     handle_devices as _wps_admin_route_handle_devices,
+    handle_machines as _wps_admin_route_handle_machines,
     handle_user_delete as _wps_admin_route_handle_user_delete,
     handle_user_notification as _wps_admin_route_handle_user_notification,
     handle_overview as _wps_admin_route_handle_overview,
@@ -189,12 +197,30 @@ from docxtool.web.file_api_auth import file_api_authorized as _file_auth_authori
 from docxtool.web.format_request import (
     FormatConfigRequestError,
     decode_format_config as _format_decode_format_config,
+    decode_paper_format_config as _format_decode_paper_format_config,
     format_config_error as _format_config_error_impl,
     processing_strategy_from_mode as _format_processing_strategy_from_mode,
     upload_request_meta as _format_upload_request_meta,
     validate_requested_processing_mode as _format_validate_requested_processing_mode,
 )
-from docxtool.web.frontend_pages import load_frontend_index_html as _frontend_load_index_html
+from docxtool.web.frontend_pages import load_frontend_resource_bytes as _frontend_load_resource_bytes
+from docxtool.web.paper_adapter import (
+    config_from_web_overlay as _paper_adapter_config_from_web_overlay,
+    list_web_templates as _paper_adapter_list_templates,
+    process_paper_task as _paper_adapter_process_task,
+    validate_template_id as _paper_adapter_validate_template_id,
+)
+from docxtool.web.paper_route_handlers import handle_paper_templates as _paper_route_handle_templates
+from docxtool.web.paper_overlay_route_handlers import (
+    handle_paper_overlay_delete as _paper_overlay_route_handle_delete,
+    handle_paper_overlay_upsert as _paper_overlay_route_handle_upsert,
+    handle_paper_overlays_sync as _paper_overlay_route_handle_sync,
+)
+from docxtool.web.paper_overlay_store import (
+    delete_overlay as _paper_overlay_store_delete,
+    sync_overlays as _paper_overlay_store_sync,
+    upsert_overlay as _paper_overlay_store_upsert,
+)
 from docxtool.web.health_route_handlers import (
     handle_health as _health_route_handle_health,
     handle_ready as _health_route_handle_ready,
@@ -203,6 +229,7 @@ from docxtool.web.health_route_handlers import (
 from docxtool.web.handler_dispatch import (
     dispatch_delete as _dispatch_delete,
     dispatch_get as _dispatch_get,
+    dispatch_head as _dispatch_head,
     dispatch_post as _dispatch_post,
     dispatch_put as _dispatch_put,
 )
@@ -213,6 +240,7 @@ from docxtool.web.handler_lifecycle import (
     send_security_headers as _handler_lifecycle_send_security_headers,
 )
 from docxtool.web.handler_responses import (
+    send_bytes_response as _handler_send_bytes_response,
     send_json_error_response as _handler_send_json_error_response,
     send_json_response as _handler_send_json_response,
     send_redirect_response as _handler_send_redirect_response,
@@ -223,6 +251,7 @@ from docxtool.web.health import (
     dir_writable as _health_dir_writable,
     health_payload as _build_health_payload,
     public_startup_urls as _build_public_startup_urls,
+    public_version_payload as _build_public_version_payload,
     ready_payload as _build_ready_payload,
     server_bind_address as _build_server_bind_address,
     startup_urls as _build_startup_urls,
@@ -236,34 +265,21 @@ from docxtool.web.monitoring import (
     clamp_int as _monitor_clamp_int,
     first_query_value as _monitor_first_query_value,
     monitor_query_from as _build_monitor_query_from,
-    monitor_url as _build_monitor_url,
     normalize_monitor_query as _build_normalize_monitor_query,
     page_count as _monitor_page_count,
     where_sql as _monitor_where_sql,
 )
-from docxtool.web.monitoring_pages import (
-    render_ip_detail_html as _pages_render_ip_detail_html,
-    render_banned_ip_rows as _pages_render_banned_ip_rows,
-    render_health_check_items as _pages_render_health_check_items,
-    render_pager_html as _pages_render_pager_html,
-    render_recent_task_rows as _pages_render_recent_task_rows,
-    render_task_log_html as _pages_render_task_log_html,
-    render_top_ip_rows as _pages_render_top_ip_rows,
-    render_trend_bars as _pages_render_trend_bars,
-    status_badge as _pages_status_badge,
-)
-from docxtool.web.monitor_dashboard_page import render_monitor_dashboard_html as _monitor_dashboard_render_html
-from docxtool.web.monitor_route_handlers import (
-    handle_monitor as _monitor_route_handle_monitor,
-    handle_stats as _monitor_route_handle_stats,
-)
+from docxtool.web.monitor_route_handlers import handle_stats as _monitor_route_handle_stats
 from docxtool.web.owner_migration import (
     migrate_anonymous_owner as _owner_migration_migrate_owner,
     migrate_anonymous_resources as _owner_migration_migrate_resources,
 )
 from docxtool.web.page_route_handlers import (
     handle_admin_login_page as _page_route_handle_admin_login_page,
-    handle_frontend_index as _page_route_handle_frontend_index,
+    handle_frontend_dev_reload as _page_route_handle_frontend_dev_reload,
+    handle_frontend_resource as _page_route_handle_frontend_resource,
+    start_frontend_dev_reload as _page_route_start_frontend_dev_reload,
+    stop_frontend_dev_reload as _page_route_stop_frontend_dev_reload,
 )
 from docxtool.web.preset_config import (
     preset_error_from_exception as _preset_error_from_exception,
@@ -286,6 +302,7 @@ from docxtool.web.preset_store import (
     insert_preset as _preset_store_insert,
     list_presets as _preset_store_list,
     update_preset as _preset_store_update,
+    sync_presets as _preset_store_sync,
 )
 from docxtool.web.preset_route_handlers import (
     handle_preset_create as _preset_route_handle_create,
@@ -293,6 +310,7 @@ from docxtool.web.preset_route_handlers import (
     handle_preset_detail as _preset_route_handle_detail,
     handle_preset_update as _preset_route_handle_update,
     handle_presets_list as _preset_route_handle_list,
+    handle_presets_sync as _preset_route_handle_sync,
 )
 from docxtool.web.protected_route_handlers import (
     handle_admin_post_route as _protected_route_handle_admin_post,
@@ -363,7 +381,10 @@ from docxtool.web.responses import (
     storage_capacity_error as _responses_storage_capacity_error,
     upload_timeout_error as _responses_upload_timeout_error,
 )
-from docxtool.web.server_runtime import run_http_service as _runtime_run_http_service
+from docxtool.web.server_runtime import (
+    DocxToolThreadingHTTPServer as _DocxToolThreadingHTTPServer,
+    run_http_service as _runtime_run_http_service,
+)
 from docxtool.web.storage_capacity import (
     StorageCapacityError as _StorageCapacityError,
     StorageCapacityPolicy as _StorageCapacityPolicy,
@@ -396,6 +417,10 @@ from docxtool.web.task_paths import (
     task_upload_input_path as _task_paths_upload_input_path,
 )
 from docxtool.web.task_queue import enqueue_task as _task_queue_enqueue_task
+from docxtool.web.task_queue import (
+    try_reserve_task_slot as _task_queue_try_reserve_task_slot,
+    release_task_reservation as _task_queue_release_task_reservation,
+)
 from docxtool.web.task_records import (
     mark_task_processing as _task_records_mark_processing,
     mark_task_terminal as _task_records_mark_terminal,
@@ -405,6 +430,7 @@ from docxtool.web.task_recovery import recover_inflight_tasks_on_startup as _tas
 from docxtool.web.task_route_handlers import (
     handle_download as _task_route_handle_download,
     handle_log as _task_route_handle_log,
+    read_redacted_task_log as _task_route_read_redacted_log,
     handle_status as _task_route_handle_status,
 )
 from docxtool.web.task_result import record_task_result as _task_result_record
@@ -419,6 +445,7 @@ from docxtool.web.task_worker import (
 )
 from docxtool.web.upload_route_handlers import handle_upload_raw as _upload_route_handle_raw
 from docxtool.web.task_statistics import (
+    get_admin_task_detail as _task_statistics_get_admin_detail,
     get_task_statistics as _task_statistics_get,
     log_task_result as _task_statistics_log_result,
 )
@@ -530,10 +557,12 @@ STARTED_AT = _ENVIRONMENT.started_at
 ADMIN_TOKEN = _ENVIRONMENT.admin_token
 PROXY_SECRET = _ENVIRONMENT.proxy_secret
 PRODUCTION_MODE = _ENVIRONMENT.production_mode
+DOCXTOOL_DEV_MODE = _ENVIRONMENT.dev_mode
 FRONTEND_ORIGIN = _ENVIRONMENT.frontend_origin
 COOKIE_SECURE = _ENVIRONMENT.cookie_secure
 ADMIN_CONSOLE_ORIGIN = _ENVIRONMENT.admin_console_origin
 ADMIN_COOKIE_SECURE = _ENVIRONMENT.admin_cookie_secure
+ADMIN_SESSION_TTL_SECONDS = _ENVIRONMENT.admin_session_ttl_seconds
 USER_SESSION_DAYS = _ENVIRONMENT.user_session_days
 USER_SESSION_MAX_AGE = _ENVIRONMENT.user_session_max_age
 MAX_SIZE = _ENVIRONMENT.max_size
@@ -572,6 +601,7 @@ TASKS = _RUNTIME_STATE.tasks
 TASKS_LOCK = _RUNTIME_STATE.tasks_lock
 TASK_QUEUE = _RUNTIME_STATE.task_queue
 QUEUE_COND = _RUNTIME_STATE.queue_condition
+TASK_RESERVATIONS = _RUNTIME_STATE.task_reservations
 WORKER_STATE = _RUNTIME_STATE.worker_state
 WORKERS_LOCK = _RUNTIME_STATE.workers_lock
 WORKER_THREADS = _RUNTIME_STATE.worker_threads
@@ -593,6 +623,25 @@ def _reserve_upload_storage(reservation_id: str, incoming_bytes: int):
         incoming_bytes,
         policy=_STORAGE_CAPACITY_POLICY,
         paths=_managed_storage_paths(),
+    )
+
+
+def _try_reserve_task_slot(task_id: str) -> bool:
+    return _task_queue_try_reserve_task_slot(
+        QUEUE_COND,
+        TASK_QUEUE,
+        _active_count,
+        TASK_RESERVATIONS,
+        MAX_QUEUE,
+        task_id=task_id,
+    )
+
+
+def _release_task_reservation(task_id: str) -> None:
+    _task_queue_release_task_reservation(
+        QUEUE_COND,
+        TASK_RESERVATIONS,
+        task_id=task_id,
     )
 
 
@@ -664,8 +713,29 @@ _sanitize_internal_error_detail = _file_sanitize_internal_error_detail
 
 
 def _cleaner_loop():
-    """兼容旧私有入口：不传参数，运行永久保留策略下的后台维护循环。"""
-    _maintenance_cleaner_loop(CLEANUP_INTERVAL_MINUTES)
+    """沿用后台维护入口，单独授权时只清理过期 WPS 诊断摘要。"""
+    if os.environ.get("WPS_DIAGNOSTICS_PRUNE_ENABLED", "").lower() != "true":
+        _maintenance_cleaner_loop(CLEANUP_INTERVAL_MINUTES)
+        return
+    store = _WpsDiagnosticStore(LOG_DIR)
+    last_day = -1
+
+    def prune():
+        nonlocal last_day
+        now = int(time.time())
+        day = now // 86400
+        if day == last_day:
+            return
+        try:
+            store.prune(now=now)
+        except (OSError, sqlite3.Error) as exc:
+            log_event(logging.getLogger("docx_tool.wps"), logging.ERROR,
+                      "wps.diagnostic.retention.failed", "清理过期 WPS 诊断摘要失败",
+                      module="wps", component="diagnostic", fields={"stage": "retention"}, error=exc)
+        else:
+            last_day = day
+
+    _maintenance_cleaner_loop(CLEANUP_INTERVAL_MINUTES, diagnosis_maintenance=prune)
 
 
 threading.Thread(target=_cleaner_loop, daemon=True).start()
@@ -790,6 +860,7 @@ from docxtool.web.compatibility import (
     log_sql,
     record_task_queued,
     get_sql_stats,
+    get_admin_task_detail,
     _validate_secrets_or_exit,
     _startup_cleanup,
     _task_tmp_dir,
@@ -834,6 +905,7 @@ from docxtool.web.compatibility import (
     _task_process_entry,
     _task_process_direct,
     _task_process_subprocess,
+    _paper_templates_payload,
     _record_task_result,
     _worker_loop,
     _ensure_workers_started,
@@ -883,6 +955,10 @@ from docxtool.web.compatibility import (
     _insert_preset,
     _update_preset,
     _delete_preset,
+    _sync_presets,
+    _sync_paper_overlays,
+    _upsert_paper_overlay,
+    _delete_paper_overlay,
     _health_payload,
     _dir_writable,
     _database_ready,
@@ -890,14 +966,10 @@ from docxtool.web.compatibility import (
     _version_payload,
     _server_bind_address,
     _startup_urls,
-    _monitor_url,
-    _pager_html,
-    _status_badge,
-    _monitor_html,
-    _ip_detail_html,
     _trusted_proxy_source,
     _compare_secret,
     _client_ip,
+    _client_location,
 )
 
 _COMPATIBILITY_FUNCTIONS = (
@@ -911,6 +983,7 @@ _COMPATIBILITY_FUNCTIONS = (
     log_sql,
     record_task_queued,
     get_sql_stats,
+    get_admin_task_detail,
     _validate_secrets_or_exit,
     _startup_cleanup,
     _task_tmp_dir,
@@ -955,6 +1028,7 @@ _COMPATIBILITY_FUNCTIONS = (
     _task_process_entry,
     _task_process_direct,
     _task_process_subprocess,
+    _paper_templates_payload,
     _record_task_result,
     _worker_loop,
     _ensure_workers_started,
@@ -1004,6 +1078,10 @@ _COMPATIBILITY_FUNCTIONS = (
     _insert_preset,
     _update_preset,
     _delete_preset,
+    _sync_presets,
+    _sync_paper_overlays,
+    _upsert_paper_overlay,
+    _delete_paper_overlay,
     _health_payload,
     _dir_writable,
     _database_ready,
@@ -1011,14 +1089,10 @@ _COMPATIBILITY_FUNCTIONS = (
     _version_payload,
     _server_bind_address,
     _startup_urls,
-    _monitor_url,
-    _pager_html,
-    _status_badge,
-    _monitor_html,
-    _ip_detail_html,
     _trusted_proxy_source,
     _compare_secret,
     _client_ip,
+    _client_location,
 )
 
 
@@ -1029,6 +1103,32 @@ _web_ready_payload = _ready_payload
 def _wps_sql():
     """返回 WPS 插件专用 SQLite 连接。"""
     return _wps_database_connect(_WPS_DB_PATH)
+
+
+def _admin_growth_data(**filters):
+    """Read Web and WPS growth sources independently, then merge only daily aggregates."""
+    return _admin_growth_get_data(
+        web_connect=_sql,
+        web_lock=_SQL_LOCK,
+        wps_connect=_wps_sql,
+        wps_lock=_WPS_SQL_LOCK,
+        now=int(_now_unix()),
+        **filters,
+    )
+
+
+def _admin_task_log_data(task_id: str):
+    """Read an existing task log through the same root check and redaction as the legacy route."""
+    return _task_route_read_redacted_log(
+        task_id,
+        is_safe_uuid=_is_safe_uuid,
+        tasks=TASKS,
+        tasks_lock=TASKS_LOCK,
+        sql_lock=_SQL_LOCK,
+        connect=_sql,
+        log_dir=LOG_DIR,
+        redact_sensitive_log=_redact_sensitive_log,
+    )
 
 
 def _sql_init():
@@ -1048,7 +1148,7 @@ def _sql_init():
                 "error_code": "WPS_DATABASE_PATH_CONFLICT",
                 "error_type": type(exc).__name__,
             },
-            exc_info=True,
+            error=exc,
         )
         raise
     _web_sql_init()
@@ -1066,7 +1166,7 @@ def _sql_init():
                 "error_code": "WPS_DATABASE_INITIALIZE_FAILED",
                 "error_type": type(exc).__name__,
             },
-            exc_info=True,
+            error=exc,
         )
         raise
     log_event(
@@ -1091,7 +1191,7 @@ def _sql_init():
                 "error_code": "WPS_FORMAT_CONFIG_LOAD_FAILED",
                 "error_type": type(exc).__name__,
             },
-            exc_info=True,
+            error=exc,
         )
         raise
     log_event(
@@ -1125,7 +1225,7 @@ def main():
     """兼容旧启动入口，无需传入数据，完成 Web 服务启动编排。"""
     return _runtime_run_http_service(
         argv=sys.argv,
-        server_class=ThreadingHTTPServer,
+        server_class=_DocxToolThreadingHTTPServer,
         handler_class=Handler,
         bind_address=_server_bind_address,
         startup_urls=_startup_urls,
@@ -1140,6 +1240,9 @@ def main():
         max_size=MAX_SIZE,
         rate_window=RATE_WINDOW,
         production_mode=PRODUCTION_MODE,
+        dev_mode=DOCXTOOL_DEV_MODE,
+        start_dev_reload=_page_route_start_frontend_dev_reload,
+        stop_dev_reload=_page_route_stop_frontend_dev_reload,
     )
 
 if __name__ == "__main__":

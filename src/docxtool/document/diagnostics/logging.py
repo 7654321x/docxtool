@@ -1,4 +1,4 @@
-"""Shared DocxTool logging implementation.
+"""Shared application logging implementation.
 
 该模块只负责 logger、handler 和文档上下文日志，不依赖格式配置或文档
 识别/渲染模块，避免日志适配器反向加载排版配置。
@@ -11,9 +11,62 @@ import logging
 import os as _os
 import re
 import sys
+import time
 from datetime import datetime
 from logging.handlers import RotatingFileHandler
 from typing import Any, Mapping, Optional
+
+from docxtool.logging_evidence import exception_chain, failure_description, failure_facts
+
+
+def _report_log_output_failure(channel: str) -> None:
+    """Use stderr directly: the failed log sink must not log recursively."""
+    error = sys.exc_info()[1]
+    if error is None or sys.stderr is None:
+        return
+    facts = failure_facts(error)
+    try:
+        sys.stderr.write(
+            "【警告】【日志输出】" + channel + "写入失败；" + failure_description(error)
+            + " | exception_chain=" + facts["exception_chain"] + "\n"
+        )
+    except (OSError, ValueError):
+        # stderr can be closed or unavailable in desktop hosts.
+        pass
+
+
+class SharingSafeRotatingFileHandler(RotatingFileHandler):
+    """Keep writing when Windows temporarily locks a file needed for rollover.
+
+    Only Windows sharing violations (WinError 32/33) defer the rename. All
+    unrelated filesystem failures propagate through normal logging handling.
+    """
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._retry_after = 0.0
+
+    def handleError(self, record):
+        _report_log_output_failure("轮转日志")
+
+    def shouldRollover(self, record):
+        if time.monotonic() < self._retry_after:
+            return False
+        return super().shouldRollover(record)
+
+    def doRollover(self):
+        try:
+            super().doRollover()
+        except OSError as exc:
+            if getattr(exc, "winerror", None) not in (32, 33):
+                raise
+            # RotatingFileHandler has already closed the stream before rename.
+            # Reopen so the triggering log record is still written.
+            if self.stream is None:
+                self.stream = self._open()
+            self._retry_after = time.monotonic() + 5.0
+        else:
+            self._retry_after = 0.0
 
 
 LOGGER_NAME = "docx_tool"
@@ -27,12 +80,28 @@ _CONTEXT_LOG_PATH = contextvars.ContextVar("docx_tool_context_log_path", default
 _MAX_LOG_BYTES = 5 * 1024 * 1024
 _LOG_BACKUP_COUNT = 5
 
+_MODULE_CN_LABELS = {
+    "core": "核心处理",
+    "engine": "排版渲染",
+    "exporter": "文档导出",
+    "importer": "文档导入",
+    "normalization": "结构规范化",
+    "paper": "论文排版",
+    "reader": "阅读器",
+    "recognition": "结构识别",
+    "security": "安全检查",
+    "segmentation": "文档分段",
+    "web": "网页服务",
+    "wps": "WPS 宿主",
+}
+
 _MODULE_LABELS = {
     "core": "CORE",
     "engine": "ENGINE",
     "exporter": "EXPORT",
     "importer": "IMPORT",
     "normalization": "NORMALIZATION",
+    "paper": "PAPER",
     "reader": "READER",
     "recognition": "RECOGNITION",
     "security": "SECURITY",
@@ -50,6 +119,29 @@ _SAFE_EVENT_FIELDS = frozenset(
         "duration_ms",
         "error_code",
         "error_type",
+        "exception_chain",
+        "from_version",
+        "to_version",
+        "exception_errno",
+        "http_status",
+        "http_method",
+        "stage",
+        "source_file_present",
+        "output_file_present",
+        "config_provided",
+        "task_short",
+        "operation_id_short",
+        "timeout_seconds",
+        "size_bytes",
+        "limit_bytes",
+        "written_bytes",
+        "source_bytes",
+        "chunk_count",
+        "chapter_count",
+        "operation_kind",
+        "builtin_template",
+        "file_encoding",
+        "queue_depth_observed",
         "event",
         "file_id",
         "page_count",
@@ -98,6 +190,21 @@ def _safe_log_value(value: Any) -> str:
     return str(value).replace("\r", " ").replace("\n", " ")[:240]
 
 
+def _human_label(module: str) -> str:
+    return _MODULE_CN_LABELS.get(module.lower(), "运行记录")
+
+
+def _human_prefix(record: logging.LogRecord, module: str) -> str:
+    severity = ""
+    if record.levelno >= logging.CRITICAL:
+        severity = "【严重错误】"
+    elif record.levelno >= logging.ERROR:
+        severity = "【错误】"
+    elif record.levelno >= logging.WARNING:
+        severity = "【警告】"
+    return severity + "【" + _human_label(module) + "】"
+
+
 def _logger_parts(record: logging.LogRecord) -> tuple[str, str]:
     module = str(getattr(record, "docxtool_module", "") or "").strip().lower()
     component = str(getattr(record, "component", "") or "").strip().lower()
@@ -115,7 +222,7 @@ def _logger_parts(record: logging.LogRecord) -> tuple[str, str]:
     return _MODULE_LABELS.get(module, module.upper()), subcomponent
 
 
-class DocxToolFormatter(logging.Formatter):
+class OneClickFormatFormatter(logging.Formatter):
     """Render stable module/event logs without exposing Python logger names."""
 
     def __init__(self) -> None:
@@ -123,31 +230,129 @@ class DocxToolFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         message = record.getMessage()
-        if message.startswith("[WPS]["):
+        module, subcomponent = _logger_parts(record)
+        # Human-readable logs lead with Chinese; keep original event tokens and
+        # all safe fields on the right for grep, diagnostics, and old consumers.
+        if getattr(record, "wps_component", None) or message.startswith("[WPS]["):
+            # WPS events are already shaped by its own allowlisted adapter.
             rendered = message
         else:
-            module, subcomponent = _logger_parts(record)
             prefix = f"[{module}]"
             if subcomponent:
                 prefix += f"[{subcomponent}]"
-            event = str(getattr(record, "event", "") or "").strip()
-            rendered = f"{prefix} {event} | {message}" if event else f"{prefix} {message}"
+            paper_payload = getattr(record, "paper_event", None)
+            if isinstance(paper_payload, dict):
+                event = str(paper_payload.get("event", "") or "").strip()
+                message = _paper_human_event(event)
+                # Only a bounded fixed domain-owned reason may enter the human log.
+                reason = paper_payload.get("reason_summary")
+                if isinstance(reason, str) and reason and len(reason) <= 240:
+                    message += "；" + _safe_log_value(reason)
+            else:
+                event = str(getattr(record, "event", "") or "").strip()
+            machine = f"{prefix} {event}" if event else prefix
+            if not event and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", message):
+                # Legacy callers sometimes use the event key as the message.
+                # Keep that key searchable while showing Chinese first.
+                rendered = f"记录事件 | {prefix} {message}"
+            else:
+                rendered = f"{message} | {machine}"
 
             context = []
             for key in sorted(_SAFE_EVENT_FIELDS - {"component", "event", "subcomponent"}):
                 value = getattr(record, key, None)
                 if value is not None:
                     context.append(f"{key}={_safe_log_value(value)}")
+            if isinstance(paper_payload, dict):
+                for key in sorted(_SAFE_EVENT_FIELDS - {"component", "event", "subcomponent"}):
+                    value = paper_payload.get(key)
+                    if isinstance(value, _SAFE_EVENT_VALUE_TYPES) and value is not None:
+                        item = f"{key}={_safe_log_value(value)}"
+                        if item not in context:
+                            context.append(item)
             if context:
                 rendered += " | " + " ".join(context)
 
+        head, separator, tail = rendered.partition(" | ")
+        human_module = "wps" if getattr(record, "wps_component", None) or message.startswith("[WPS][") else module.lower()
+        # A machine error_code is not a diagnosis; never promote it into
+        # the human-facing summary. Preserve existing technical fields at tail.
+        rendered = f"{_human_prefix(record, human_module)}{head}"
+        if separator:
+            rendered += separator + tail
+
         timestamp = self.formatTime(record, self.datefmt)
-        line = f"{timestamp} [{record.levelname:<5}] {rendered}"
-        if record.exc_info:
-            line += "\n" + self.formatException(record.exc_info)
-        if record.stack_info:
-            line += "\n" + self.formatStack(record.stack_info)
-        return line
+        return f"{timestamp} [{record.levelname:<5}] {rendered}"
+
+
+_PAPER_EVENT_TERMS = {
+    "paper": "论文", "template": "模板", "analysis": "分析",
+    "import": "导入", "recognition": "识别", "normalize": "规范化",
+    "render": "排版渲染", "shadow": "影子诊断", "layout": "布局",
+    "plan_layout": "布局规划", "apply_numbering": "处理编号",
+    "apply_styles": "应用样式", "read_docx": "读取 DOCX",
+    "write_docx": "写入 DOCX", "config": "配置",
+    "classify_document": "文档分类", "toc": "目录",
+    "footnote": "脚注", "endnote": "尾注", "style": "样式",
+}
+_PAPER_ACTIONS = {
+    "start": "开始", "started": "开始", "done": "完成",
+    "complete": "完成", "completed": "完成", "loaded": "完成",
+    "failed": "失败", "skipped": "跳过", "difference": "发现差异",
+    "diagnostic": "现场诊断",
+}
+
+
+def _paper_human_event(event: str) -> str:
+    """Translate known lifecycle words; do not invent root-cause facts."""
+    parts = event.split(".")
+    action = _PAPER_ACTIONS.get(parts[-1]) if parts else None
+    nouns = [_PAPER_EVENT_TERMS.get(part, "") for part in parts[:-1]]
+    if action and any(nouns):
+        return "".join(part for part in nouns if part) + action
+    return "论文步骤记录"
+
+
+_FAILURE_DIAGNOSTIC_MARKER = "_docxtool_failure_diagnostic_logged"
+
+
+def failure_diagnostic_logged(error: BaseException) -> bool:
+    """Return whether this exception or its causal chain already has safe evidence."""
+    for item in exception_chain(error):
+        try:
+            if getattr(item, _FAILURE_DIAGNOSTIC_MARKER, False):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def mark_failure_diagnostic_logged(error: BaseException) -> None:
+    for item in exception_chain(error):
+        try:
+            setattr(item, _FAILURE_DIAGNOSTIC_MARKER, True)
+        except Exception:
+            continue
+
+
+def log_failure_evidence(
+    logger: logging.Logger,
+    event: str,
+    error: BaseException,
+    *,
+    module: str,
+    component: str = "",
+    fields: Optional[Mapping[str, Any]] = None,
+) -> None:
+    """Emit an additional, private-data-free DEBUG observation at its owner."""
+    facts: dict[str, Any] = dict(fields or {})
+    facts.update(failure_facts(error))
+    log_event(
+        logger, logging.DEBUG, event,
+        "失败现场诊断：" + failure_description(error) + "；已记录阶段和异常链",
+        module=module, component=component, fields=facts,
+    )
+    mark_failure_diagnostic_logged(error)
 
 
 def log_event(
@@ -159,19 +364,55 @@ def log_event(
     module: str,
     component: str = "",
     fields: Optional[Mapping[str, Any]] = None,
+    error: Optional[BaseException] = None,
     exc_info: bool = False,
 ) -> None:
-    """Emit one safe, structured lifecycle event through an existing logger."""
+    """Emit a safe lifecycle event and a redacted cause-chain diagnostic.
+
+    The legacy exc_info argument remains accepted for source compatibility,
+    but ordinary application logs never retain or render Python tracebacks.
+    """
+    safe_fields: dict[str, Any] = dict(fields or {})
+    if error is not None:
+        safe_fields.update(failure_facts(error))
     extra: dict[str, Any] = {
         "event": str(event),
         "docxtool_module": str(module),
     }
     if component:
         extra["component"] = str(component)
-    for key, value in (fields or {}).items():
+    for key, value in safe_fields.items():
         if key in _SAFE_EVENT_FIELDS and isinstance(value, _SAFE_EVENT_VALUE_TYPES):
             extra[key] = value
-    logger.log(level, message, extra=extra, exc_info=exc_info)
+    log_method = getattr(logger, "log", None)
+    if callable(log_method):
+        if error is not None:
+            diagnostic_extra = dict(extra)
+            diagnostic_extra["event"] = str(event) + ".diagnostic"
+            log_method(
+                logging.DEBUG,
+                "失败现场诊断：" + failure_description(error) + "；已记录阶段和异常链",
+                extra=diagnostic_extra,
+                exc_info=False,
+            )
+        # Ignore the legacy exc_info flag; safe type-chain evidence replaces raw stacks.
+        log_method(level, message, extra=extra, exc_info=False)
+    else:
+        # Preserve compatibility with the long-standing injected upload logger
+        # interface (info/warning only); retain the event key and human context.
+        fallback_name = "warning" if level >= logging.WARNING else "info"
+        fallback = getattr(logger, fallback_name, None)
+        if callable(fallback):
+            fallback_message = message
+            if error is not None:
+                facts = failure_facts(error)
+                exception_chain = str(facts.get("exception_chain") or type(error).__name__)
+                fallback_message += (
+                    "；" + failure_description(error) + "；异常类型链=" + exception_chain
+                )
+            fallback(f"{fallback_message} | [{module.upper()}][{component}] {event}")
+    if error is not None:
+        mark_failure_diagnostic_logged(error)
 
 
 def _sanitize_log_stem(filepath: str) -> str:
@@ -210,7 +451,7 @@ class _ContextFileHandler(logging.Handler):
 
     def __init__(self):
         super().__init__(logging.DEBUG)
-        self.setFormatter(DocxToolFormatter())
+        self.setFormatter(OneClickFormatFormatter())
 
     def emit(self, record):
         log_path = _CONTEXT_LOG_PATH.get("")
@@ -222,7 +463,7 @@ class _ContextFileHandler(logging.Handler):
             with open(log_path, "a", encoding="utf-8") as file:
                 file.write(msg + "\n")
         except Exception:
-            self.handleError(record)
+            _report_log_output_failure("文档日志")
 
 
 class _BelowWarningFilter(logging.Filter):
@@ -238,7 +479,7 @@ def _ensure_console_handler(target: logging.Logger) -> None:
     ):
         return
     target.setLevel(logging.DEBUG)
-    formatter = DocxToolFormatter()
+    formatter = OneClickFormatFormatter()
     normal_handler = logging.StreamHandler(sys.stdout)
     normal_handler.setLevel(logging.DEBUG)
     normal_handler.addFilter(_BelowWarningFilter())
@@ -265,14 +506,14 @@ def _set_file_handler(log_path: str) -> str:
     if _FILE_HANDLER is not None:
         _close_file_handler()
     _os.makedirs(_os.path.dirname(log_path), exist_ok=True)
-    handler = RotatingFileHandler(
+    handler = SharingSafeRotatingFileHandler(
         log_path,
         maxBytes=_MAX_LOG_BYTES,
         backupCount=_LOG_BACKUP_COUNT,
         encoding="utf-8",
     )
     handler.setLevel(logging.DEBUG)
-    handler.setFormatter(DocxToolFormatter())
+    handler.setFormatter(OneClickFormatFormatter())
     target.addHandler(handler)
     _FILE_HANDLER = handler
     _CURRENT_LOG_PATH = log_path
@@ -324,7 +565,7 @@ def get_logger(name: str = LOGGER_NAME) -> logging.Logger:
     _ensure_context_file_handler(root_logger)
     if LOG_TO_FILE and _LOG_DIR and _FILE_HANDLER is None:
         try:
-            log_path = _os.path.join(_LOG_DIR, "公文排版工具.log")
+            log_path = _os.path.join(_LOG_DIR, "一键排版工具.log")
             _set_file_handler(log_path)
             root_logger.info(f"日志文件: {log_path}")
         except Exception as exc:

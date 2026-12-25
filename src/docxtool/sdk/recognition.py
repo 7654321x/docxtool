@@ -4,23 +4,22 @@ from __future__ import annotations
 
 import copy
 import hashlib
-import json
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
 from docxtool.version import package_version
-from docxtool.document.importer import DocxImporter, ParagraphData
+from docxtool.document.official_service import recognize_official_document
+from docxtool.document.models import ParagraphData
+from docxtool.document.recognition.compatibility import to_format_role
 from docxtool.document.recognition.version import (
     RECOGNITION_ENGINE_VERSION,
 )
-from docxtool.document.configuration.validation import load_rules_and_settings
 from docxtool.document.source_tape import (
     SOURCE_LOCATOR_VERSION,
     SourceTape,
     canonicalize_text,
     utf16_length,
 )
-from docxtool.paths import default_format_config_path
 
 from .constants import (
     HOST_TEXT_CONTRACT_VERSION as SDK_HOST_TEXT_CONTRACT_VERSION,
@@ -189,22 +188,6 @@ def _request_features(
     return resolved
 
 
-def _load_rules_and_features(
-    format_config: Optional[Mapping[str, Any]],
-    feature_overrides: Optional[Mapping[str, Any]],
-) -> tuple[list, dict]:
-    if format_config is None:
-        config = json.loads(default_format_config_path().read_text(encoding="utf-8"))
-    elif isinstance(format_config, Mapping):
-        config = copy.deepcopy(dict(format_config))
-    else:
-        raise RecognitionInputError("format_config 必须是格式配置对象")
-    rules, _settings, configured_features = load_rules_and_settings(config)
-    resolved_features = copy.deepcopy(configured_features)
-    resolved_features.update(copy.deepcopy(dict(feature_overrides or {})))
-    return rules, resolved_features
-
-
 def _build_plan(
     data,
     source_sha256: str,
@@ -317,7 +300,7 @@ def _build_plan(
             text_length_utf16=utf16_length(_visible_text(paragraph)),
             previous_text_sha256=next((value for value in reversed(visible_hashes[:index]) if value), ""),
             next_text_sha256=next((value for value in visible_hashes[index + 1:] if value), ""),
-            format_role=type_id,
+            format_role=to_format_role(type_id),
             review_level=review_level,
             classification_confidence=float(meta.get("review_confidence", 0.0) or 0.0),
             classification_evidence=_safe_strings(meta.get("recognition_evidence")),
@@ -482,19 +465,16 @@ def recognize_docx(
         raise RecognitionInputError("source 必须是可读取的 .docx 文件")
 
     try:
-        rules, configured_features = _load_rules_and_features(
-            resolved_request.format_config,
-            resolved_request.feature_overrides,
-        )
-        data = DocxImporter().load(
+        result = recognize_official_document(
             str(path),
-            rules,
-            features=_request_features(
+            format_config=resolved_request.format_config,
+            processing_strategy=resolved_request.processing_mode,
+            recognition_mode=resolved_request.recognition_mode,
+            feature_overrides=_request_features(
                 resolved_request.processing_mode,
                 resolved_request.recognition_mode,
-                configured_features,
+                resolved_request.feature_overrides,
             ),
-            recognition_mode=resolved_request.recognition_mode,
         )
     except RecognitionInputError:
         raise
@@ -502,6 +482,8 @@ def recognize_docx(
         raise
     except Exception as exc:
         raise RecognitionSdkError(f"无法识别 DOCX：{type(exc).__name__}") from exc
+    data = result.document
+    effective_features = result.features
     return _build_plan(
         data,
         _sha256_file(path),
@@ -510,7 +492,7 @@ def recognize_docx(
         request_digest=mapping_digest(
             {
                 "request": resolved_request.to_dict(),
-                "effective_features": configured_features,
+                "effective_features": effective_features,
             }
         ),
     )

@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>WPS一键排版工具</title>
+<link rel="stylesheet" href="./reader/reader.css?v=3">
+<link rel="stylesheet" href="./paper/paper.css?v=1">
+<style>
+  [hidden]{display:none!important}
+  html,body{height:100%;max-width:100%;overflow:hidden}
+  body{display:flex;flex-direction:column;width:100%;max-width:422px;font:14px/1.55 system-ui,-apple-system,"Microsoft YaHei",sans-serif;margin:0;color:#1c2b36;background:#edf3f0}
+  header{flex:0 0 auto;padding:15px 17px 12px;background:#f7faf8;border:0}
+  .toolbar{display:flex;justify-content:space-between;gap:8px;align-items:center}.toolbar-actions{white-space:nowrap}.brand-heading{display:flex;align-items:baseline;gap:7px;min-width:0}
+  .brand-title{font-size:20px;line-height:1.15;font-weight:760;letter-spacing:-.4px}.brand-status{display:inline-flex;align-items:center;gap:4px;margin:0;color:#277b5c;font-size:12px;line-height:1.2;font-weight:700;white-space:nowrap}.brand-status::before{content:"";width:6px;height:6px;border-radius:50%;background:#41a968}
+  main{flex:1 1 auto;min-height:0;overflow-y:auto;box-sizing:border-box;padding:0 12px 14px}.panel{border:1px solid #e2e9e5;border-radius:13px;padding:12px;margin:9px 0;background:#fff;box-shadow:0 2px 8px rgba(38,71,57,.055)}
+  button{font:inherit;cursor:pointer;min-height:34px;padding:7px 10px;margin:3px;border:1px solid #cbd5d1;border-radius:8px;background:#fff;color:#24333d}button:hover{border-color:#4d9b7c;background:#f5faf7}button:active{transform:translateY(1px)}button:disabled{cursor:default;opacity:.5}button.primary{background:#247b63;color:#fff;border-color:#247b63}button.primary:hover{background:#1d6c55}.icon-button{display:grid;place-items:center;width:36px;height:36px;min-height:36px;padding:0;margin:0;border-radius:50%;background:#fff;border-color:#e0e8e3;color:#24333d;box-shadow:0 1px 5px rgba(38,71,57,.08)}
+  .panel-title,.section-heading{display:flex;align-items:center;gap:8px;margin:0 0 10px;font-weight:760;font-size:16px}.section-heading .icon{color:#2e7f69}.icon{width:20px;height:20px;display:inline-block;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}.icon.small{width:16px;height:16px}
+  .mode-tabs{display:grid;grid-template-columns:1fr;gap:0;padding:0;overflow:hidden;background:#f5f7f6;border-color:#d6dfda}.mode-tabs button{display:flex;align-items:center;justify-content:center;gap:4px;margin:0;border:0;border-radius:9px;min-height:38px;background:transparent;font-size:16px}.mode-tabs button.primary{background:#247b63}
+  .scope{display:grid;grid-template-columns:74px 1fr;gap:8px;align-items:center;margin-bottom:8px}.scope select,.scope input{box-sizing:border-box;width:100%;height:34px;border:1px solid #cbd5d1;border-radius:8px;padding:5px 8px;background:#fff;color:#24333d}.scope input:disabled{background:#f3f6f4;color:#8a9690}
+  .format-actions{display:grid;grid-template-columns:1fr 1fr;gap:5px}.format-actions button{display:flex;align-items:center;justify-content:center;gap:3px;margin:0}.notification-list{white-space:pre-wrap;overflow-wrap:anywhere;color:#33453d;font-size:13px;line-height:1.65}.reader-tool-button-active{border-color:#247b63;background:#e8f4ee;color:#176448}.meta{font-size:12px;color:#718078}.error{color:#b42318}.warning{color:#996600}.rows{max-height:320px;overflow:auto}.row{padding:9px 0;border-top:1px solid #edf1ee;overflow-wrap:anywhere}.row:first-child{border-top:0}.recognition-meta{margin:-4px 0 8px}.recognition-row-main{display:flex;align-items:center;justify-content:space-between;gap:8px}.recognition-role{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.recognition-row-meta{display:flex;align-items:center;justify-content:flex-end;gap:6px;flex:none;color:#3a9b68}.recognition-pill{display:inline-flex;align-items:center;justify-content:center;min-width:27px;height:22px;padding:0 7px;border-radius:99px;background:#e1f2e8;color:#338b5d;font-weight:700}.recognition-review{display:inline-flex;align-items:center;height:22px;padding:0 7px;border-radius:99px;background:#fff3dc;color:#a36a00;font-size:11px}.recognition-empty{padding:18px 4px;color:#84928b;text-align:center;font-size:12px}.modal-mask{position:fixed;inset:0;z-index:20;display:flex;align-items:center;justify-content:center;padding:14px;background:rgba(18,39,31,.35)}.modal-mask[hidden]{display:none}.modal-card{box-sizing:border-box;width:min(360px,100%);max-height:calc(100vh - 28px);overflow:auto;border-radius:13px;background:#fff;padding:16px;box-shadow:0 14px 36px rgba(28,59,46,.2)}.modal-card h2{margin:0 0 12px;font-size:17px}.form-field{display:block;margin:10px 0}.form-field span{display:block;margin-bottom:4px;color:#33453d}.form-field input,.form-field select{box-sizing:border-box;width:100%;height:36px;border:1px solid #cbd5d1;border-radius:8px;padding:6px 9px;color:#24333d;background:#fff}.modal-actions{display:flex;justify-content:flex-end;gap:6px;margin-top:14px}.modal-note{margin:5px 0 0;color:#718078;font-size:12px}
+  @media(max-width:360px){header{padding-left:11px;padding-right:11px}.brand-title{font-size:18px}main{padding-left:8px;padding-right:8px}.panel{padding:10px;margin:7px 0}.panel-title,.section-heading{font-size:15px}.settings-grid{grid-template-columns:1fr}}
+
+  /* Formatting workspaces share a light surface and control palette. */
+  body:is([data-active-mode="format"],[data-active-mode="paper"]){
+    --official-bg:#f6f8fa;--official-soft:#eef2f4;--official-surface:#fff;
+    --official-primary:#174c43;--official-hover:#236458;--official-selected:#e9f4ef;
+    --official-text:#202b2d;--official-muted:#4f6064;--official-line:#dce4e7;
+    --official-control:#7d8d92;--official-focus:#326b5c;
+    color:var(--official-text);background:var(--official-bg);color-scheme:light
+  }
+  body:is([data-active-mode="format"],[data-active-mode="paper"]) #taskpane_header{padding:14px 16px;background:var(--official-surface);border-bottom:1px solid var(--official-line)}
+  body:is([data-active-mode="format"],[data-active-mode="paper"]) .brand-title{font-size:19px;font-weight:700;color:var(--official-primary)}
+  body:is([data-active-mode="format"],[data-active-mode="paper"]) .brand-status{font-weight:500;color:var(--official-muted)}
+  body:is([data-active-mode="format"],[data-active-mode="paper"]) #content{padding:0 14px 16px;scrollbar-gutter:stable}
+  body:is([data-active-mode="format"],[data-active-mode="paper"]) :is(button,input,select):focus-visible{outline:2px solid var(--official-focus);outline-offset:2px}
+  body:is([data-active-mode="format"],[data-active-mode="paper"]) .icon-button{border-color:var(--official-line);background:var(--official-surface);box-shadow:none;color:var(--official-primary)}
+  body:is([data-active-mode="format"],[data-active-mode="paper"]) .mode-tabs{border-radius:10px;background:var(--official-soft);border-color:var(--official-line)}
+  body:is([data-active-mode="format"],[data-active-mode="paper"]) .mode-tabs button{font-size:14px;min-height:38px}
+  body:is([data-active-mode="format"],[data-active-mode="paper"]) .mode-tabs button:focus-visible{outline-offset:-3px}
+  body:is([data-active-mode="format"],[data-active-mode="paper"]) .mode-tabs button.primary{background:var(--official-primary);font-weight:600}
+  .official-intro{margin:14px 2px 8px}
+  .official-intro h1{margin:0;font-size:21px;font-weight:700;line-height:1.3;color:var(--official-text)}
+  :is(#format_mode,#paper_mode) .panel{margin:9px 0;padding:14px;border:1px solid var(--official-line);border-radius:12px;background:var(--official-surface);box-shadow:none}
+  #format_mode .section-heading{font-size:14px;font-weight:700;gap:8px;margin-bottom:12px;color:var(--official-text)}
+  #format_mode .section-heading>.icon{width:18px;height:18px;color:var(--official-primary)}
+  #format_mode .scope{grid-template-columns:66px minmax(0,1fr);gap:10px;margin-bottom:12px;font-size:13px}
+  #format_mode .scope :is(select,input){height:38px;border:1px solid var(--official-control);border-radius:10px;background:#fff;color:var(--official-text);font-size:13px}
+  #format_mode .scope-picker{position:relative;min-width:0}
+  #format_mode #format_scope_trigger{box-sizing:border-box;display:flex;justify-content:space-between;width:100%;height:38px;min-height:38px;margin:0;padding:5px 8px;border:1px solid var(--official-control);border-radius:10px;background:#fff;color:var(--official-text);font-size:13px;font-weight:400;box-shadow:none}
+  #format_mode #format_scope_trigger::after{content:"";width:6px;height:6px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;transform:rotate(45deg);margin:0 4px 3px 12px}
+  #format_mode #format_scope_menu{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:10;box-sizing:border-box;padding:4px;border:1px solid var(--official-control);border-radius:10px;background:var(--official-surface);box-shadow:0 6px 18px rgba(36,59,51,.14)}
+  #format_mode #format_scope_menu button{box-sizing:border-box;display:flex;justify-content:flex-start;width:100%;height:34px;min-height:34px;margin:0;padding:0 8px;border:0;border-radius:6px;background:transparent;color:var(--official-text);font-size:13px;font-weight:400;box-shadow:none}
+  #format_mode #format_scope_menu button[aria-selected="true"],#format_mode #format_scope_menu button:hover{background:var(--official-selected)}
+  #format_mode .scope input::placeholder{color:var(--official-muted)}
+  #format_mode .format-actions{grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:8px}
+  #format_mode button,#letterhead_modal button{display:inline-flex;align-items:center;justify-content:center;gap:5px;min-height:38px;margin:0;padding:8px 12px;border:1px solid var(--official-control);border-radius:8px;background:var(--official-surface);color:var(--official-primary);font-size:13px;font-weight:600;line-height:1.4}
+  #format_mode button:hover:not(:disabled),#letterhead_modal button:hover:not(:disabled){background:var(--official-soft);border-color:var(--official-control)}
+  #format_mode button:active:not(:disabled),#letterhead_modal button:active:not(:disabled){transform:translateY(1px);box-shadow:inset 0 2px 4px rgba(36,59,51,.1)}
+  #format_mode #apply,#letterhead_modal button.primary{background:var(--official-primary);color:#fff;border-color:var(--official-primary)}
+  #format_mode #apply{grid-column:1/-1;min-height:46px;font-size:15px;gap:8px}
+  #format_mode #sync_quick_styles{grid-column:1/-1;min-height:40px;font-size:13px}
+  #format_mode #apply:hover:not(:disabled),#letterhead_modal button.primary:hover:not(:disabled){background:var(--official-hover)}
+  #format_mode #apply:disabled,#format_mode button:disabled,#letterhead_modal button:disabled{opacity:.48;cursor:not-allowed;box-shadow:none;transform:none}
+  #format_mode .official-tools{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:6px;margin-top:14px;padding-top:12px;border-top:1px solid var(--official-line)}
+  #format_mode .official-tools button{flex-direction:column;gap:4px;min-width:0;min-height:54px;padding:7px 2px;border-radius:12px;border-color:transparent;background:transparent;box-shadow:none;font-size:12px;font-weight:500;color:var(--official-muted)}
+  #format_mode .official-tools button:hover:not(:disabled){background:var(--official-soft);color:var(--official-primary);box-shadow:none}
+  #format_mode .official-status{background:var(--official-soft);box-shadow:none}
+  #format_mode .official-status .section-heading{margin-bottom:5px;font-size:13px}
+  #format_mode .meta{color:var(--official-muted);font-size:12px}
+  #format_mode :is(#message,#error,#warnings,#notifications){overflow-wrap:anywhere;white-space:pre-wrap;line-height:1.7}
+  #format_mode :is(#error,#warnings):not(:empty){margin-top:8px;padding-top:8px;border-top:1px solid var(--official-line);font-size:13px}
+  #format_mode .error{color:#b42318}#format_mode .warning{color:#85560c}
+  #format_mode .rows{max-height:none;overflow:visible}
+  #format_mode .row{padding:12px 0;border-color:var(--official-line);font-size:13px}
+  #format_mode .recognition-row-main{flex-wrap:wrap}
+  #format_mode .recognition-role{flex:1 1 80px;white-space:normal;overflow:visible;overflow-wrap:anywhere}
+  #format_mode .recognition-row-meta{max-width:100%;flex-wrap:wrap}
+  #format_mode .recognition-review{height:auto;min-height:22px;white-space:normal}
+  #format_mode .recognition-pill{background:var(--official-selected);color:#245d49;font-size:12px}
+  #format_mode .recognition-review{background:#f9eccf;color:#825600;font-size:12px}
+  #format_mode .recognition-empty{padding:22px 8px;color:var(--official-muted);font-size:12px}
+  #status[data-status="FAIL"],#status[data-status="ERROR"]{color:#b42318}
+  #status[data-status="FAIL"]::before,#status[data-status="ERROR"]::before{background:currentColor}
+  #letterhead_modal{background:rgba(29,47,38,.28)}
+  #letterhead_modal .modal-card{border:1px solid var(--official-line);border-radius:20px;padding:20px;background:var(--official-surface);box-shadow:0 20px 60px rgba(36,59,51,.2)}
+  #letterhead_modal h2{color:var(--official-primary);font-size:19px}
+  #letterhead_modal .form-field{margin:14px 0}
+  #letterhead_modal .form-field span{color:var(--official-text);font-size:13px}
+  #letterhead_modal .form-field :is(input,select){height:40px;border-color:var(--official-control);border-radius:10px;color:var(--official-text)}
+  #letterhead_modal .letterhead-number-group{min-width:0;margin:14px 0;padding:0;border:0}
+  #letterhead_modal .letterhead-number-group legend{padding:0;margin-bottom:6px;color:var(--official-text);font-size:13px}
+  #letterhead_modal .letterhead-number-fields{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) minmax(0,.85fr);gap:8px}
+  #letterhead_modal .letterhead-number-fields label{min-width:0}
+  #letterhead_modal .letterhead-number-fields label>span{display:block;margin-bottom:5px;font-size:12px;color:var(--official-muted)}
+  #letterhead_modal .letterhead-number-fields input{box-sizing:border-box;min-width:0;width:100%;height:40px;padding:6px;border:1px solid var(--official-control);border-radius:10px;background:#fff;color:var(--official-text);font:inherit;font-size:13px}
+  #letterhead_modal .letterhead-number-part{display:flex;align-items:center;gap:2px;min-width:0;color:var(--official-primary)}
+  #letterhead_modal .modal-note{color:var(--official-muted);font-size:12px}
+  #letterhead_modal .modal-actions{gap:9px;margin-top:18px}
+  #letterhead_modal .modal-actions button{min-width:76px}
+  #paper_mode .paper-template-row{grid-template-columns:66px minmax(0,1fr)}
+  #paper_mode .paper-template-row select{height:38px;border-color:var(--official-control);color:var(--official-text)}
+  #paper_mode .paper-actions{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}
+  #paper_mode .paper-actions button:not(.primary){border-color:var(--official-control);color:var(--official-primary)}
+  #paper_mode .paper-actions #paper_apply{grid-column:1/-1;grid-row:1;min-height:44px;background:var(--official-primary);border-color:var(--official-primary)}
+  #paper_mode #paper_apply:hover:not(:disabled){background:var(--official-hover)}
+  #paper_mode #paper_preview:hover:not(:disabled){background:var(--official-soft)}
+  #paper_mode :is(.meta,.paper-empty){color:var(--official-muted)}
+  @media(max-width:360px){
+    body:is([data-active-mode="format"],[data-active-mode="paper"]) #content{padding-left:10px;padding-right:10px}
+    :is(#format_mode,#paper_mode) .panel{padding:12px}
+    #format_mode .format-actions button{padding-left:8px;padding-right:8px}
+  }
+  @media(max-width:320px){
+    body:is([data-active-mode="format"],[data-active-mode="paper"]) .brand-heading{flex-wrap:wrap;column-gap:6px;row-gap:2px}
+  }
+  @media(max-width:280px){#format_mode .format-actions,#paper_mode .paper-actions{grid-template-columns:1fr}}
+  @media(prefers-reduced-motion:reduce){:is(#format_mode,#paper_mode,#letterhead_modal) button:active{transform:none}}
+</style>
+</head>
+<body data-active-mode="format">
+<header id="taskpane_header"><div class="toolbar"><div class="brand-heading"><div class="brand-title">WPS一键排版工具</div><div id="status" class="brand-status" data-status="CONNECTING">连接中</div></div><div class="toolbar-actions"><button id="close_panel" class="icon-button" aria-label="关闭"><svg class="icon"><use href="./images/taskpane-icons.svg?v=2#close"></use></svg></button></div></div></header>
+<main id="content">
+  <div class="panel mode-tabs" role="tablist" aria-label="功能模式">
+    <button id="format_mode_tab" class="primary" role="tab" aria-selected="true" aria-controls="format_mode" tabindex="0"><svg class="icon small"><use href="./images/taskpane-icons.svg#format"></use></svg>公文</button>
+    <button id="paper_mode_tab" hidden aria-hidden="true" role="tab" aria-selected="false" aria-controls="paper_mode" tabindex="-1"><svg class="icon small"><use href="./images/taskpane-icons.svg#recognition"></use></svg>论文</button>
+    <button id="reader_mode_tab" hidden aria-hidden="true" role="tab" aria-selected="false" aria-controls="reader_mode" tabindex="-1"><svg class="icon small"><use href="./images/taskpane-icons.svg#reader"></use></svg>阅读</button>
+  </div>
+  <section id="format_mode" role="tabpanel" aria-labelledby="format_mode_tab">
+  <div id="format_main_panel">
+  <div class="official-intro"><h1>公文排版</h1></div>
+  <div class="panel">
+    <div id="legacy_apply_scope" hidden>
+    <div class="scope"><label id="format_scope_label" for="format_scope_trigger">排版范围</label><div class="scope-picker" id="format_scope_picker"><select id="format_scope_mode" hidden aria-label="排版范围"><option value="whole">全文</option><option value="pre_format_pages">指定页码</option></select><button type="button" id="format_scope_trigger" aria-haspopup="listbox" aria-expanded="false" aria-controls="format_scope_menu" aria-labelledby="format_scope_label format_scope_text"><span id="format_scope_text">全文</span></button><div id="format_scope_menu" role="listbox" aria-labelledby="format_scope_label" hidden><button type="button" id="format_scope_whole" role="option" aria-selected="true" tabindex="-1">全文</button><button type="button" id="format_scope_pages" role="option" aria-selected="false" tabindex="-1">指定页码</button></div></div></div>
+    <div class="scope" id="format_page_scope" hidden><label for="format_page_spec">原始页码</label><input id="format_page_spec" type="text" inputmode="numeric" placeholder="例如：3-5 或 3,5,8-10" disabled></div>
+    </div>
+    <div class="format-actions" hidden><button id="apply" class="primary" hidden disabled><svg class="icon small"><use href="./images/taskpane-icons.svg#format"></use></svg> 一键排版</button><button id="preview"><svg class="icon small"><use href="./images/taskpane-icons.svg#reader"></use></svg> 预览格式</button><button id="format_settings"><svg class="icon small"><use href="./images/taskpane-icons.svg?v=2#settings"></use></svg> 格式设置</button><button id="sync_quick_styles" type="button" disabled title="将当前公文格式同步至 WPS 内置正文、标题 1—4 样式（不执行一键排版）"><svg class="icon small"><use href="./images/taskpane-icons.svg#format"></use></svg> 同步WPS样式</button></div>
+    <div class="official-tools" hidden role="group" aria-label="辅助工具"><button id="clear_preview"><svg class="icon small"><use href="./images/taskpane-icons.svg#clear"></use></svg> 清除预览</button><button id="add_letterhead"><svg class="icon small"><use href="./images/taskpane-icons.svg#letterhead"></use></svg> 添加版头</button></div>
+  </div>
+  <div class="panel official-status"><h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#status"></use></svg>执行状态</h2><div id="message" class="meta" aria-live="polite">就绪</div><div id="error" class="error" aria-live="assertive"></div><div id="warnings" class="warning" aria-live="polite"></div></div>
+  <div class="panel"><h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#recognition"></use></svg>识别结果</h2><div id="summary" class="meta recognition-meta">尚未识别。</div><div id="rows" class="rows"></div></div>
+  </div>
+  </section>
+  <section id="paper_mode" role="tabpanel" aria-labelledby="paper_mode_tab" hidden>
+    <div class="panel">
+      <h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#recognition"></use></svg>论文排版</h2>
+      <div class="paper-template-row"><label for="paper_template">模板</label><select id="paper_template" aria-label="论文模板"></select></div>
+      <div class="paper-actions"><button id="paper_apply" class="primary">应用论文格式</button><button id="paper_preview">预览论文格式</button><button id="paper_format_settings">论文格式设置</button><button id="paper_clear_preview">清除论文预览</button><button id="paper_refresh_templates">刷新模板</button></div>
+    </div>
+    <div class="panel"><h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#status"></use></svg>执行状态</h2><div id="paper_message" class="meta" aria-live="polite">请选择论文模板。</div><div id="paper_error" class="error" aria-live="assertive"></div><div id="paper_warnings" class="warning" aria-live="polite"></div></div>
+    <div class="panel"><h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#recognition"></use></svg>结构摘要</h2><div id="paper_summary" class="meta paper-meta">尚未识别论文结构。</div><div id="paper_rows" class="paper-rows"></div></div>
+  </section>
+  <section id="reader_mode" role="tabpanel" aria-labelledby="reader_mode_tab" hidden>
+    <div id="reader_panel" class="panel" hidden>
+      <h2 class="section-heading"><svg class="icon"><use href="./images/taskpane-icons.svg#reader"></use></svg>阅读工具</h2>
+      <div class="reader-toolbar">
+        <button id="reader_book_library" class="reader-tool-button"><svg class="icon small"><use href="./images/taskpane-icons.svg#library"></use></svg>书库</button>
+        <label class="reader-tool-button" tabindex="0" role="button" aria-label="导入本地书籍"><svg class="icon small"><use href="./images/taskpane-icons.svg#upload"></use></svg>导入<input id="reader_import" type="file" accept=".txt,text/plain" tabindex="-1"></label>
+        <button id="reader_stealth" class="reader-tool-button"><svg class="icon small"><use href="./images/taskpane-icons.svg#collapse"></use></svg>折叠</button>
+      </div>
+      <div id="reader_library" class="reader-popover" hidden><select id="reader_book_select" aria-label="当前书籍"></select><button id="reader_delete" class="reader-delete-button"><svg class="icon small"><use href="./images/taskpane-icons.svg#trash"></use></svg>删除当前书籍</button></div>
+      <div class="reader-detail">
+        <div class="reader-text-card"><p id="reader_empty" class="reader-empty">请选择本地 TXT 文件导入阅读。</p><strong id="reader_chapter" class="reader-chapter"></strong><div id="reader_content" class="reader-content" tabindex="0" hidden></div></div>
+        <div class="reader-control-card"><div id="reader_controls" class="reader-navigation" hidden>
+          <button id="reader_previous_block" aria-label="上一页"><svg class="icon small"><use href="./images/taskpane-icons.svg#previous"></use></svg>上一页</button><button id="reader_play" class="primary"><svg id="reader_play_icon" class="icon small"><use href="./images/taskpane-icons.svg#play"></use></svg><span id="reader_play_label">播放</span></button><button id="reader_next_block" aria-label="下一页">下一页<svg class="icon small"><use href="./images/taskpane-icons.svg#next"></use></svg></button><button id="reader_previous_chapter"><svg class="icon small"><use href="./images/taskpane-icons.svg#previous-chapter"></use></svg>上一章</button><button id="reader_next_chapter">下一章<svg class="icon small"><use href="./images/taskpane-icons.svg#next-chapter"></use></svg></button>
+        </div><div class="reader-visual-controls"><div class="reader-slider-row"><span>速度</span><input id="reader_speed_visual" type="range" min="0" max="5" step="1" value="2" aria-label="阅读速度"><strong id="reader_speed_value">1.0×</strong></div><div class="reader-slider-row"><span>阅读进度</span><div class="reader-progress-track"><div id="reader_progress_fill" class="reader-progress-fill"></div></div><strong id="reader_progress_value">0%</strong></div></div></div>
+        <div class="reader-style-card"><h3 class="section-heading reader-subheading"><svg class="icon"><use href="./images/taskpane-icons.svg#theme"></use></svg>样式设置</h3><div class="reader-settings-buttons"><button id="reader_font_setting"><svg class="icon small"><use href="./images/taskpane-icons.svg#type"></use></svg><span id="reader_font_setting_label">字号</span></button><button id="reader_line_setting"><svg class="icon small"><use href="./images/taskpane-icons.svg#line-height"></use></svg><span id="reader_line_setting_label">行距</span></button><button id="reader_theme_setting"><svg class="icon small"><use href="./images/taskpane-icons.svg#theme"></use></svg><span id="reader_theme_setting_label">主题</span></button><button id="reader_opacity_setting"><svg class="icon small"><use href="./images/taskpane-icons.svg#opacity"></use></svg><span id="reader_opacity_setting_label">透明度</span></button></div><div id="reader_settings_popover" class="reader-settings-popover" hidden><div class="reader-setting-field"><label>字号<select id="reader_font_size"><option value="12">12</option><option value="14">14</option><option value="16">16</option><option value="18">18</option><option value="20">20</option><option value="24">24</option><option value="28">28</option></select></label><label>行距<select id="reader_line_height"><option value="1.4">1.4</option><option value="1.6">1.6</option><option value="1.8">1.8</option><option value="2">2.0</option></select></label><label>主题<select id="reader_theme"><option value="light">浅色</option><option value="soft_gray">柔和灰</option><option value="eye_care">护眼</option></select></label><label>透明度<select id="reader_opacity"><option value="1">100%</option><option value="0.85">85%</option><option value="0.7">70%</option><option value="0.55">55%</option></select></label><label class="reader-checkbox"><input id="reader_stealth_mode" type="checkbox">离开时折叠</label><select id="reader_speed" hidden aria-hidden="true"><option value="0.5">0.5×</option><option value="0.75">0.75×</option><option value="1">1.0×</option><option value="1.25">1.25×</option><option value="1.5">1.5×</option><option value="2">2.0×</option></select></div></div></div>
+        </div>
+        <p id="reader_notice" class="meta" aria-live="polite"></p>
+        <p id="reader_error" class="reader-error" aria-live="assertive"></p>
+      </div>
+    </div>
+    <button id="reader_reveal" hidden><svg class="icon small"><use href="./images/taskpane-icons.svg#reader"></use></svg>阅读</button>
+  </section>
+</main>
+<div id="letterhead_modal" class="modal-mask" hidden>
+  <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="letterhead_title">
+    <h2 id="letterhead_title">添加版头</h2>
+    <label class="form-field"><span>发文机关标志</span><input id="letterhead_mark" maxlength="80" placeholder="例如：北京市人民政府文件"></label>
+    <fieldset class="letterhead-number-group"><legend>发文字号</legend>
+      <div class="letterhead-number-fields">
+        <label><span>机关代字</span><input id="letterhead_number_agency" maxlength="40" placeholder="填写机关代字"></label>
+        <label><span>年份</span><div class="letterhead-number-part"><span aria-hidden="true">〔</span><input id="letterhead_number_year" aria-label="年份" inputmode="numeric" maxlength="4" placeholder="年份"><span aria-hidden="true">〕</span></div></label>
+        <label><span>顺序号</span><div class="letterhead-number-part"><input id="letterhead_number_sequence" aria-label="顺序号" inputmode="numeric" maxlength="6" placeholder="序号"><span aria-hidden="true">号</span></div></label>
+      </div>
+    </fieldset>
+    <label class="form-field"><span>签发人（选填）</span><input id="letterhead_signer" maxlength="30" placeholder="填写后按上行文生成"></label>
+    <label class="form-field"><span>分割线</span><select id="letterhead_separator"><option value="straight">直线型</option><option value="star">五角星型</option></select></label>
+    <p id="letterhead_form_error" class="error"></p>
+    <p class="modal-note">添加后将直接更新当前文档，不执行全文识别或一键排版。</p>
+    <div class="modal-actions"><button id="letterhead_cancel">取消</button><button id="letterhead_confirm" class="primary">添加</button></div>
+  </section>
+</div>
+<script>
+(function(){
+  var stage="bootstrap_log";
+  function errorType(error){var value=error&&typeof error.name==="string"?error.name:"Error";return /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(value)?value:"Error";}
+  function errorCode(error){var value=error&&typeof error.message==="string"?error.message:"";return /^[A-Z][A-Z0-9_]{2,100}$/.test(value)?value:"WPS_TASKPANE_BOOTSTRAP_FAILED";}
+  function load(source,nextStage){stage=nextStage;return new Promise(function(resolve,reject){var script=document.createElement("script");script.src=source;script.onload=resolve;script.onerror=function(){reject(new Error("WPS_TASKPANE_SCRIPT_LOAD_FAILED"));};document.body.appendChild(script);});}
+  function flushEarlyLogs(){if(typeof window.DocxToolFlushEarlyLogs!=="function"||!window.DocxToolWpsConfig?.controlBaseUrl)return;void window.DocxToolFlushEarlyLogs().catch(function(error){console.warn("【WPS 启动】任务窗格早期日志传输未完成 | [WPS][bootstrap] bootstrap.taskpane.log_flush.failed",{error_type:errorType(error)});});}
+  function fail(error){var details={stage:stage,error_code:errorCode(error),error_type:errorType(error)};if(typeof window.DocxToolEarlyLog==="function"){window.DocxToolEarlyLog("ERROR","bootstrap","bootstrap.taskpane.failed","WPS 任务窗格启动失败",details);flushEarlyLogs();}else{console.error("【WPS 启动】任务窗格启动失败 | [WPS][bootstrap] bootstrap.taskpane.failed",details);}document.getElementById("status").dataset.status="ERROR";document.getElementById("status").textContent="错误";document.getElementById("message").textContent="本地服务异常，请关闭 WPS 后重新打开。";document.getElementById("error").textContent="";}
+  load("./js/bootstrap-log.js?v=49","bootstrap_log").then(function(){
+    stage="runtime_config";
+    return fetch("./runtime/config",{cache:"no-store",credentials:"same-origin"}).then(function(response){if(!response.ok)throw new Error("WPS_RUNTIME_CONFIG_LOAD_FAILED");return response.json();}).then(function(config){window.DocxToolWpsConfig=Object.freeze(config);});
+  }).then(function(){return load("./js/user-error-messages.js?v=18","user_error_messages");}).then(function(){if(!window.DocxToolUserErrors)throw new Error("WPS_USER_ERROR_MESSAGES_UNAVAILABLE");return load("./format-config.js?v=2","format_config");}).then(function(){return load("./paper/paper-client.js?v=2","paper_client");}).then(function(){return load("./paper/paper-ui.js?v=1","paper_ui");}).then(function(){return load("./reader/reader-client.js?v=3","reader_client");}).then(function(){return load("./reader/reader-ui.js?v=9","reader_ui");}).then(function(){return load("./taskpane/modes.js?v=1","taskpane_modes");}).then(function(){return load("./taskpane.js?v=76","taskpane_runtime");}).then(function(){if(typeof window.DocxToolEarlyLog==="function"){window.DocxToolEarlyLog("INFO","bootstrap","bootstrap.taskpane.loaded","WPS 任务窗格脚本加载完成",{stage:"taskpane_ready"});flushEarlyLogs();}}).catch(fail);
+})();
+</script>
+</body>
+</html>

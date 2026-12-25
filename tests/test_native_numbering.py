@@ -10,6 +10,7 @@ from docx.oxml.ns import qn
 from lxml import etree
 
 from docxtool.document.engine import export_doc
+from docxtool.document.engine.numbering import normalize_paragraph_numbering_run
 from docxtool.document.importer import DocxImporter
 from docxtool.document.style_config import load_rules_and_settings
 from docxtool.security import validate_docx_integrity
@@ -25,6 +26,7 @@ def _append_numbering_definition(
     abstract_num_id: int,
     levels: tuple[tuple[int, str, str, int], ...],
     start_override: tuple[int, int] | None = None,
+    spacing_noise: bool = False,
 ) -> None:
     numbering = document.part.numbering_part.element
     abstract = OxmlElement("w:abstractNum")
@@ -39,6 +41,15 @@ def _append_numbering_definition(
         text = OxmlElement("w:lvlText")
         text.set(qn("w:val"), level_text)
         level.extend((start, fmt, text))
+        if spacing_noise:
+            properties = OxmlElement("w:pPr")
+            spacing = OxmlElement("w:spacing")
+            spacing.set(qn("w:before"), "240")
+            spacing.set(qn("w:after"), "120")
+            spacing.set(qn("w:beforeAutospacing"), "1")
+            spacing.set(qn("w:afterAutospacing"), "1")
+            properties.append(spacing)
+            level.append(properties)
         abstract.append(level)
     num = OxmlElement("w:num")
     num.set(qn("w:numId"), str(num_id))
@@ -67,7 +78,7 @@ def _apply_numbering(paragraph, num_id: int, ilvl: int = 0) -> None:
     paragraph._p.get_or_add_pPr().append(num_pr)
 
 
-def _native_numbering_doc(path: Path) -> None:
+def _native_numbering_doc(path: Path, *, spacing_noise: bool = False) -> None:
     document = Document()
     document.add_paragraph("测试材料", style="Title")
     document.add_paragraph("正文内容已经开始，并完整说明有关工作情况。")
@@ -83,6 +94,7 @@ def _native_numbering_doc(path: Path) -> None:
             num_id=offset,
             abstract_num_id=offset,
             levels=((0, num_fmt, level_text, 1),),
+            spacing_noise=spacing_noise,
         )
 
         paragraph = document.add_paragraph(f"第{offset}项工作")
@@ -97,6 +109,21 @@ def _load(path: Path, enabled: bool):
     )
     data = DocxImporter().load(str(path), rules, features=features)
     return rules, settings, features, data
+
+
+def test_unreadable_native_numbering_probe_propagates_instead_of_normalizing_text() -> None:
+    class BrokenElement:
+        def find(self, _tag):
+            raise RuntimeError("unreadable paragraph XML")
+
+    class Paragraph:
+        text = "一、原生编号标题"
+        native_numbering = False
+        _element = BrokenElement()
+        runs = []
+
+    with pytest.raises(RuntimeError, match="unreadable paragraph XML"):
+        normalize_paragraph_numbering_run(Paragraph())
 
 
 def test_native_numbering_templates_define_heading_levels_without_bold(tmp_path: Path) -> None:
@@ -115,7 +142,7 @@ def test_native_numbering_templates_define_heading_levels_without_bold(tmp_path:
     assert data.recognition_diagnostics["summary"]["source_native_heading_unpreserved_count"] == 0
 
 
-def test_native_numbering_is_preserved_when_heading_normalization_is_disabled(tmp_path: Path) -> None:
+def test_native_numbering_becomes_editable_text_when_heading_normalization_is_disabled(tmp_path: Path) -> None:
     source = tmp_path / "native-headings.docx"
     output = tmp_path / "preserved.docx"
     _native_numbering_doc(source)
@@ -127,18 +154,42 @@ def test_native_numbering_is_preserved_when_heading_normalization_is_disabled(tm
 
     with zipfile.ZipFile(output) as archive:
         document_xml = etree.fromstring(archive.read("word/document.xml"))
-        numbering_xml = etree.fromstring(archive.read("word/numbering.xml"))
-    assert len(document_xml.findall(".//w:numPr", W_NS)) == 4
-    referenced = {
-        item.get(qn("w:val"))
-        for item in document_xml.findall(".//w:numPr/w:numId", W_NS)
-    }
-    defined = {
-        item.get(qn("w:numId")) for item in numbering_xml.findall("w:num", W_NS)
-    }
-    assert referenced <= defined
-    assert stats["native_numbering_preserved"] == 4
+    assert document_xml.findall(".//w:numPr", W_NS) == []
+    assert [p.text for p in Document(output).paragraphs if p.text.endswith("项工作")] == [
+        "一、第20项工作", "（一）第21项工作", "1.第22项工作", "（1）第23项工作",
+    ]
+    assert stats["native_numbering_preserved"] == 0
+    assert stats["native_numbering_converted"] == 4
     assert validate_docx_integrity(output).ok is True
+
+
+def test_native_numbering_spacing_noise_is_overridden_by_direct_zero_spacing(tmp_path: Path) -> None:
+    source = tmp_path / "native-spacing-noise.docx"
+    output = tmp_path / "native-spacing-normalized.docx"
+    _native_numbering_doc(source, spacing_noise=True)
+    rules, settings, features, data = _load(source, False)
+
+    export_doc(
+        data, rules, settings, str(output), numbering_options=features["numbering"]
+    )
+
+    with zipfile.ZipFile(output) as archive:
+        document_xml = etree.fromstring(archive.read("word/document.xml"))
+    assert document_xml.findall(".//w:numPr", W_NS) == []
+    numbered_paragraphs = [
+        para._p for para in Document(output).paragraphs
+        if any(para.text.endswith(f"第{index}项工作") for index in range(20, 24))
+    ]
+    assert len(numbered_paragraphs) == 4
+    for paragraph in numbered_paragraphs:
+        spacing = paragraph.find("w:pPr/w:spacing", W_NS)
+        assert spacing is not None
+        assert spacing.get(qn("w:before")) == "0"
+        assert spacing.get(qn("w:after")) == "0"
+        assert spacing.get(qn("w:beforeLines")) == "0"
+        assert spacing.get(qn("w:afterLines")) == "0"
+        assert spacing.get(qn("w:beforeAutospacing")) == "0"
+        assert spacing.get(qn("w:afterAutospacing")) == "0"
 
 
 def test_native_heading_numbering_is_rebuilt_once_when_enabled(tmp_path: Path) -> None:
@@ -186,6 +237,7 @@ def test_native_heading_numbering_is_rebuilt_once_when_enabled(tmp_path: Path) -
             assert all(run.bold is not True for run in body_runs)
     assert document_xml.findall(".//w:numPr", W_NS) == []
     assert stats["native_numbering_preserved"] == 0
+    assert stats["native_numbering_converted"] == 4
 
 
 def test_missing_native_numbering_definition_fails_import(tmp_path: Path) -> None:
@@ -343,8 +395,10 @@ def test_numbering_normalization_keeps_native_body_list(tmp_path: Path) -> None:
 
     with zipfile.ZipFile(output) as archive:
         document_xml = etree.fromstring(archive.read("word/document.xml"))
-    assert len(document_xml.findall(".//w:numPr", W_NS)) == 1
-    assert stats["native_numbering_preserved"] == 1
+    assert document_xml.findall(".//w:numPr", W_NS) == []
+    assert Document(output).paragraphs[-1].text.startswith("1.")
+    assert stats["native_numbering_converted"] == 1
+    assert stats["native_numbering_preserved"] == 0
     assert validate_docx_integrity(output).ok is True
 
 
@@ -418,6 +472,11 @@ def test_colon_preceded_native_heading_with_child_rebuilds_manual_numbering(
         if paragraph.style.style_id == "DCT-Heading1"
     )
     assert heading.text == "一、一级标题"
+    assert heading.runs
+    assert all(
+        run._r.get_or_add_rPr().get_or_add_rFonts().get(qn("w:eastAsia")) == "黑体"
+        for run in heading.runs
+    )
     with zipfile.ZipFile(output) as archive:
         document_xml = etree.fromstring(archive.read("word/document.xml"))
     assert document_xml.findall(".//w:numPr", W_NS) == []
@@ -461,20 +520,23 @@ def test_colon_introduced_native_parent_and_nested_literals_stay_body(
         data, rules, settings, str(output), numbering_options=features["numbering"]
     )
 
-    rendered_styles = {
-        item.text: item.style.style_id for item in Document(output).paragraphs
-    }
-    assert [rendered_styles[item.text] for item in list_items] == [
-        "DCT-Body",
-        "DCT-Body",
-        "DCT-Body",
-        "DCT-Body",
+    rendered_list = [
+        next(p for p in Document(output).paragraphs if p.text.endswith(item.text))
+        for item in list_items
     ]
+    assert [p.style.style_id for p in rendered_list] == ["DCT-Body"] * 4
+    assert rendered_list[0].text.startswith("一、")
+    assert rendered_list[-1].text.startswith("二、")
     with zipfile.ZipFile(output) as archive:
         document_xml = etree.fromstring(archive.read("word/document.xml"))
-    assert len(document_xml.findall(".//w:numPr", W_NS)) == 2
-    assert stats["native_numbering_preserved"] == 2
+    assert document_xml.findall(".//w:numPr", W_NS) == []
+    assert stats["native_numbering_converted"] == 2
     assert validate_docx_integrity(output).ok is True
+
+    # Text numbers remain readable and editable after a DOCX round-trip;
+    # the original native-list classification is no longer available.
+    _rules2, _settings2, _features2, reopened = _load(output, True)
+    assert any(item.text.startswith("二、第二项") for item in reopened.paragraphs)
 
 
 def test_colon_introduced_cross_family_native_nesting_stays_body(
@@ -516,18 +578,16 @@ def test_colon_introduced_cross_family_native_nesting_stays_body(
         data, rules, settings, str(output), numbering_options=features["numbering"]
     )
 
-    rendered_styles = {
-        item.text: item.style.style_id for item in Document(output).paragraphs
-    }
-    assert [rendered_styles[item.text] for item in list_items] == [
-        "DCT-Body",
-        "DCT-Body",
-    ]
-    assert rendered_styles[data.paragraphs[5].text] != "DCT-Body"
+    rendered = Document(output).paragraphs
+    rendered_list = [next(p for p in rendered if p.text.endswith(item.text)) for item in list_items]
+    assert [p.style.style_id for p in rendered_list] == ["DCT-Body"] * 2
+    assert rendered_list[0].text.startswith("一、")
+    assert rendered_list[1].text.startswith("（一）")
+    assert next(p for p in rendered if p.text == data.paragraphs[5].text).style.style_id != "DCT-Body"
     with zipfile.ZipFile(output) as archive:
         document_xml = etree.fromstring(archive.read("word/document.xml"))
-    assert len(document_xml.findall(".//w:numPr", W_NS)) == 2
-    assert stats["native_numbering_preserved"] == 2
+    assert document_xml.findall(".//w:numPr", W_NS) == []
+    assert stats["native_numbering_converted"] == 2
     assert validate_docx_integrity(output).ok is True
 
 
@@ -564,7 +624,8 @@ def test_native_heading2_colon_inline_body_is_recognized_and_rebuilt_once(
     )
     with zipfile.ZipFile(preserved_output) as archive:
         preserved_xml = etree.fromstring(archive.read("word/document.xml"))
-    assert len(preserved_xml.findall(".//w:numPr", W_NS)) == 1
+    assert preserved_xml.findall(".//w:numPr", W_NS) == []
+    assert Document(preserved_output).paragraphs[0].text.startswith("（一）")
     assert validate_docx_integrity(preserved_output).ok is True
 
     rules, settings, features, data = _load(source, True)
@@ -625,8 +686,8 @@ def test_native_heading2_period_body_stays_one_paragraph(tmp_path: Path) -> None
     )
     rendered = Document(output)
     assert len(rendered.paragraphs) == 1
-    assert rendered.paragraphs[0].text == "会议安排。后续正文内容完整说明有关工作要求。"
+    assert rendered.paragraphs[0].text == "（一）会议安排。后续正文内容完整说明有关工作要求。"
     with zipfile.ZipFile(output) as archive:
         document_xml = etree.fromstring(archive.read("word/document.xml"))
-    assert len(document_xml.findall(".//w:numPr", W_NS)) == 1
+    assert document_xml.findall(".//w:numPr", W_NS) == []
     assert validate_docx_integrity(output).ok is True

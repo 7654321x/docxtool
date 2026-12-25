@@ -162,7 +162,7 @@ def test_signature_layout_is_idempotent_and_output_reopens(tmp_path: Path) -> No
     ]
 
 
-def test_export_doc_invokes_signature_block_engine(tmp_path: Path) -> None:
+def test_export_without_seal_needs_no_post_adjustment_for_profile_rows(tmp_path: Path) -> None:
     output = tmp_path / "exported-signature.docx"
     data = DocumentData(
         paragraphs=[
@@ -182,7 +182,8 @@ def test_export_doc_invokes_signature_block_engine(tmp_path: Path) -> None:
     )
 
     reopened = Document(output)
-    assert stats["signature_blocks_adjusted"] == 1
+    # The profile has already supplied both 2/4 indents, no post-write.
+    assert stats["signature_blocks_adjusted"] == 0
     assert _right_chars(reopened.paragraphs[-2]) == "200"
     assert _right_chars(reopened.paragraphs[-1]) == "400"
     assert validate_docx_integrity(output).ok is True

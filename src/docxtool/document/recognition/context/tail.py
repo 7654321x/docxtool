@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import re
 
+from ...text.dates import is_standalone_date_line
 from ..features import ParagraphFeatures
-from .front import _body_like, _head_date_line
+from .front import _body_like
 
 
 _ATTACHMENT_ITEM_RE = re.compile(r"^\s*\d{1,2}[.．、]\s*\S+")
@@ -35,7 +36,7 @@ def _attachment_page_like(feature: ParagraphFeatures) -> bool:
 
 
 def _signature_date_like(feature: ParagraphFeatures) -> bool:
-    return bool(feature.date_match or _head_date_line(feature))
+    return is_standalone_date_line(feature.compact_text)
 
 
 def _signature_org_text(feature: ParagraphFeatures) -> str:

@@ -10,6 +10,7 @@ from docxtool.document.recognition import RecognitionConfig, apply_recognition
 from docxtool.document.recognition.features import extract_blocks, extract_features
 from docxtool.document.recognition.model import DocumentMode
 from docxtool.document.recognition.providers.inline_heading import InlineHeadingCandidateProvider
+from docxtool.document.normalization.numbering import assign_heading_numbering
 from docxtool.document.style_config import StyleRule
 from docxtool.sdk import recognize_docx
 from tests.support.recognition_helpers import _document, _paragraph
@@ -157,6 +158,46 @@ def test_report_front_short_titles_restore_title2_and_glossary_title() -> None:
         item for item in title2_trace["candidates"] if item["type"] == "title2"
     )
     assert "report-mode-prior" in title2_candidate["evidence"]
+
+
+@pytest.mark.parametrize("lead", ["一年来", "五年来"])
+def test_annual_review_unnumbered_short_sentence_uses_heading1(lead: str) -> None:
+    heading = _paragraph(
+        f"{lead}，我们聚力攻坚强产业、增动能，发展基础更加稳固",
+        "body",
+        2,
+        bold_char_ratio=1.0,
+    )
+    data = _document(
+        _paragraph("政府工作报告", "title", 0, alignment="CENTER"),
+        _paragraph("前段正文已经完整说明有关工作情况。", "body", 1),
+        heading,
+        _paragraph("工业能级持续提升，各项重点任务取得明显成效。", "body", 3),
+    )
+
+    apply_recognition(data)
+
+    assert heading.type_id == "heading1"
+    assert heading.meta["unnumbered_heading"] is True
+    assert "annual-review-unnumbered-heading" in heading.meta["recognition_evidence"]
+    assign_heading_numbering(data.paragraphs, StyleRule.from_config())
+    assert heading.meta["numbering"] == ""
+
+
+def test_annual_review_prose_sentence_is_not_promoted_to_heading1() -> None:
+    paragraph = _paragraph(
+        "五年来，我们持续推进重点工作并取得明显成效。",
+        "body",
+        1,
+    )
+    data = _document(
+        _paragraph("普通材料", "title", 0, alignment="CENTER"),
+        paragraph,
+    )
+
+    apply_recognition(data)
+
+    assert paragraph.type_id != "heading1"
 
 
 def test_normal_front_short_title_gets_a_soft_title2_candidate() -> None:
@@ -380,8 +421,7 @@ def test_production_recognition_keeps_fuzzy_glossary_title_over_core_body_candid
     title.alignment = 1
     title.runs[0].bold = True
     document.add_paragraph("正文已经开始并完整说明工作背景和基本情况。")
-    glossary_title = document.add_paragraph(title_text)
-    glossary_title.paragraph_format.page_break_before = True
+    document.add_paragraph(title_text)
     document.add_paragraph("1.术语：这是名词解释条目的正文说明。")
     document.save(source)
 

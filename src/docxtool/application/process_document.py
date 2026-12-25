@@ -1,8 +1,8 @@
-"""上传 DOCX 任务的应用层处理编排。
+"""Web 上传 DOCX 任务的编排。
 
 本模块连接 Web 任务和文档处理主链路，但不实现具体识别规则、规范化规则或渲染规则。
-调用方通过依赖注入传入 Importer、Renderer、完整性校验和 Web 脱敏/路径辅助，方便保持
-旧入口兼容并单独测试任务结果形状。
+公文主链通过 document.official_service 统一入口调用；旧的细粒度依赖注入参数仅作为
+兼容测试边界保留。
 """
 
 from __future__ import annotations
@@ -12,6 +12,7 @@ import inspect
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+from docxtool.document.official_service import OfficialDocumentStageError
 from docxtool.document.diagnostics import log_event
 
 
@@ -90,12 +91,15 @@ def process_uploaded_docx_task(
     *,
     log_dir: str,
     output_root_dir: str,
-    importer_factory: Callable[[], object],
-    export_doc_func: Callable[..., dict | None],
-    load_rules_and_settings: Callable[[dict | None], tuple],
-    style_rule_cls,
-    page_settings_cls,
-    core_feature_defaults: Callable[[], dict],
+    recognize_official_document_func: Callable[..., object] | None = None,
+    format_recognized_official_document_func: Callable[..., object] | None = None,
+    # Compatibility-only injection surface for existing isolated application tests.
+    importer_factory: Callable[[], object] | None = None,
+    export_doc_func: Callable[..., dict | None] | None = None,
+    load_rules_and_settings: Callable[[dict | None], tuple] | None = None,
+    style_rule_cls=None,
+    page_settings_cls=None,
+    core_feature_defaults: Callable[[], dict] | None = None,
     make_document_log_path: Callable[..., str],
     set_context_log_path: Callable[[str], object],
     reset_context_log_path: Callable[[object], None],
@@ -106,13 +110,13 @@ def process_uploaded_docx_task(
     safe_download_filename: Callable[[str, str | None], str],
     sanitize_error: Callable[[object], str],
     public_recognition_summary: Callable[[object], dict],
-    validate_docx_integrity: Callable[[str], None],
-    integrity_error_cls: type[Exception],
+    validate_docx_integrity: Callable[[str], None] | None = None,
+    integrity_error_cls: type[Exception] = Exception,
     logger,
     now: Callable[[], float] = time.time,
     localtime: Callable[..., object] = time.strftime,
 ) -> dict:
-    """传入上传任务、路径和文档处理依赖，执行导入/识别/导出并返回可序列化任务结果。"""
+    """传入上传任务和应用边界，执行识别/排版并返回可序列化任务结果。"""
     t0 = now()
     request_meta = request_meta or {}
     file_id = safe_file_identifier(orig_name)
@@ -135,35 +139,67 @@ def process_uploaded_docx_task(
                 "file_id": file_id,
             },
         )
-        rules, settings, features = load_rules_and_settings(format_config)
-        rules = rules or [style_rule_cls.default_for_row(i) for i in range(10)]
-        settings = settings or page_settings_cls()
-        features = features or {}
-        features.setdefault("numbered_bold_enabled", True)
-        features.setdefault("punctuation_enabled", True)
-        features.setdefault("page_number_enabled", True)
-        processing_options = features.setdefault("processing", {})
-        if not isinstance(processing_options, dict):
-            processing_options = {}
-            features["processing"] = processing_options
-        processing_options.setdefault(
-            "strategy",
-            str(request_meta.get("processing_strategy", "") or "structural"),
-        )
-        recognition_options = features.setdefault("recognition", {})
-        if not isinstance(recognition_options, dict):
-            recognition_options = {}
-            features["recognition"] = recognition_options
-        recognition_options.setdefault("mode", "authoritative")
-        for key, value in core_feature_defaults().items():
-            features.setdefault(key, value)
-        importer = importer_factory()
-        doc_data = importer.load(
-            input_path,
-            rules,
-            features=features,
-            recognition_mode=str(recognition_options.get("mode", "authoritative")),
-        )
+        recognition = None
+        if (recognize_official_document_func is None) != (
+            format_recognized_official_document_func is None
+        ):
+            raise ValueError(
+                "recognize_official_document_func 与"
+                " format_recognized_official_document_func 必须同时提供"
+            )
+        if recognize_official_document_func is not None:
+            recognition = recognize_official_document_func(
+                input_path,
+                format_config=format_config,
+                processing_strategy=request_meta.get("processing_strategy"),
+                recognition_mode=str(
+                    request_meta.get("recognition_mode", "authoritative")
+                    or "authoritative"
+                ),
+                strict_preservation=True,
+                feature_overrides=request_meta.get("feature_overrides"),
+            )
+            doc_data = recognition.document
+        else:
+            if (
+                importer_factory is None
+                or export_doc_func is None
+                or load_rules_and_settings is None
+                or style_rule_cls is None
+                or page_settings_cls is None
+                or core_feature_defaults is None
+                or validate_docx_integrity is None
+            ):
+                raise ValueError("缺少旧兼容处理依赖")
+            rules, settings, features = load_rules_and_settings(format_config)
+            rules = rules or [style_rule_cls.default_for_row(i) for i in range(10)]
+            settings = settings or page_settings_cls()
+            features = features or {}
+            features.setdefault("numbered_bold_enabled", True)
+            features.setdefault("punctuation_enabled", True)
+            features.setdefault("page_number_enabled", True)
+            processing_options = features.setdefault("processing", {})
+            if not isinstance(processing_options, dict):
+                processing_options = {}
+                features["processing"] = processing_options
+            processing_options.setdefault(
+                "strategy",
+                str(request_meta.get("processing_strategy", "") or "structural"),
+            )
+            recognition_options = features.setdefault("recognition", {})
+            if not isinstance(recognition_options, dict):
+                recognition_options = {}
+                features["recognition"] = recognition_options
+            recognition_options.setdefault("mode", "authoritative")
+            for key, value in core_feature_defaults().items():
+                features.setdefault(key, value)
+            importer = importer_factory()
+            doc_data = importer.load(
+                input_path,
+                rules,
+                features=features,
+                recognition_mode=str(recognition_options.get("mode", "authoritative")),
+            )
         output_dir = ensure_path_within(output_root_dir, task_output_dir(task_id))
         os.makedirs(output_dir, exist_ok=True)
         output_path = ensure_path_within(output_dir, task_output_path(task_id))
@@ -173,23 +209,32 @@ def process_uploaded_docx_task(
             else None
         )
         download_name = safe_download_filename(orig_name, output_suffix)
-        export_stats = _call_exporter_compat(
-            export_doc_func,
-            (doc_data, rules, settings, output_path),
-            {
-                "numbered_bold_enabled": features["numbered_bold_enabled"],
-                "page_number_enabled": features["page_number_enabled"],
-                "numbering_options": features.get("numbering"),
-                "page_number_options": features.get("page_number"),
-                "signature_block_options": features.get("signature_block"),
-                "table_format_options": features.get("table_format"),
-                "cleanup_options": features.get("cleanup"),
-                "letterhead_options": features.get("letterhead"),
-            },
-        )
-        export_stats = export_stats or {}
+        if recognition is not None:
+            formatted = format_recognized_official_document_func(
+                recognition,
+                output_path,
+                style_profile="docxtool",
+            )
+            export_stats = getattr(formatted, "export_stats", {}) or {}
+        else:
+            export_stats = _call_exporter_compat(
+                export_doc_func,
+                (doc_data, rules, settings, output_path),
+                {
+                    "numbered_bold_enabled": features["numbered_bold_enabled"],
+                    "page_number_enabled": features["page_number_enabled"],
+                    "numbering_options": features.get("numbering"),
+                    "page_number_options": features.get("page_number"),
+                    "signature_block_options": features.get("signature_block"),
+                    "table_format_options": features.get("table_format"),
+                    "cleanup_options": features.get("cleanup"),
+                    "letterhead_options": features.get("letterhead"),
+                },
+            )
+            export_stats = export_stats or {}
         try:
-            validate_docx_integrity(output_path)
+            if recognition is None:
+                validate_docx_integrity(output_path)
         except integrity_error_cls as exc:
             duration = round(now() - t0, 2)
             log_event(
@@ -206,7 +251,7 @@ def process_uploaded_docx_task(
                     "error_type": type(exc).__name__,
                     "duration_ms": int(duration * 1000),
                 },
-                exc_info=True,
+                error=exc,
             )
             return {
                 "status": "error",
@@ -260,6 +305,51 @@ def process_uploaded_docx_task(
             "recognition_summary": public_recognition_summary(doc_data),
             "compatibility_warnings": list(export_stats.get("compatibility_warnings", []) or []),
         }
+    except OfficialDocumentStageError as exc:
+        if exc.stage == "integrity_validation":
+            duration = round(now() - t0, 2)
+            cause = exc.__cause__
+            cause_code = str(getattr(cause, "code", "") or "")
+            cause_message = str(
+                getattr(cause, "message", "")
+                or (str(cause) if cause is not None else str(exc))
+            )
+            detail = "".join((cause_code, ": " if cause_code and cause_message else "", cause_message))
+            log_event(
+                logger,
+                40,
+                "task.output.integrity.failed",
+                "输出 DOCX 完整性校验失败",
+                module="web",
+                component="task",
+                fields={
+                    "task_id": task_id[:8],
+                    "file_id": file_id,
+                    "error_code": "OUTPUT_DOCX_INVALID",
+                    "error_type": type(cause).__name__ if cause else type(exc).__name__,
+                    "duration_ms": int(duration * 1000),
+                },
+                error=cause or exc,
+            )
+            return {
+                "status": "error",
+                "log_filename": log_filename,
+                "log_path": log_path,
+                "output_dir": output_dir if "output_dir" in locals() else "",
+                "output_filename": "",
+                "output_path": "",
+                "duration_s": duration,
+                "duration_ms": int(duration * 1000),
+                "doc_mode": getattr(doc_data, "doc_mode", "") or "UNKNOWN",
+                "paragraphs": len(getattr(doc_data, "paragraphs", ()) or ()),
+                "headings": _count_heading_paragraphs(doc_data),
+                "body": _count_body_paragraphs(doc_data),
+                "error": "",
+                "error_code": "OUTPUT_DOCX_INVALID",
+                "error_message": sanitize_error(detail),
+                "recognition_summary": public_recognition_summary(doc_data),
+            }
+        raise
     except Exception as exc:
         duration = round(now() - t0, 2)
         log_event(
@@ -276,7 +366,7 @@ def process_uploaded_docx_task(
                 "error_type": type(exc).__name__,
                 "duration_ms": int(duration * 1000),
             },
-            exc_info=True,
+            error=exc,
         )
         return _task_error_result(
             log_filename=log_filename,

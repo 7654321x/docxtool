@@ -1,10 +1,9 @@
 # ruff: noqa: E402, F401
-"""engine — 排版引擎。
+"""Engine public compatibility facade.
 
-职责：纯排版执行器，不做段落识别业务。
-  - 输入 DocumentData + StyleRules → 输出 .docx
-  - apply_style 为纯执行器，不处理 meta 判断
-  - 所有 meta 映射在 export_doc 主循环中完成
+``export_doc()`` 保留公开签名；实际导出编排由
+``document.engine.export_pipeline`` 执行。本模块继续保留必要的兼容 helper、旧私有
+符号和 monkeypatch namespace，新导出流程逻辑应进入对应的 canonical engine module。
 """
 
 from __future__ import annotations
@@ -14,6 +13,7 @@ import copy
 import hashlib
 from typing import List
 
+from docxtool.ooxml import replace_first_append
 from docxtool.document.configuration.models import PageSettings, StyleRule
 from docxtool.document.diagnostics.logging import logger
 from docxtool.document.errors import ExportError
@@ -49,7 +49,6 @@ from docxtool.document.engine.paragraph_format import (
     apply_style,
     apply_style_safe,
     set_para_spacing as _set_para_spacing,
-    set_widow_control as _set_widow_control,
 )
 from docxtool.document.engine.paragraph_styles import (
     enforce_body_paragraph_invariants as _enforce_body_paragraph_invariants,
@@ -111,6 +110,7 @@ from docxtool.document.engine.typography import (
     apply_digit_latin_font as _apply_digit_latin_font,
     apply_superscript_split,
     apply_universal_superscript as _apply_universal_superscript,
+    predict_universal_superscript_text as _predict_universal_superscript_text,
     set_run_fonts as _set_run_fonts,
 )
 
@@ -126,25 +126,13 @@ from docx.text.paragraph import Paragraph
 # ── XML 安全写入（防重复节点）──
 def _set_unique(pPr, tag, element):
     """替换 pPr 中已存在的同名标签，避免重复 append 导致 Word 行为不一致。"""
-    old = pPr.find(tag)
-    if old is not None:
-        pPr.remove(old)
-    pPr.append(element)
+    replace_first_append(pPr, tag, element)
 
 
 def _segment_writer(para):
     """创建兼容旧调用的行内片段写入器，传入段落并返回 write 函数。"""
     return _base_segment_writer(para, set_run_fonts=_set_run_fonts)
 
-
-def _is_terminal_body_paragraph(render_items, index: int, paragraph_data) -> bool:
-    """Protect the final prose paragraph from a one-line trailing page."""
-    if paragraph_data.type_id != 'body':
-        return False
-    return not any(
-        getattr(item, 'type_id', '').strip() and not getattr(item, 'type_id', '').startswith('__')
-        for item in render_items[index + 1:]
-    )
 
 # ═══════════════════════════════════════════════════════════════
 # 主入口
@@ -163,7 +151,8 @@ def export_doc(doc_data: DocumentData, rules: List[StyleRule],
                cleanup_options: dict | None = None,
                letterhead_options: dict | None = None,
                *,
-               style_profile: str = "docxtool") -> dict:
+               style_profile: str = "docxtool",
+               chinese_line_break_options: dict | None = None) -> dict:
     """保留公开签名并把旧 core monkeypatch 命名空间注入真实导出主链。"""
     return _export_pipeline(
         doc_data,
@@ -179,5 +168,6 @@ def export_doc(doc_data: DocumentData, rules: List[StyleRule],
         cleanup_options,
         letterhead_options,
         style_profile=style_profile,
+        chinese_line_break_options=chinese_line_break_options,
         _compatibility_module=sys.modules[__name__],
     )

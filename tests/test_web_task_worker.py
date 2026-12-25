@@ -4,6 +4,8 @@ import threading
 from collections import OrderedDict
 from queue import Empty
 
+import pytest
+
 from docxtool.web.task_worker import (
     ensure_worker_threads_started,
     mark_memory_task_processing,
@@ -118,11 +120,11 @@ def test_ensure_worker_threads_started_only_starts_once() -> None:
 
     worker_target = _worker_target
 
-    def _start_threads(max_workers: int, target):
-        """接收 worker 数量和目标函数，返回模拟线程列表并记录启动调用。"""
+    def _start_threads(max_workers: int, target, *, start_index=0):
+        """接收 worker 数量、目标函数和全局索引，返回模拟线程列表。"""
         start_calls.append((max_workers, target))
         threads = [
-            _FakeThread(target=target, name=f"thread-{index + 1}", daemon=True)
+            _FakeThread(target=target, name=f"thread-{start_index + index + 1}", daemon=True)
             for index in range(max_workers)
         ]
         for thread in threads:
@@ -153,7 +155,7 @@ def test_ensure_worker_threads_started_only_starts_once() -> None:
     assert worker_state["alive_count"] == 2
     assert worker_state["expected_count"] == 2
     assert "last_replenished_at" in worker_state
-    assert start_calls == [(2, worker_target)]
+    assert start_calls == [(1, worker_target), (1, worker_target)]
 
 
 def test_ensure_worker_threads_started_replaces_only_dead_capacity() -> None:
@@ -163,7 +165,7 @@ def test_ensure_worker_threads_started_replaces_only_dead_capacity() -> None:
     worker_threads = [alive, dead]
     started: list[int] = []
 
-    def _start_threads(count, target):
+    def _start_threads(count, target, *, start_index=0):
         started.append(count)
         replacements = []
         for index in range(count):
@@ -188,6 +190,44 @@ def test_ensure_worker_threads_started_replaces_only_dead_capacity() -> None:
     assert worker_readiness(worker_threads, 2, threading.RLock())["ok"] is True
 
 
+def test_ensure_worker_threads_started_retains_partial_success_after_start_failure():
+    worker_threads = []
+    worker_state = {}
+    attempts = []
+    fail_second = True
+
+    def start_threads(count, target, *, start_index=0):
+        nonlocal fail_second
+        attempts.append(start_index)
+        if fail_second and start_index == 1:
+            raise RuntimeError("simulated thread start failure")
+        thread = _FakeThread(target=target, name=f"worker-{start_index + 1}", daemon=True)
+        thread.start()
+        return [thread]
+
+    with pytest.raises(RuntimeError, match="simulated thread start failure"):
+        ensure_worker_threads_started(
+            worker_threads, threading.RLock(), worker_state,
+            max_workers=2, worker_target=lambda: None, start_threads=start_threads,
+        )
+
+    assert len(worker_threads) == 1
+    assert worker_threads[0].is_alive()
+    assert worker_state["alive_count"] == 1
+    assert worker_state["expected_count"] == 2
+
+    fail_second = False
+    changed = ensure_worker_threads_started(
+        worker_threads, threading.RLock(), worker_state,
+        max_workers=2, worker_target=lambda: None, start_threads=start_threads,
+    )
+
+    assert changed is True
+    assert attempts == [0, 1, 1]
+    assert len(worker_threads) == 2
+    assert worker_readiness(worker_threads, 2, threading.RLock())["ok"] is True
+
+
 def test_wait_for_next_task_pops_oldest_payload() -> None:
     task_queue = OrderedDict(
         [
@@ -204,6 +244,28 @@ def test_wait_for_next_task_pops_oldest_payload() -> None:
     assert list(task_queue) == ["task-2"]
 
 
+def test_wait_for_next_task_publishes_processing_state_before_return() -> None:
+    task_queue = OrderedDict(
+        [("task-1", ("input.docx", "upload.docx", "127.0.0.1", "pytest", None, None))]
+    )
+    tasks = {"task-1": {"status": "queued"}}
+    tasks_lock = threading.RLock()
+
+    task_id, payload = wait_for_next_task(
+        task_queue,
+        threading.Condition(),
+        tasks=tasks,
+        tasks_lock=tasks_lock,
+        started_at=321.0,
+    )
+
+    assert task_id == "task-1"
+    assert payload[0] == "input.docx"
+    assert task_queue == OrderedDict()
+    assert tasks["task-1"]["status"] == "processing"
+    assert tasks["task-1"]["started_at"] == 321.0
+
+
 def test_mark_memory_task_processing_updates_queue_fields() -> None:
     tasks = {"task-1": {"status": "queued", "queue_position": 3, "keep": "value"}}
     lock = threading.RLock()
@@ -212,6 +274,7 @@ def test_mark_memory_task_processing_updates_queue_fields() -> None:
 
     assert updated == {
         "status": "processing",
+        "phase": "processing",
         "started_at": 123.5,
         "queue_ahead": 0,
         "queue_position": 0,
@@ -256,6 +319,24 @@ def test_process_next_queued_task_marks_and_processes_one_task() -> None:
     assert tasks["task-1"]["status"] == "processing"
     assert tasks["task-1"]["started_at"] == 456.0
     assert not task_queue
+
+
+def test_idle_worker_records_start_only_after_dequeue() -> None:
+    clock = [100.0]
+    queue = OrderedDict()
+    tasks = {"task-1": {"status": "queued", "queued_at": 700.0}}
+
+    class IdleCondition(threading.Condition):
+        def wait(self, timeout=None):
+            clock[0] = 700.0
+            queue["task-1"] = ("input.docx", "upload.docx", "", "", None, None)
+
+    process_next_queued_task(
+        queue, IdleCondition(), tasks, threading.RLock(),
+        mark_task_processing=lambda task_id: None,
+        process_task=lambda *_args: None, now=lambda: clock[0],
+    )
+    assert tasks["task-1"]["started_at"] == tasks["task-1"]["queued_at"] == 700.0
 
 
 def test_run_worker_loop_records_one_unexpected_failure_and_continues() -> None:
@@ -324,6 +405,57 @@ def test_run_task_in_subprocess_returns_child_result() -> None:
     assert cleaned == []
 
 
+def test_large_real_spawn_queue_result_is_not_misclassified_as_timeout(tmp_path) -> None:
+    """Queue feeder must be drained before process.join with a large result."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    script = tmp_path / "spawn_probe.py"
+    script.write_text(
+        "import multiprocessing as mp, sys\n"
+        "sys.path.insert(0, 'src')\n"
+        "from docxtool.web.task_worker import run_task_in_subprocess\n"
+        "def child(q, *args):\n"
+        "    q.put({'status': 'done', 'payload': 'X' * 2000000})\n"
+        "if __name__ == '__main__':\n"
+        "    removed = []\n"
+        "    result = run_task_in_subprocess('t', 'i.docx', 'i.docx', '', '', None, None, "
+        "process_timeout=5, context_factory=mp.get_context, process_target=child, "
+        "cleanup_output_path=removed.append, task_output_dir=lambda t: 'output/t')\n"
+        "    assert result['status'] == 'done', result\n"
+        "    assert len(result['payload']) == 2000000\n"
+        "    assert removed == []\n",
+        encoding="utf-8",
+    )
+    completed = subprocess.run(
+        [sys.executable, str(script)], capture_output=True, text=True,
+        timeout=12, check=False, cwd=str(Path(__file__).resolve().parents[1]),
+    )
+    assert completed.returncode == 0, completed.stdout + completed.stderr
+
+
+def test_worker_metrics_record_spawn_and_result_without_paths(caplog) -> None:
+    import logging
+
+    ctx = _FakeProcessContext(queue_value={"status": "done"})
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.worker_metrics"):
+        run_task_in_subprocess(
+            "task-private", "input-private.docx", "upload.docx",
+            "127.0.0.1", "pytest", None, None,
+            process_timeout=10,
+            context_factory=lambda method: ctx.with_method(method),
+            process_target=lambda *_args: None,
+            cleanup_output_path=lambda _path: None,
+            task_output_dir=lambda _task_id: "out/private",
+        )
+    assert "web.worker.metrics" in caplog.text
+    assert "spawn_ms=" in caplog.text
+    assert "outcome=done" in caplog.text
+    assert "input-private.docx" not in caplog.text
+    assert "task-private" not in caplog.text
+
+
 def test_run_task_in_subprocess_times_out_and_cleans_output() -> None:
     ctx = _FakeProcessContext(queue_value=None, alive_sequence=[True, True, False], exitcode=None)
     cleaned: list[str] = []
@@ -351,29 +483,65 @@ def test_run_task_in_subprocess_times_out_and_cleans_output() -> None:
     assert cleaned == ["out/task-2"]
 
 
-def test_run_task_in_subprocess_reports_missing_child_result() -> None:
+def test_run_task_in_subprocess_logs_kill_failure_and_live_child(caplog) -> None:
+    import logging
+
+    ctx = _FakeProcessContext(
+        queue_exception=Empty,
+        alive_sequence=[True, True, True],
+        exitcode=None,
+        kill_error=True,
+    )
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.worker_metrics"):
+        result = run_task_in_subprocess(
+            "task-kill-private",
+            "input.docx",
+            "upload.docx",
+            "127.0.0.1",
+            "pytest",
+            None,
+            None,
+            process_timeout=0,
+            context_factory=lambda method: ctx.with_method(method),
+            process_target=lambda *_args: None,
+            cleanup_output_path=lambda _path: None,
+            task_output_dir=lambda _task_id: "out/private",
+        )
+
+    assert result["status"] == "timeout"
+    assert any(getattr(record, "event", "") == "web.worker.subprocess.kill.failed" for record in caplog.records)
+    assert any(getattr(record, "event", "") == "web.worker.subprocess.still_alive" for record in caplog.records)
+    assert "task-kill-private" not in caplog.text
+    assert "private process handle" not in caplog.text
+
+
+def test_run_task_in_subprocess_reports_missing_child_result(caplog) -> None:
+    import logging
+
     ctx = _FakeProcessContext(queue_exception=Empty, exitcode=9)
     cleaned: list[str] = []
 
-    result = run_task_in_subprocess(
-        "task-3",
-        "input.docx",
-        "upload.docx",
-        "127.0.0.1",
-        "pytest",
-        None,
-        None,
-        process_timeout=60,
-        context_factory=lambda method: ctx.with_method(method),
-        process_target=lambda *_args: None,
-        cleanup_output_path=cleaned.append,
-        task_output_dir=lambda task_id: f"out/{task_id}",
-    )
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.worker_metrics"):
+        result = run_task_in_subprocess(
+            "task-3",
+            "input.docx",
+            "upload.docx",
+            "127.0.0.1",
+            "pytest",
+            None,
+            None,
+            process_timeout=60,
+            context_factory=lambda method: ctx.with_method(method),
+            process_target=lambda *_args: None,
+            cleanup_output_path=cleaned.append,
+            task_output_dir=lambda task_id: f"out/{task_id}",
+        )
 
     assert result["status"] == "error"
     assert result["error_code"] == "TASK_PROCESSING_ERROR"
     assert result["error_message"] == "子进程未返回结果，退出码=9"
     assert cleaned == ["out/task-3"]
+    assert any(getattr(record, "event", "") == "web.worker.subprocess.result_missing" for record in caplog.records)
 
 
 def test_run_task_process_entry_writes_success_result() -> None:
@@ -441,24 +609,62 @@ def test_run_task_process_entry_returns_sanitized_error_on_exception() -> None:
     assert queue.items == [result]
 
 
-def test_run_task_process_entry_ignores_queue_put_failure() -> None:
+def test_run_task_process_entry_logs_queue_put_failure(caplog) -> None:
+    import logging
+
     queue = _FakePutQueue(raise_on_put=True)
 
-    result = run_task_process_entry(
-        queue,
-        "task-3",
-        "input.docx",
-        "upload.docx",
-        "127.0.0.1",
-        "pytest",
-        None,
-        None,
-        process_task_body=lambda *_args: {"status": "done"},
-        sanitize_error=str,
-    )
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.worker_metrics"):
+        result = run_task_process_entry(
+            queue,
+            "task-3",
+            "input.docx",
+            "upload.docx",
+            "127.0.0.1",
+            "pytest",
+            None,
+            None,
+            process_task_body=lambda *_args: {"status": "done"},
+            sanitize_error=str,
+        )
 
     assert result == {"status": "done"}
     assert queue.items == []
+    failure = next(record for record in caplog.records if getattr(record, "event", "") == "web.worker.result_queue.put.failed")
+    assert failure.error_type == "RuntimeError"
+    assert failure.exception_chain == "RuntimeError"
+
+
+def test_run_task_process_entry_logs_prepare_failure(caplog) -> None:
+    import logging
+
+    queue = _FakePutQueue()
+
+    def _prepare():
+        raise RuntimeError("private process path")
+
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.worker_metrics"):
+        result = run_task_process_entry(
+            queue,
+            "task-prepare",
+            "input.docx",
+            "upload.docx",
+            "127.0.0.1",
+            "pytest",
+            None,
+            None,
+            prepare_process=_prepare,
+            process_task_body=lambda *_args: {"status": "done"},
+            sanitize_error=lambda _value: "sanitized",
+        )
+
+    assert result["status"] == "error"
+    assert result["error_message"] == "sanitized"
+    failure = next(record for record in caplog.records if getattr(record, "event", "") == "web.worker.process.prepare.failed")
+    assert failure.error_type == "RuntimeError"
+    assert failure.exception_chain == "RuntimeError"
+    assert "private process path" not in caplog.text
+    assert queue.items == [result]
 
 
 class _FakeThread:
@@ -489,10 +695,13 @@ class _FakeProcessContext:
         queue_exception=None,
         alive_sequence: list[bool] | None = None,
         exitcode: int | None = 0,
+        kill_error: bool = False,
     ) -> None:
         self.method = ""
         self.queue = _FakeResultQueue(value=queue_value, exception=queue_exception)
-        self.process = _FakeProcess(alive_sequence=alive_sequence or [False], exitcode=exitcode)
+        self.process = _FakeProcess(
+            alive_sequence=alive_sequence or [False], exitcode=exitcode, kill_error=kill_error
+        )
 
     def with_method(self, method: str):
         """接收启动方法名称，保存后返回自身作为 fake context。"""
@@ -530,9 +739,10 @@ class _FakeResultQueue:
 class _FakeProcess:
     """模拟子进程生命周期，记录 start/join/terminate/kill 调用。"""
 
-    def __init__(self, *, alive_sequence: list[bool], exitcode: int | None) -> None:
+    def __init__(self, *, alive_sequence: list[bool], exitcode: int | None, kill_error: bool = False) -> None:
         self.alive_sequence = list(alive_sequence)
         self.exitcode = exitcode
+        self.kill_error = kill_error
         self.started = False
         self.terminated = False
         self.killed = False
@@ -560,8 +770,10 @@ class _FakeProcess:
         self.terminated = True
 
     def kill(self) -> None:
-        """标记 kill 已调用。"""
+        """标记 kill 已调用，或按测试契约模拟强制结束失败。"""
         self.killed = True
+        if self.kill_error:
+            raise RuntimeError("private process handle")
 
 
 class _FakePutQueue:

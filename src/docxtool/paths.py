@@ -41,6 +41,12 @@ def project_path(*parts: str) -> Path:
 
 
 def resource_path(*parts: str) -> Path:
+    # Public site sources now live with the rest of the product under src/.
+    # Existing production package mirrors the site to resources/frontend/pages.
+    if len(parts) >= 2 and parts[:2] == ("frontend", "pages"):
+        source_site = project_path("src", "frontend", "site")
+        if source_site.is_dir():
+            return source_site.joinpath(*parts[2:])
     return project_path("resources", *parts)
 
 

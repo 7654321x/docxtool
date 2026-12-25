@@ -1,0 +1,338 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>WPS一键排版工具</title>
+  <style>
+    :root{color-scheme:light;--ink:#202b2d;--muted:#4f6064;--line:#dce4e7;--soft:#f6f8fa;--primary:#174c43;--primary-hover:#236458;--danger:#b42318}
+    *,*::before,*::after{box-sizing:border-box}
+    [hidden]{display:none!important}
+    html,body{height:100%;margin:0;overflow:hidden}
+    body{font:14px/1.5 "Microsoft YaHei","Segoe UI",sans-serif;color:var(--ink);background:#fff}
+    .dialog{height:100%;max-width:720px;margin:0 auto;display:flex;flex-direction:column;min-height:0}
+    .dialog-header{flex:none;padding:16px 20px 12px;border-bottom:1px solid var(--line)}
+    .dialog h1{margin:0;font-size:20px;line-height:1.35}
+    .dialog-header p{margin:4px 0 0;color:var(--muted);font-size:12px}
+    .form{display:flex;flex:1 1 auto;flex-direction:column;min-height:0;margin:0}
+    .form-content{flex:1 1 auto;min-height:0;overflow:auto;padding:16px 20px;overscroll-behavior:contain}
+    #apply_fields,#letterhead_fields{display:grid;gap:14px;min-width:0}
+    .field{display:grid;gap:6px;min-width:0}
+    .field label,.field legend{font-size:13px;font-weight:600}
+    .field input:not([type="radio"]):not([type="checkbox"]),.field select{min-width:0;width:100%;height:36px;padding:0 10px;border:1px solid #bccbc3;border-radius:6px;background:#fff;color:var(--ink);font:inherit}
+    input:focus-visible,select:focus-visible,button:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+    fieldset{min-width:0;margin:0;padding:0;border:0}
+    fieldset legend{padding:0;margin:0 0 6px}
+    .scope-options{display:grid;grid-template-columns:minmax(0,1fr);gap:8px}
+    .scope-option{display:flex;align-items:center;gap:10px;min-width:0;min-height:44px;padding:7px 12px;border:1px solid var(--line);border-radius:6px;background:var(--soft)}
+    .scope-option:first-child{cursor:pointer}
+    .scope-choice{display:flex;flex:0 0 96px;align-items:center;gap:8px;min-width:0;white-space:nowrap;cursor:pointer}
+    .scope-option input[type="radio"],.check input{flex:0 0 16px;width:16px;height:16px;margin:0;accent-color:var(--primary)}
+    .scope-option-pages input[type="text"]{flex:1 1 auto;min-width:0;width:100%;height:36px;padding:0 10px;border:1px solid #bccbc3;border-radius:6px;background:#fff;color:var(--ink);font:inherit}
+    .scope-option-pages input[type="text"]:disabled{background:#edf1ef;color:#71807a;cursor:not-allowed;opacity:1}
+    .scope-option-pages input[type="text"]:not(:disabled):focus-visible{border-color:var(--primary)}
+    .hint{margin:0;color:var(--muted);font-size:12px;line-height:1.5}
+    .status{margin:0;padding:8px 10px;border-radius:6px;background:var(--soft);font-size:13px;line-height:1.5}
+    .status[data-state="warning"]{color:#85560c;background:#fff8e6}
+    .error{flex:none;margin:0;padding:0 20px 8px;color:var(--danger);font-size:13px;line-height:1.5}
+    .error:empty{display:none}
+    .check{display:flex;align-items:center;gap:8px;font-size:13px;cursor:pointer}
+    .number-grid{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr) minmax(0,.9fr);gap:8px}
+    .number-part{display:flex;align-items:center;gap:3px;min-width:0}
+    .number-part input{flex:1;min-width:0}
+    .number-part span{flex:none}
+    .actions{display:flex;flex:none;justify-content:flex-end;gap:8px;padding:12px 20px;border-top:1px solid var(--line);background:#fff}
+    button{min-width:80px;min-height:36px;padding:6px 16px;border:1px solid var(--line);border-radius:6px;background:#fff;color:var(--ink);font:inherit;cursor:pointer;white-space:nowrap}
+    #sample_letterhead{margin-right:auto;color:var(--primary)}
+    button:hover{background:var(--soft)}
+    button.primary{border-color:var(--primary);background:var(--primary);color:#fff}
+    button.primary:hover{background:var(--primary-hover)}
+    button:disabled{opacity:.5;cursor:not-allowed}
+    @media(max-width:360px){.dialog-header,.form-content,.actions{padding-left:12px;padding-right:12px}.error{padding-left:12px;padding-right:12px}.number-grid{grid-template-columns:repeat(2,minmax(0,1fr))}.number-grid>.field:first-child{grid-column:1/-1}}
+    @media(max-height:360px){.dialog-header{padding-top:10px;padding-bottom:8px}.form-content{padding-top:10px;padding-bottom:10px}.actions{padding-top:8px;padding-bottom:8px}}
+  </style>
+</head>
+<body>
+  <main class="dialog" id="dialog" hidden>
+    <header class="dialog-header"><div><h1 id="title"></h1><p id="subtitle"></p></div></header>
+    <form class="form" id="form" novalidate>
+      <div class="form-content">
+      <div id="apply_fields" hidden>
+        <fieldset class="field"><legend>排版范围</legend><div class="scope-options"><label class="scope-option"><input type="radio" name="scope" value="whole" checked><span>全文</span></label><div class="scope-option scope-option-pages" id="page_wrap"><label class="scope-choice" for="scope_pages"><input id="scope_pages" type="radio" name="scope" value="pre_format_pages"><span>指定页码</span></label><input id="page_spec" type="text" inputmode="numeric" aria-label="原始页码" aria-describedby="page_hint" placeholder="例如：3-5 或 3,5,8-10" disabled></div></div><p class="hint" id="page_hint">按原始文档页码指定排版范围。</p></fieldset>
+      </div>
+      <div id="letterhead_fields" hidden>
+        <p class="status" id="inspection_status" aria-live="polite"></p>
+        <div class="field"><label for="mark_text">发文机关标志</label><input id="mark_text" maxlength="80" placeholder="例如：北京市人民政府文件"></div>
+        <fieldset class="field"><legend>发文字号</legend><div class="number-grid"><label class="field"><span>机关代字</span><input id="agency" maxlength="40"></label><label class="field"><span>年份</span><div class="number-part"><span aria-hidden="true">〔</span><input id="year" inputmode="numeric" maxlength="4" aria-label="年份"><span aria-hidden="true">〕</span></div></label><label class="field"><span>顺序号</span><div class="number-part"><input id="sequence" inputmode="numeric" maxlength="6" aria-label="顺序号"><span aria-hidden="true">号</span></div></label></div></fieldset>
+        <div class="field"><label for="signer">签发人（选填）</label><input id="signer" maxlength="30"></div>
+        <div class="field"><label for="separator_style">分割线</label><select id="separator_style"><option value="straight">直线型</option><option value="star">五角星型</option></select></div>
+        <label class="check" id="replace_wrap" hidden><input id="replace_existing" type="checkbox">替换当前版头</label>
+      </div>
+      </div>
+      <p class="error" id="error" role="alert"></p>
+      <div class="actions"><button type="button" id="sample_letterhead" hidden>示例版头</button><button type="button" id="cancel">取消</button><button type="submit" class="primary" id="confirm">确定</button></div>
+    </form>
+  </main>
+  <script src="./js/bootstrap-log.js?v=49"></script>
+  <script src="./js/user-error-messages.js?v=56"></script>
+  <script>
+    (() => {
+      "use strict";
+      const params = new URLSearchParams(location.search);
+      const action = params.get("action") || "";
+      const requestId = params.get("request_id") || "";
+      const hostGeneration = Number(params.get("host_generation"));
+      const hostContextId = params.get("host_context_id") || "";
+      const documentPathHash = params.get("document_path_hash") || "";
+      let submitting = false;
+      let inspection = null;
+      let inspectionParseFailed = false;
+      const node = (id) => document.getElementById(id);
+      const dialog = node("dialog");
+      const error = node("error");
+      function close() { window.close(); }
+      function fail(message) { error.textContent = message; }
+      function safeErrorType(value) {
+        const candidate = value && typeof value.name === "string" ? value.name : "Error";
+        return /^[A-Za-z][A-Za-z0-9]{0,39}$/.test(candidate) ? candidate : "Error";
+      }
+      function safeErrorCode(value) {
+        const candidate = value && typeof value.message === "string" ? value.message : "";
+        return /^[A-Z][A-Z0-9_]{2,100}$/.test(candidate) ? candidate : "WPS_RIBBON_ACTION_FAILED";
+      }
+      function logTransportFailure(value) {
+        console.warn("【WPS 功能区】早期日志传输未完成 | [WPS][ribbon] log.transport.failed", { error_type: safeErrorType(value) });
+      }
+      function flushEarlyLogs() {
+        if (typeof window.DocxToolFlushEarlyLogs !== "function") return;
+        if (window.DocxToolWpsConfig?.controlBaseUrl) {
+          void window.DocxToolFlushEarlyLogs().catch(logTransportFailure);
+          return;
+        }
+        void fetch("./runtime/config", { cache: "no-store", credentials: "same-origin" })
+          .then((response) => { if (!response.ok) throw new Error("WPS_RUNTIME_CONFIG_LOAD_FAILED"); return response.json(); })
+          .then((config) => { window.DocxToolWpsConfig = Object.freeze(config); return window.DocxToolFlushEarlyLogs(); })
+          .catch(logTransportFailure);
+      }
+      function reportFailure(event, message, value, stage) {
+        const details = { stage, error_code: safeErrorCode(value), error_type: safeErrorType(value) };
+        if (typeof window.DocxToolEarlyLog === "function") {
+          window.DocxToolEarlyLog("ERROR", "ribbon", event, message, details);
+          flushEarlyLogs();
+        } else {
+          console.error("【WPS 功能区】" + message + " | [WPS][ribbon] " + event, details);
+        }
+      }
+      if (action === "add_letterhead") {
+        try {
+          const rawInspection = params.get("inspection");
+          if (!rawInspection) throw new Error("WPS_RIBBON_INSPECTION_MISSING");
+          inspection = JSON.parse(rawInspection);
+          if (!inspection || typeof inspection !== "object" || Array.isArray(inspection)
+            || typeof inspection.exists !== "boolean"
+            || !Object.prototype.hasOwnProperty.call(inspection, "fields")
+            || (inspection.fields !== null && (typeof inspection.fields !== "object" || Array.isArray(inspection.fields)))
+            || (inspection.exists && inspection.replaceable === true && !inspection.fields)) {
+            throw new Error("WPS_RIBBON_INSPECTION_INVALID");
+          }
+        } catch (inspectionError) {
+          inspectionParseFailed = true;
+          const stableError = new Error(
+            inspectionError && inspectionError.message === "WPS_RIBBON_INSPECTION_MISSING"
+              ? "WPS_RIBBON_INSPECTION_MISSING"
+              : "WPS_RIBBON_INSPECTION_INVALID"
+          );
+          stableError.name = inspectionError && inspectionError.name ? inspectionError.name : "Error";
+          reportFailure("ribbon.letterhead.inspection.failed", "版头检查结果读取失败，已阻止提交", stableError, "inspection");
+        }
+      }
+      function parseNumber(value) {
+        const match = String(value || "").match(/^([^〔〕]+)〔(\d{4})〕(\d{1,6})号$/);
+        return match ? { agency: match[1], year: match[2], sequence: match[3] } : { agency: "", year: "", sequence: "" };
+      }
+      function initApply() {
+        node("title").textContent = "一键排版";
+        node("subtitle").textContent = "选择本次排版的文档范围。";
+        node("apply_fields").hidden = false;
+        const update = () => {
+          const pages = document.querySelector('input[name="scope"]:checked')?.value === "pre_format_pages";
+          node("page_spec").disabled = !pages;
+          if (pages) node("page_spec").focus();
+        };
+        document.querySelectorAll('input[name="scope"]').forEach((item) => item.addEventListener("change", update));
+        update();
+      }
+      async function runtimeConfig() {
+        const response = await fetch("./runtime/config", { cache: "no-store", credentials: "same-origin" });
+        if (!response.ok) throw new Error("WPS_HOST_NOT_READY");
+        const config = await response.json();
+        window.DocxToolWpsConfig = Object.freeze(config);
+        return config;
+      }
+      async function activeFormatConfig(config) {
+        const response = await fetch(config.controlBaseUrl + "/v1/format/profiles/active", {
+          headers: { Authorization: "Bearer " + config.sessionToken }, cache: "no-store"
+        });
+        const payload = await response.json();
+        if (!response.ok || !payload.ok || !payload.data?.active_profile?.format_config) {
+          throw new Error(payload.error_code || "WPS_FORMAT_PROFILE_RESPONSE_INVALID");
+        }
+        return payload.data.active_profile.format_config;
+      }
+      async function prefillLetterhead() {
+        let edited = false;
+        node("letterhead_fields").addEventListener("input", () => { edited = true; }, { once: true });
+        const status = node("inspection_status");
+        try {
+          const { letterhead } = await activeFormatConfig(await runtimeConfig());
+          if (edited || submitting || !letterhead?.enabled) return;
+          if (letterhead.issuance_mode === "joint" || letterhead.agencies?.length > 1) {
+            status.textContent = "当前模板为联合发文，本窗口仅支持单机关版头，未自动填入。";
+            status.dataset.state = "warning";
+            return;
+          }
+          const name = letterhead.agencies?.[0]?.name || "";
+          const number = letterhead.document_number || {};
+          const signer = letterhead.document_direction === "upward"
+            ? (letterhead.signers || []).map(item => item.name).join("、") : "";
+          const mark = name && letterhead.mark_display_mode === "agency_with_document" && !name.endsWith("文件")
+            ? name + "文件" : name;
+          if (mark.length > 80 || signer.length > 30) {
+            status.textContent = "当前模板的机关标志或签发人超过表单长度限制，请手动填写。";
+            status.dataset.state = "warning";
+            return;
+          }
+          node("mark_text").value = mark;
+          node("agency").value = number.agency_code || "";
+          node("year").value = String(number.year ?? "");
+          node("sequence").value = String(number.sequence ?? "");
+          node("signer").value = signer;
+          node("separator_style").value = letterhead.separator_style || "straight";
+          status.textContent = name ? "已填入当前模板，请核对后提交。" : "当前文档未检测到版头，请填写机关和文号。";
+        } catch (error) {
+          reportFailure("ribbon.letterhead.profile.failed", "读取版头模板失败", error, "format_profile");
+          if (!edited && !submitting) {
+            status.textContent = "当前文档未检测到版头，模板读取失败，可手动填写。";
+            status.dataset.state = "warning";
+          }
+        }
+      }
+      function initLetterhead() {
+        node("title").textContent = "添加版头";
+        node("subtitle").textContent = "确认版头信息后更新当前文档。";
+        node("letterhead_fields").hidden = false;
+        node("sample_letterhead").hidden = false;
+        if (inspectionParseFailed) {
+          fail("未能读取当前文档版头检查结果，请关闭窗口并重新点击添加版头。");
+          node("inspection_status").textContent = "版头检查结果无效，已停止操作。";
+          node("inspection_status").dataset.state = "warning";
+          node("confirm").disabled = true;
+          node("sample_letterhead").disabled = true;
+          return;
+        }
+        const fields = inspection.fields || {};
+        const number = parseNumber(fields.document_number);
+        node("mark_text").value = fields.mark_text || "";
+        node("agency").value = number.agency;
+        node("year").value = number.year;
+        node("sequence").value = number.sequence;
+        node("signer").value = fields.signer || "";
+        node("separator_style").value = fields.separator_style || "straight";
+        const exists = inspection && inspection.exists === true;
+        node("inspection_status").textContent = exists ? "已检测到当前文档版头，请确认是否替换。" : "当前文档未检测到版头。";
+        node("inspection_status").dataset.state = exists ? "warning" : "ready";
+        node("replace_wrap").hidden = !exists;
+        if (!exists && !inspection.fields) void prefillLetterhead();
+        if (exists && inspection.replaceable !== true) {
+          fail("当前版头无法安全替换。");
+          node("confirm").disabled = true;
+          node("sample_letterhead").disabled = true;
+        }
+        node("mark_text").focus();
+      }
+      async function save(result) {
+        if (submitting) return;
+        if (action === "add_letterhead" && inspectionParseFailed) return;
+        if (!requestId.startsWith("ribbon-") || !hostContextId || hostGeneration < 1 || !/^[a-f0-9]{64}$/.test(documentPathHash)) {
+          fail("功能区操作已失效，请关闭窗口并重新点击对应按钮。");
+          reportFailure("ribbon.action.context.invalid", "功能区操作上下文已失效，已阻止提交", new Error("WPS_RIBBON_CONTEXT_INVALID"), "request_validation");
+          return;
+        }
+        submitting = true;
+        node("confirm").disabled = true;
+        node("cancel").disabled = true;
+        node("sample_letterhead").disabled = true;
+        let stage = "runtime_config";
+        try {
+          const config = await runtimeConfig();
+          const headers = { "Content-Type": "application/json", Authorization: "Bearer " + config.sessionToken };
+          const body = {
+            request_id: requestId, command: action, source: "ribbon", pane_instance_id: "",
+            host_generation: hostGeneration, host_context_id: hostContextId, document_path_hash: documentPathHash
+          };
+          if (action === "apply") {
+            stage = "format_profile";
+            body.format_config = await activeFormatConfig(config);
+            if (result.mode === "pre_format_pages") body.format_scope = { mode: result.mode, page_spec: result.page_spec };
+          } else if (action === "add_letterhead") {
+            const { action: ignored, ...letterhead } = result;
+            body.letterhead = letterhead;
+          } else {
+            throw new Error("WPS_RIBBON_ACTION_EXPIRED");
+          }
+          stage = "bridge_command";
+          const response = await fetch(config.controlBaseUrl + "/v1/bridge/command", { method: "POST", headers, body: JSON.stringify(body), cache: "no-store" });
+          const payload = await response.json();
+          if (!response.ok || !payload.ok) throw new Error(payload.error_code || "WPS_BRIDGE_RESPONSE_INVALID");
+          close();
+        } catch (error) {
+          const code = error?.message || "";
+          reportFailure("ribbon.action.submit.failed", "Ribbon 操作提交失败", error, stage);
+          fail(globalThis.DocxToolUserErrors?.messageForCode(code) || "操作未能提交，请检查本地服务后重试。");
+          submitting = false;
+          node("confirm").disabled = false;
+          node("cancel").disabled = false;
+          node("sample_letterhead").disabled = false;
+        }
+      }
+      node("cancel").addEventListener("click", close);
+      node("form").addEventListener("submit", (event) => {
+        event.preventDefault(); if (submitting || node("confirm").disabled) return; fail("");
+        if (action === "apply") {
+          const mode = document.querySelector('input[name="scope"]:checked')?.value || "whole";
+          const pageSpec = node("page_spec").value.trim();
+          if (mode === "pre_format_pages" && !pageSpec) { fail("请输入原始页码。"); node("page_spec").focus(); return; }
+          save({ action, mode, page_spec: pageSpec }); return;
+        }
+        submitLetterhead();
+      });
+      function submitLetterhead(sample = false) {
+        if (submitting || node("confirm").disabled) return;
+        if (sample) {
+          if (inspection && inspection.exists === true && !node("replace_existing").checked) {
+            fail("请确认是否替换当前版头。"); node("replace_existing").focus(); return;
+          }
+          node("mark_text").value = "示例机关文件";
+          node("agency").value = "示例";
+          node("year").value = String(new Date().getFullYear());
+          node("sequence").value = "1";
+          node("signer").value = "";
+          node("separator_style").value = "straight";
+        }
+        const mark = node("mark_text").value.trim();
+        const agency = node("agency").value.trim();
+        const year = node("year").value.trim();
+        const sequence = node("sequence").value.trim();
+        const documentNumber = `${agency}〔${year}〕${sequence}号`;
+        if (!mark) { fail("请输入发文机关标志。"); node("mark_text").focus(); return; }
+        if (!/^[^\s，。；：:（）()《》“”〔〕]{1,40}〔\d{4}〕\d{1,6}号$/.test(documentNumber)) { fail("请完整填写有效的发文字号。"); node("agency").focus(); return; }
+        if (inspection && inspection.exists === true && inspection.replaceable === true && !node("replace_existing").checked) { fail("请确认是否替换当前版头。"); node("replace_existing").focus(); return; }
+        save({ action, mark_text: mark, document_number: documentNumber, signer: node("signer").value.trim(), separator_style: node("separator_style").value, replace_existing: node("replace_existing").checked });
+      }
+      node("sample_letterhead").addEventListener("click", () => { fail(""); submitLetterhead(true); });
+      if (action === "apply") initApply(); else if (action === "add_letterhead") initLetterhead(); else { node("title").textContent = "WPS一键排版工具"; node("subtitle").textContent = "操作已取消。"; }
+      dialog.hidden = false;
+    })();
+  </script>
+</body>
+</html>

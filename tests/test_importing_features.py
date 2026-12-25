@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import importlib
+import logging
 
 import pytest
 from docx import Document
@@ -53,6 +54,51 @@ def test_importing_features_extracts_physical_run_and_locator_facts() -> None:
     assert features.source_run_spans[0].ascii_font_name == "Calibri"
     assert features.source_run_spans[0].font_size_pt == 16.0
     assert features.source_run_spans[0].bold is True
+
+
+def test_fragmented_paragraph_reuses_text_and_style_only_during_one_read(monkeypatch):
+    from docx.enum.style import WD_STYLE_TYPE
+    from docx.text.paragraph import Paragraph
+    from docxtool.document import effective_format
+
+    document = Document()
+    emphasis = document.styles.add_style("Local emphasis", WD_STYLE_TYPE.CHARACTER)
+    emphasis.font.bold = True
+    paragraph = document.add_paragraph()
+    paragraph.style.font.size = Pt(14)
+    for _ in range(20):
+        paragraph.add_run("甲😀")
+        paragraph.add_run(" \t")
+        paragraph.add_run("乙", style=emphasis)
+        paragraph.add_run("丙", style=emphasis).bold = False
+
+    reads = []
+    text, theme = Paragraph.text.fget, effective_format._theme_fonts
+
+    def read_text(p):
+        reads.append("text")
+        return text(p)
+
+    def read_theme(p):
+        reads.append("theme")
+        return theme(p)
+
+    monkeypatch.setattr(Paragraph, "text", property(read_text))
+    monkeypatch.setattr(effective_format, "_theme_fonts", read_theme)
+    first = extract_features(paragraph, 0)
+    assert reads == ["text", "theme"]
+    assert first.source_physical_text == "甲😀 \t乙丙" * 20
+    spans = first.source_run_spans
+    assert len(spans) == 60 and [(r.start, r.end) for r in spans[:3]] == [(0, 2), (4, 5), (5, 6)]
+    assert all(r.font_size_pt == 14 for r in spans)
+    assert spans[1].bold is True and spans[2].bold is False
+    assert spans[1].inherited and spans[2].explicit
+    emphasis.font.bold = False
+    paragraph.style.font.size = Pt(18)
+    second = extract_features(paragraph, 0)
+    assert reads == ["text", "theme"] * 2
+    assert second.source_run_spans[1].bold is False
+    assert all(r.font_size_pt == 18 for r in second.source_run_spans)
 
 
 def test_importer_extract_features_keeps_legacy_facade() -> None:
@@ -193,6 +239,59 @@ def test_physical_numbering_application_exposes_numbering_read_failure(monkeypat
             0,
             detect_numbering_prefix_func=detect_numbering_prefix,
         )
+
+
+def test_physical_numbering_style_prefix_failure_is_not_silently_ignored(monkeypatch) -> None:
+    document = Document()
+    paragraph = document.add_paragraph("样式标题", style="Heading 1")
+
+    def fail_style_prefix(_style_name):
+        raise ValueError("style prefix failure")
+
+    monkeypatch.setattr(numbering_module, "heading_style_prefix", fail_style_prefix)
+
+    with pytest.raises(ValueError, match="style prefix failure"):
+        extract_paragraph_features(
+            paragraph,
+            0,
+            detect_numbering_prefix_func=detect_numbering_prefix,
+        )
+
+
+def test_physical_run_format_failure_logs_safe_diagnostic(monkeypatch, caplog) -> None:
+    physical_format_module = importlib.import_module(
+        "docxtool.document.importing.physical_format"
+    )
+    document = Document()
+    paragraph = document.add_paragraph("private paragraph text")
+
+    def fail_run_format(*_args):
+        raise ValueError("private OOXML value")
+
+    monkeypatch.setattr(
+        physical_format_module,
+        "resolve_effective_run_format",
+        fail_run_format,
+    )
+    with caplog.at_level(
+        logging.DEBUG,
+        logger="docx_tool.document.import.physical_format",
+    ):
+        result = extract_paragraph_features(
+            paragraph,
+            2,
+            detect_numbering_prefix_func=detect_numbering_prefix,
+        )
+
+    assert result.source_run_spans == ()
+    failure = next(
+        record for record in caplog.records
+        if getattr(record, "event", "") == "document.import.physical_format.read.failed"
+    )
+    assert failure.stage == "run_format"
+    assert failure.error_type == "ValueError"
+    assert "private paragraph text" not in caplog.text
+    assert "private OOXML value" not in caplog.text
 
 
 def test_importing_features_calls_physical_format_application(monkeypatch) -> None:

@@ -38,6 +38,11 @@ class NumberingCandidateProvider:
             return []
         position = context.index
         global_context = context.document_context
+        if "manual-numbered-body-list" in global_context.heading_reasons(position):
+            return [Candidate(
+                ParagraphType.BODY, 0.98, self.name,
+                ("manual-numbered-body-list",), hard=True, section_hint=SectionKind.BODY,
+            )]
         family = global_context.heading_family(position)
         score = 0.72
         evidence = list(global_context.heading_reasons(position) or (f"heading-level-{features.heading_shape_level}",))
@@ -79,3 +84,37 @@ class NumberingCandidateProvider:
             tuple(dict.fromkeys(evidence)),
             heading_level=features.heading_shape_level,
         )]
+
+
+class HeadingRecoveryCandidateProvider:
+    """Propose soft heading candidates for damaged numbering recovered by context."""
+
+    name = "heading-recovery"
+
+    def propose(self, block, features, context):
+        global_context = context.document_context
+        if global_context is None:
+            return []
+        hint = global_context.heading_recovery_hint(context.index)
+        if hint is None:
+            return []
+        mapping = {
+            1: ParagraphType.HEADING_1,
+            2: ParagraphType.HEADING_2,
+            3: ParagraphType.HEADING_3,
+            4: ParagraphType.HEADING_4,
+        }
+        kind = mapping.get(hint.level)
+        if kind is None:
+            return []
+        evidence = tuple(hint.evidences) + ("heading-family-recovery",)
+        return [
+            Candidate(
+                kind,
+                0.85,
+                self.name,
+                evidence,
+                heading_level=hint.level,
+                section_hint=SectionKind.BODY,
+            )
+        ]

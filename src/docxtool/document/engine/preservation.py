@@ -16,13 +16,19 @@ from docx.opc.part import Part
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.parts.hdrftr import FooterPart, HeaderPart
+from lxml import etree
 
 from docxtool.document.diagnostics.logging import logger
+from docxtool.document.engine.style_catalog import hide_docxtool_style_in_gallery
+from docxtool.ooxml import parse_xml
 from docxtool.document.errors import ExportError
 from docxtool.security.external_relationships import (
     external_relationship_policy,
     sanitized_external_target,
 )
+
+
+VML_IMAGEDATA_TAG = "{urn:schemas-microsoft-com:vml}imagedata"
 
 
 def external_relationship_record(rel) -> dict:
@@ -55,9 +61,7 @@ def sanitize_relationship_xml(blob: bytes, relationships, removed: list[dict]) -
     if not disallowed:
         return blob
     try:
-        from lxml import etree
-
-        root = etree.fromstring(blob)
+        root = parse_xml(blob)
         for node in root.iter():
             for attribute, value in list(node.attrib.items()):
                 if value not in disallowed:
@@ -161,6 +165,7 @@ class ReferencedStyleCopier:
         self._target = target_styles_element
         self._mapped = {}
         self._counter = 0
+        self._hide_managed_gallery = False
 
     def remap_element_styles(self, element, source_styles_element) -> None:
         """重映射元素中的样式引用。
@@ -270,6 +275,9 @@ class ReferencedStyleCopier:
                 style_name = OxmlElement("w:name")
                 copied.insert(0, style_name)
             style_name.set(qn("w:val"), f"Docxtool Preserved {source_id}")
+        # Isolated preserved styles must not compete with WPS native styles.
+        if self._hide_managed_gallery and target_id.startswith("DCT-"):
+            hide_docxtool_style_in_gallery(copied)
         for dependency_tag in ("w:basedOn", "w:next", "w:link"):
             dependency = copied.find(qn(dependency_tag))
             if dependency is not None:
@@ -355,6 +363,22 @@ class NativeNumberingCopier:
         while candidate in used:
             candidate += 1
         return candidate
+
+
+def copy_semantic_block(doc, source, source_part, part_copier, style_copier) -> None:
+    """Copy opaque body content controls in place, including resources and inner styles."""
+    if source.find(".//" + qn("w:dataBinding")) is not None:
+        raise ExportError("正文控件绑定了外部数据，无法保真复制；请先解除该控件的数据绑定")
+    if source.find(".//" + qn("w:numPr")) is not None:
+        raise ExportError("正文控件内含自动编号，无法保真复制；请先将控件内编号转为普通文字")
+    element = copy.deepcopy(source)
+    source_styles = source_part.styles.element
+    style_copier.remap_element_styles(element, source_styles)
+    if element.find(".//" + qn("w:p")) is not None:
+        style_copier.preserve_table_default_paragraph_style(element, source_styles)
+    remap_element_relationships(element, source_part, doc.part, part_copier)
+    append_body_element(doc, element)
+    logger.debug("[正文保真] 已复制独立结构 类型=%s", source.tag.rsplit("}", 1)[-1])
 
 
 def copy_table(doc, table, part_copier, style_copier) -> None:
@@ -448,11 +472,7 @@ def remap_image_relationships(element, source_part, target_part) -> None:
             new_rid, _ = target_part.get_or_add_image(io.BytesIO(related.blob))
             blip.set(attr, new_rid)
 
-    try:
-        legacy_images = element.findall(".//" + qn("v:imagedata"))
-    except KeyError:
-        legacy_images = []
-    for imagedata in legacy_images:
+    for imagedata in element.findall(".//" + VML_IMAGEDATA_TAG):
         old_rid = imagedata.get(qn("r:id"))
         if not old_rid:
             continue
@@ -499,7 +519,7 @@ def set_object_caption_zero_spacing(paragraph_element) -> None:
     for attr in ("w:before", "w:after", "w:beforeLines", "w:afterLines"):
         spacing.set(qn(attr), "0")
     for attr in ("w:beforeAutospacing", "w:afterAutospacing"):
-        spacing.attrib.pop(qn(attr), None)
+        spacing.set(qn(attr), "0")
 
 
 def copy_image(doc, source_para, part_copier, style_copier=None):

@@ -90,3 +90,17 @@ def test_dispatch_http_method_stops_before_dispatch_when_gateway_denies() -> Non
     )
 
     assert calls == ["authorize:/wps-api/v1/auth/login"]
+
+def test_dispatch_http_method_runs_cost_preflight_before_gateway() -> None:
+    handler = FakeHandler(path="/auth/login")
+    calls: list[str] = []
+
+    dispatch_http_method(
+        handler,
+        route_path=lambda path: path,
+        preflight=lambda path: calls.append(f"preflight:{path}") or False,
+        authorize=lambda path: calls.append(f"authorize:{path}") or True,
+        dispatch=lambda *_args: calls.append("dispatch"),
+    )
+
+    assert calls == ["preflight:/auth/login"]

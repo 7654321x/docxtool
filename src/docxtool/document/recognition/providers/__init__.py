@@ -5,7 +5,7 @@ from .body_structure import GlossaryCandidateProvider, Title2CandidateProvider
 from .inline_heading import InlineHeadingCandidateProvider
 from .compatibility import CoreCandidateProvider, LegacyCandidateProvider, StyleCandidateProvider
 from .key_value import KeyValueCandidateProvider
-from .numbering import NumberingCandidateProvider
+from .numbering import HeadingRecoveryCandidateProvider, NumberingCandidateProvider
 from .semantic import FrontMatterMetadataCandidateProvider, SemanticCandidateProvider, SourceListNumberingCandidateProvider
 from .structural import StructuralCandidateProvider
 
@@ -14,6 +14,7 @@ DEFAULT_PROVIDERS = (
     StructuralCandidateProvider(),
     KeyValueCandidateProvider(),
     NumberingCandidateProvider(),
+    HeadingRecoveryCandidateProvider(),
     SemanticCandidateProvider(),
     FrontMatterMetadataCandidateProvider(),
     SourceListNumberingCandidateProvider(),
@@ -34,6 +35,7 @@ __all__ = [
     "CoreCandidateProvider",
     "DEFAULT_PROVIDERS",
     "FrontMatterMetadataCandidateProvider",
+    "HeadingRecoveryCandidateProvider",
     "KeyValueCandidateProvider",
     "LegacyCandidateProvider",
     "NumberingCandidateProvider",

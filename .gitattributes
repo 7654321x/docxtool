@@ -9,6 +9,8 @@
 *.toml text eol=lf
 *.yml text eol=lf
 *.yaml text eol=lf
+src/frontend/site/**/*.html text eol=lf
+src/frontend/site/**/*.css text eol=lf
 
 *.ps1 text eol=crlf
 

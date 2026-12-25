@@ -45,12 +45,17 @@ def test_enrich_legacy_type_metadata_marks_body_inline_effects() -> None:
     inline = _enrich("推动工作。后续正文。", "body", features=ParagraphFeatures(inline_lead_bold=True))
     colon = _enrich("联系人：张三", "body")
     no_indent = _enrich("各单位：", "body")
+    explanatory = _enrich("现将有关事项通知如下：", "body")
 
     assert numbered["numbered_bold"] is True
     assert "inline_lead_bold" not in numbered
+    assert _enrich("一是加强统筹。后续正文。", "body", features=ParagraphFeatures(inline_lead_bold=True)) == {
+        "inline_lead_bold": True, "numbered_bold": True,
+    }
     assert inline["inline_lead_bold"] is True
     assert colon["colon_bold"] is True
     assert no_indent["no_indent"] is True
+    assert "no_indent" not in explanatory
 
 
 def test_enrich_legacy_type_metadata_keeps_short_body_inline_effect() -> None:

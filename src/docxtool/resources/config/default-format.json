@@ -1,22 +1,22 @@
 {
   "styles": [
-    { "name": "主标题", "font": "方正小标宋简体", "size": "二号", "bold": false, "pattern": "", "lang": "中文", "indent": 0, "align": "居中" },
-    { "name": "一级标题", "font": "黑体", "size": "三号", "bold": false, "pattern": "{a}、", "lang": "中文", "indent": 2, "align": "左对齐" },
-    { "name": "二级标题", "font": "楷体_GB2312", "size": "三号", "bold": true, "pattern": "（{b}）", "lang": "中文", "indent": 2, "align": "左对齐" },
-    { "name": "三级标题", "font": "仿宋_GB2312", "size": "三号", "bold": true, "pattern": "{c}.", "lang": "阿拉伯数字", "indent": 2, "align": "左对齐" },
-    { "name": "四级标题", "font": "仿宋_GB2312", "size": "三号", "bold": false, "pattern": "（{d}）", "lang": "阿拉伯数字", "indent": 2, "align": "左对齐" },
-    { "name": "正文", "font": "仿宋_GB2312", "size": "三号", "bold": false, "pattern": "", "lang": "", "indent": 2, "align": "两端对齐" },
-    { "name": "数字", "font": "Times New Roman", "bold": false, "pattern": "", "lang": "", "indent": 0, "align": "左对齐" },
-    { "name": "字母", "font": "Times New Roman", "bold": false, "pattern": "", "lang": "", "indent": 0, "align": "左对齐" },
-    { "name": "页码设置", "font": "宋体", "size": "四号", "bold": false, "pattern": "— 1 —", "lang": "阿拉伯数字", "indent": 0, "align": "奇右|偶左" },
-    { "name": "正文上标", "font": "Times New Roman", "size": "三号", "bold": false, "pattern": "[n]", "lang": "阿拉伯数字", "indent": 0, "align": "左对齐" },
-    { "name": "称呼", "font": "仿宋_GB2312", "size": "三号", "bold": false, "pattern": "", "lang": "", "indent": 0, "align": "左对齐", "spacing_before": 1, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
+    { "name": "主标题", "font": "方正小标宋简体", "size": "二号", "bold": false, "pattern": "", "lang": "中文", "indent": 0, "align": "居中", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
+    { "name": "一级标题", "font": "黑体", "size": "三号", "bold": false, "pattern": "{a}、", "lang": "中文", "indent": 2, "align": "左对齐", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
+    { "name": "二级标题", "font": "楷体_GB2312", "size": "三号", "bold": true, "pattern": "（{b}）", "lang": "中文", "indent": 2, "align": "左对齐", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
+    { "name": "三级标题", "font": "仿宋_GB2312", "size": "三号", "bold": true, "pattern": "{c}.", "lang": "阿拉伯数字", "indent": 2, "align": "左对齐", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
+    { "name": "四级标题", "font": "仿宋_GB2312", "size": "三号", "bold": false, "pattern": "（{d}）", "lang": "阿拉伯数字", "indent": 2, "align": "左对齐", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
+    { "name": "正文", "font": "仿宋_GB2312", "size": "三号", "bold": false, "pattern": "", "lang": "", "indent": 2, "align": "两端对齐", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
+    { "name": "数字", "font": "Times New Roman", "bold": false, "pattern": "", "lang": "", "indent": 0, "align": "左对齐", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
+    { "name": "字母", "font": "Times New Roman", "bold": false, "pattern": "", "lang": "", "indent": 0, "align": "左对齐", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
+    { "name": "页码设置", "font": "宋体", "size": "四号", "bold": false, "pattern": "— 1 —", "lang": "阿拉伯数字", "indent": 0, "align": "奇右|偶左", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
+    { "name": "正文上标", "font": "Times New Roman", "size": "三号", "bold": false, "pattern": "[n]", "lang": "阿拉伯数字", "indent": 0, "align": "左对齐", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
+    { "name": "主送对象", "font": "仿宋_GB2312", "size": "三号", "bold": false, "pattern": "", "lang": "", "indent": 0, "align": "左对齐", "spacing_before": 1, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
     { "name": "日期行", "font": "楷体_GB2312", "size": "三号", "bold": true, "pattern": "", "lang": "", "indent": 0, "align": "居中", "spacing_before": 1, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
     { "name": "作者行", "font": "楷体_GB2312", "size": "三号", "bold": true, "pattern": "", "lang": "", "indent": 0, "align": "居中", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
     { "name": "职务名称", "font": "楷体_GB2312", "size": "三号", "bold": true, "pattern": "", "lang": "", "indent": 0, "align": "居中", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
     { "name": "居中小标题", "font": "黑体", "size": "三号", "bold": false, "pattern": "", "lang": "", "indent": 0, "align": "居中", "spacing_before": 0.5, "spacing_after": 0.5, "left_indent": 0, "right_indent": 0, "page_break_before": false },
     { "name": "结束语", "font": "黑体", "size": "三号", "bold": false, "pattern": "", "lang": "", "indent": 0, "align": "居中", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
-    { "name": "名词解释条目", "font": "仿宋_GB2312", "size": "三号", "bold": false, "pattern": "", "lang": "", "indent": 2, "align": "两端对齐", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
+    { "name": "名词解释条目", "font": "仿宋_GB2312", "glossary_label_font": "黑体", "size": "三号", "bold": false, "pattern": "", "lang": "", "indent": 2, "align": "两端对齐", "spacing_before": 0, "spacing_after": 0, "left_indent": 0, "right_indent": 0, "page_break_before": false },
     { "name": "附件说明", "font": "仿宋_GB2312", "size": "三号", "bold": false, "pattern": "", "lang": "", "indent": 0, "align": "左对齐", "spacing_before": 1, "spacing_after": 0, "left_indent": 2, "right_indent": 0, "page_break_before": false },
     { "name": "附件说明续项", "font": "仿宋_GB2312", "size": "三号", "bold": false, "pattern": "", "lang": "", "indent": 0, "align": "左对齐", "spacing_before": 0, "spacing_after": 0, "left_indent": 5, "right_indent": 0, "page_break_before": false },
     { "name": "附件正文标记", "font": "黑体", "size": "三号", "bold": false, "pattern": "", "lang": "", "indent": 0, "align": "左对齐", "spacing_before": 0, "spacing_after": 1, "left_indent": 0, "right_indent": 0, "page_break_before": true },
@@ -32,6 +32,9 @@
     "margin_bottom_cm": 3.5,
     "margin_left_cm": 2.8,
     "margin_right_cm": 2.6,
+    "east_asia_language": "zh-CN",
+    "header_top_cm": 1.5,
+    "footer_bottom_cm": 2.5,
     "lines_per_page": 22,
     "chars_per_line": 28,
     "line_spacing_pt": 28,
@@ -40,7 +43,7 @@
     "grid_alignment": "文字对齐字符网络"
   },
   "punctuation": {
-    "enabled": false,
+    "enabled": true,
     "mode": "safe",
     "scope": {
       "body": true,
@@ -49,12 +52,16 @@
       "footers": false
     }
   },
+  "chinese_line_break": {
+    "enabled": false,
+    "scope": {"body": true, "tables": false, "headers": false, "footers": false}
+  },
   "classification": {
     "enabled": true,
     "minimum_auto_format_confidence": 0.85
   },
   "numbering": {
-    "enabled": false,
+    "enabled": true,
     "mode": "safe"
   },
   "page_number": {
@@ -69,11 +76,15 @@
     "offset_from_text_mm": 7
   },
   "signature_block": {
-    "mode": "without_seal"
+    "mode": "with_seal"
   },
   "table_format": {
     "enabled": false,
-    "smart_alignment": false
+    "smart_alignment": false,
+    "header_repeat": false,
+    "header_bold": false,
+    "cell_margin_cm": null,
+    "width_pct": null
   },
   "cleanup": {
     "enabled": false,
@@ -101,7 +112,15 @@
       "sequence": null
     },
     "signers": [],
+    "mark_font_name": "方正小标宋简体",
+    "mark_font_size_pt": 42.0,
+    "mark_color": "FF0000",
+    "document_number_font_name": "仿宋_GB2312",
+    "document_number_font_size_pt": 16.0,
+    "signer_font_name": "楷体_GB2312",
+    "signer_font_size_pt": 16.0,
     "separator_style": "straight",
+    "separator_color": "FF0000",
     "auto_recognize": false,
     "existing_policy": "preserve_external",
     "replace_managed": false,

@@ -6,12 +6,13 @@ from typing import Any
 
 LEGACY_FLOW: dict[str | None, tuple[str, ...]] = {
     None: ("title", "addressing", "heading1", "body"),
-    "title": ("title_cont", "date_line", "meeting_title_meta", "author_line", "role_name", "addressing", "heading1"),
-    "title_cont": ("title_cont", "date_line", "meeting_title_meta", "author_line", "role_name", "addressing", "heading1", "title2"),
-    "meeting_title_meta": ("meeting_title_meta", "addressing", "heading1", "heading2", "title2", "body"),
-    "date_line": ("author_line", "addressing", "heading1", "heading2", "title2", "body"),
-    "author_line": ("addressing", "heading1", "heading2", "title2", "body"),
-    "role_name": ("date_line", "addressing", "heading1", "heading2", "title2", "body"),
+    "title": ("title_cont", "date_line", "meeting_title_meta", "location_line", "author_line", "role_name", "addressing", "heading1"),
+    "title_cont": ("title_cont", "date_line", "meeting_title_meta", "location_line", "author_line", "role_name", "addressing", "heading1", "title2"),
+    "meeting_title_meta": ("meeting_title_meta", "location_line", "addressing", "heading1", "heading2", "title2", "body"),
+    "location_line": ("location_line", "author_line", "role_name", "date_line", "addressing", "heading1", "heading2", "title2", "body"),
+    "date_line": ("location_line", "author_line", "addressing", "heading1", "heading2", "title2", "body"),
+    "author_line": ("location_line", "role_name", "date_line", "addressing", "heading1", "heading2", "title2", "body"),
+    "role_name": ("location_line", "author_line", "date_line", "addressing", "heading1", "heading2", "title2", "body"),
     "heading1": ("heading1", "heading2", "heading3", "body", "addressing", "title2"),
     "heading2": ("heading1", "heading2", "heading3", "heading4", "body", "addressing", "title2", "glossary_title"),
     "heading3": ("heading1", "heading2", "heading3", "heading4", "body", "addressing", "title2", "glossary_title"),
@@ -139,7 +140,7 @@ def legacy_update_context_after_type(
     metadata = meta or {}
     ctx.prev_type_id = type_id
 
-    if type_id in ("body", "addressing", "responsibility_line"):
+    if type_id in ("body", "addressing", "responsibility_line", "key_value_line"):
         ctx.has_seen_real_body = True
         legacy_record_structural(ctx, "body", text)
     elif type_id in (
@@ -174,6 +175,6 @@ def legacy_update_context_after_type(
         ctx.has_seen_body = True
     elif type_id in ("title", "title_cont", "date_line", "meeting_title_meta", "author_line", "role_name"):
         return
-    elif type_id in ("body", "addressing", "responsibility_line"):
+    elif type_id in ("body", "addressing", "responsibility_line", "key_value_line"):
         if not ctx.has_seen_body:
             ctx.has_seen_body = True

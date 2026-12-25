@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 from docx import Document
@@ -79,7 +80,7 @@ def test_capture_pre_normalization_snapshot_keeps_importer_source_order() -> Non
 
 
 def test_post_recognition_normalization_preserves_normalize_order() -> None:
-    """Normalize mode invokes the former importer operations in exact order."""
+    """Normalize mode never strips the imported original numbering before rendering."""
     events: list[str] = []
     data = DocumentData(paragraphs=[_paragraph("heading1"), _paragraph("body")])
     doc_paragraphs = [SimpleNamespace(name="first"), SimpleNamespace(name="second")]
@@ -97,8 +98,7 @@ def test_post_recognition_normalization_preserves_normalize_order() -> None:
     )
 
     assert events == [
-        "tail:True", "reorder", "assign:True", "record", "fix",
-        "strip:first", "strip:second", "sync",
+        "tail:True", "reorder", "assign:True", "record", "fix", "sync",
     ]
 
 
@@ -212,6 +212,27 @@ def test_strip_word_auto_numbering_preserves_the_importer_cleanup_behavior() -> 
 
     assert properties.find(qn("w:numPr")) is None
     assert messages == [("[导入] 剥离自动编号 chars=%s", len(paragraph.text))]
+
+
+def test_strip_word_auto_numbering_failure_logs_safe_diagnostic(caplog) -> None:
+    class BrokenParagraph:
+        @property
+        def _element(self):
+            raise RuntimeError("private paragraph XML")
+
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.document.normalization"):
+        strip_word_auto_numbering(
+            BrokenParagraph(),
+            log_debug=lambda *_args: None,
+        )
+
+    failure = next(
+        record for record in caplog.records
+        if getattr(record, "event", "") == "document.normalization.auto_numbering.strip.failed"
+    )
+    assert failure.error_type == "RuntimeError"
+    assert failure.exception_chain == "RuntimeError"
+    assert "private paragraph XML" not in caplog.text
 
 
 def test_merge_uniform_heading_siblings_preserves_legacy_rules() -> None:

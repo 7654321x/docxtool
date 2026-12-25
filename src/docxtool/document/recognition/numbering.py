@@ -6,7 +6,7 @@ import re
 from dataclasses import replace
 from typing import Any, Callable, Optional, Tuple
 
-from docxtool.document.configuration.models import NB_FIXED, NB_SUFFIXES
+from docxtool.document.text.special_bold import iter_special_bold_leads
 
 HEADING_PATTERNS = (
     (re.compile(r'^[一二三四五六七八九十百]+[、.．]+'), "heading1"),
@@ -15,19 +15,10 @@ HEADING_PATTERNS = (
     (re.compile(r'^[（\(]\d+[）\)]'), "heading4"),
 )
 
-_NB_RE = re.compile(rf'[一二三四五六七八九十]+(?:{"|".join(NB_SUFFIXES)})')
-_NB_FIXED_RE = re.compile(rf'^(?:{"|".join(map(re.escape, NB_FIXED))})') if NB_FIXED else None
-
-
 def find_numbered_bold_pos(text: str, *, normalize_text: Optional[Callable[[str], str]] = None) -> int:
-    """传入段落文本，返回“一是/一要/比如”等引导句首次位置；未命中返回 -1。"""
+    """返回首个合法序数或固定词组引导句的位置；词语内部不匹配。"""
     value = normalize_text(text) if normalize_text else (text or "")
-    if _NB_FIXED_RE:
-        fixed_match = _NB_FIXED_RE.search(value)
-        if fixed_match:
-            return fixed_match.start()
-    match = _NB_RE.search(value)
-    return match.start() if match else -1
+    return next((match.start() for match in iter_special_bold_leads(value)), -1)
 
 
 def looks_like_damaged_heading(text: str) -> bool:
@@ -107,8 +98,12 @@ def native_numbering_heading_level(native: Any) -> int | None:
     if not template:
         return None
     placeholder = rf"%{int(getattr(native, 'ilvl', 0)) + 1}"
+    # Word/WPS may serialize the same Chinese-level shape using distinct
+    # OOXML numFmt values. Only accept exact heading templates, not arbitrary
+    # numbered lists or dotted chapter chains.
     chinese_format = num_fmt in {
         "chineseCounting", "chineseCountingThousand", "ideographTraditional",
+        "ideographDigital", "chineseLegalSimplified", "chineseLegalTraditional",
     }
     decimal_format = num_fmt in {"decimal", "decimalZero"}
     if chinese_format and re.fullmatch(rf"{re.escape(placeholder)}[、.．]", template):

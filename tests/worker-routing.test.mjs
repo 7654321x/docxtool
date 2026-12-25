@@ -7,7 +7,7 @@ import { after, test } from "node:test";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const root = resolve(__dirname, "..");
-const workerSource = await readFile(join(root, "resources", "frontend", "pages", "_worker.js"), "utf8");
+const workerSource = await readFile(join(root, "src", "frontend", "site", "_worker.js"), "utf8");
 const tempDir = await mkdtemp(join(tmpdir(), "docxtool-worker-"));
 const workerModulePath = join(tempDir, "worker.mjs");
 
@@ -43,6 +43,7 @@ async function callWorker(pathname, options = {}) {
     ASSETS: {
       fetch: async (request) => {
         assetsCalls.push(request);
+        if (options.assetsError) throw options.assetsError;
         return new Response(`asset:${new URL(request.url).pathname}`, { status: 203 });
       },
     },
@@ -53,11 +54,16 @@ async function callWorker(pathname, options = {}) {
 
   globalThis.fetch = async (target, init) => {
     fetchCalls.push({ init, target: String(target) });
+    if (options.fetchError) throw options.fetchError;
     return new Response("proxied", { headers: options.backendHeaders || {}, status: 209 });
   };
 
   try {
-    const response = await worker.default.fetch(new Request(`https://front.example${pathname}`, requestInit), env);
+    const request = new Request(`https://front.example${pathname}`, requestInit);
+    if (options.cf !== undefined) {
+      Object.defineProperty(request, "cf", { configurable: true, value: options.cf });
+    }
+    const response = await worker.default.fetch(request, env);
     return { assetsCalls, fetchCalls, response };
   } finally {
     globalThis.fetch = originalFetch;
@@ -70,39 +76,74 @@ async function responseJson(response) {
 
 test("path helpers only proxy api and allow-listed admin routes", () => {
   assert.equal(worker.shouldProxyPath("/api/upload"), true);
+  assert.equal(worker.shouldProxyPath("/api/paper/templates"), true);
   assert.equal(worker.shouldProxyPath("/api/unknown"), true);
   assert.equal(worker.shouldProxyPath("/monitor"), true);
   assert.equal(worker.shouldProxyPath("/log/task-id"), true);
   assert.equal(worker.shouldProxyPath("/admin"), true);
+  assert.equal(worker.shouldProxyPath("/admin/growth"), true);
+  assert.equal(worker.shouldProxyPath("/admin/growth-extra"), false);
+  assert.equal(worker.shouldProxyPath("/admin/system"), true);
+  assert.equal(worker.shouldProxyPath("/admin/system-extra"), false);
+  assert.equal(worker.methodAllowed("/admin/system", "GET"), true);
+  assert.equal(worker.methodAllowed("/admin/system", "POST"), false);
   assert.equal(worker.shouldProxyPath("/admin/web/tasks"), true);
   assert.equal(worker.shouldProxyPath("/admin/wps/users/wusr_1"), true);
   assert.equal(worker.shouldProxyPath("/admin/wps/users/wusr_1/password"), true);
   assert.equal(worker.shouldProxyPath("/admin/wps/users/wusr_1/notifications"), true);
   assert.equal(worker.shouldProxyPath("/admin/wps/users/wusr_1/unexpected"), false);
   assert.equal(worker.shouldProxyPath("/wps-api/v1/auth/me"), true);
+  assert.equal(worker.shouldProxyPath("/wps-api/v1/device/session"), true);
+  assert.equal(worker.shouldProxyPath("/wps-api/v1/device/identify"), true);
+  assert.equal(worker.shouldProxyPath("/admin/wps/machines"), true);
   assert.equal(worker.shouldProxyPath("/wps-api/v1/unknown"), false);
   assert.equal(worker.shouldProxyPath("/monitor-evil"), false);
   assert.equal(worker.shouldProxyPath("/apiary"), false);
   assert.equal(worker.shouldProxyPath("/unknown"), false);
 
   assert.equal(worker.backendPath("/api/upload"), "/upload");
+  assert.equal(worker.backendPath("/api/paper/templates"), "/paper/templates");
   assert.equal(worker.backendPath("/api/status/abc"), "/status/abc");
+  assert.equal(worker.backendPath("/api/v2/status/abc"), "/v2/status/abc");
   assert.equal(worker.backendPath("/api/download/abc"), "/download/abc");
   assert.equal(worker.backendPath("/api/admin/session"), "/admin/session");
   assert.equal(worker.backendPath("/monitor"), "/monitor");
+  assert.equal(worker.backendPath("/admin/growth"), "/admin/growth");
+  assert.equal(worker.backendPath("/admin/system"), "/admin/system");
   assert.equal(worker.backendPath("/log/task-id"), "/log/task-id");
   assert.equal(worker.backendPath("/admin/wps/users/wusr_1"), "/admin/wps/users/wusr_1");
   assert.equal(worker.backendPath("/wps-api/v1/auth/me"), "/wps-api/v1/auth/me");
+  assert.equal(worker.backendPath("/wps-api/v1/device/session"), "/wps-api/v1/device/session");
+  assert.equal(worker.backendPath("/wps-api/v1/device/identify"), "/wps-api/v1/device/identify");
+  assert.equal(worker.backendPath("/admin/wps/machines"), "/admin/wps/machines");
   assert.equal(worker.backendPath("/api/unknown"), "");
 });
 
+test("v2 task status proxies GET with long-poll query and rejects other methods", async () => {
+  const path = "/api/v2/status/task-id?wait_ms=5000&known_status=queued&known_phase=queued";
+  const proxied = await callWorker(path);
+  assert.equal(proxied.response.status, 209);
+  assert.equal(proxied.fetchCalls.length, 1);
+  assert.equal(proxied.fetchCalls[0].target, "https://backend.example/v2/status/task-id?wait_ms=5000&known_status=queued&known_phase=queued");
+  assert.equal(proxied.fetchCalls[0].init.method, "GET");
+  assert.equal(proxied.assetsCalls.length, 0);
+
+  for (const method of ["HEAD", "POST", "PUT", "DELETE"]) {
+    const rejected = await callWorker(path, { method });
+    assert.equal(rejected.response.status, 405);
+    assert.equal(rejected.fetchCalls.length, 0);
+    assert.equal(rejected.assetsCalls.length, 0);
+  }
+});
+
 test("api upload proxies PUT and rejects other methods", async () => {
-  const proxied = await callWorker("/api/upload?x=1", { body: "docx-bytes", method: "PUT" });
+  const proxied = await callWorker("/api/upload?x=1", { body: "docx-bytes", method: "PUT", headers: { "X-DocxTool-Web-Device-ID": "device_1234567890" } });
 
   assert.equal(proxied.response.status, 209);
   assert.equal(proxied.fetchCalls.length, 1);
   assert.equal(proxied.fetchCalls[0].target, "https://backend.example/upload?x=1");
   assert.equal(proxied.fetchCalls[0].init.method, "PUT");
+  assert.equal(proxied.fetchCalls[0].init.headers.get("X-DocxTool-Web-Device-ID"), "device_1234567890");
 
   const rejected = await callWorker("/api/upload", { method: "GET" });
   assert.equal(rejected.response.status, 405);
@@ -110,6 +151,70 @@ test("api upload proxies PUT and rejects other methods", async () => {
     code: "METHOD_NOT_ALLOWED",
     error: "Method not allowed",
   });
+  assert.equal(rejected.fetchCalls.length, 0);
+});
+
+test("WPS recognition relay proxies POST through the protected gateway", async () => {
+  const path = "/wps-api/v1/recognition/relay";
+  const result = await callWorker(path, { method: "POST", body: '{"result":"synthetic"}' });
+  assert.equal(result.response.status, 209);
+  assert.equal(result.fetchCalls[0].target, `https://backend.example${path}`);
+  assert.equal(result.fetchCalls[0].init.headers.get("X-Proxy-Secret"), "worker-secret");
+  assert.equal(await new Response(result.fetchCalls[0].init.body).text(), '{"result":"synthetic"}');
+  const rejected = await callWorker(path);
+  assert.equal(rejected.response.status, 405);
+  assert.equal(rejected.fetchCalls.length, 0);
+});
+
+test("WPS machine results and diagnostics proxy POST through the protected gateway", async () => {
+  for (const endpoint of ["format-result", "format-diagnostic"]) {
+    const path = `/wps-api/v1/machine/${endpoint}`;
+    const result = await callWorker(path, { method: "POST", body: '{"request_id":"test"}' });
+    assert.equal(result.response.status, 209);
+    assert.equal(result.fetchCalls[0].target, `https://backend.example${path}`);
+    assert.equal(result.fetchCalls[0].init.headers.get("X-Proxy-Secret"), "worker-secret");
+    const rejected = await callWorker(path);
+    assert.equal(rejected.response.status, 405);
+    assert.equal(rejected.fetchCalls.length, 0);
+  }
+});
+
+test("anonymous visits proxy only POST and preserve origin without a user cookie", async () => {
+  const body = JSON.stringify({ path: "/format" });
+  const result = await callWorker("/api/page-visit", {
+    method: "POST", body,
+    headers: { "Content-Type": "application/json", Origin: "https://front.example" },
+  });
+
+  assert.equal(result.response.status, 209);
+  assert.equal(result.assetsCalls.length, 0);
+  assert.equal(result.fetchCalls[0].target, "https://backend.example/page-visit");
+  const request = result.fetchCalls[0].init;
+  const headers = new Headers(request.headers);
+  assert.equal(request.method, "POST");
+  assert.equal(headers.get("Origin"), "https://front.example");
+  assert.equal(headers.get("X-Proxy-Secret"), "worker-secret");
+  assert.equal(headers.has("Cookie"), false);
+  assert.equal(await new Response(request.body).text(), body);
+
+  for (const method of ["GET", "HEAD", "PUT", "DELETE"]) {
+    const rejected = await callWorker("/api/page-visit", { method });
+    assert.equal(rejected.response.status, 405);
+    assert.equal(rejected.fetchCalls.length, 0);
+    assert.equal(rejected.assetsCalls.length, 0);
+  }
+});
+
+test("paper template catalog proxies GET through the same API gateway", async () => {
+  const result = await callWorker("/api/paper/templates");
+
+  assert.equal(result.response.status, 209);
+  assert.equal(result.fetchCalls.length, 1);
+  assert.equal(result.fetchCalls[0].target, "https://backend.example/paper/templates");
+  assert.equal(result.fetchCalls[0].init.method, "GET");
+
+  const rejected = await callWorker("/api/paper/templates", { method: "POST", body: "{}" });
+  assert.equal(rejected.response.status, 405);
   assert.equal(rejected.fetchCalls.length, 0);
 });
 
@@ -123,6 +228,7 @@ test("admin and log routes proxy with strict method rules", async () => {
     ["/admin/logout", "POST", "/admin/logout"],
     ["/admin/session", "GET", "/admin/session"],
     ["/admin", "GET", "/admin"],
+    ["/admin/growth?range=7d&sort=date&order=desc", "GET", "/admin/growth?range=7d&sort=date&order=desc"],
     ["/admin/web/tasks", "GET", "/admin/web/tasks"],
     ["/admin/wps", "GET", "/admin/wps"],
     ["/admin/wps/users/wusr_1", "GET", "/admin/wps/users/wusr_1"],
@@ -151,6 +257,29 @@ test("admin and log routes proxy with strict method rules", async () => {
   const wrongMethod = await callWorker("/admin/wps/users/wusr_1/status", { method: "GET" });
   assert.equal(wrongMethod.response.status, 405);
   assert.equal(wrongMethod.fetchCalls.length, 0);
+});
+
+test("growth GET proxies query and admin session while rejecting non-read methods", async () => {
+  const path = "/admin/growth?range=7d&start_date=2026-09-01&end_date=2026-09-30&sort=date&order=desc";
+  const result = await callWorker(path, {
+    headers: { Cookie: "docxtool_admin_session=growth-session; unrelated=value" },
+  });
+  assert.equal(result.assetsCalls.length, 0);
+  assert.equal(result.fetchCalls.length, 1);
+  assert.equal(result.fetchCalls[0].target, `https://backend.example${path}`);
+  assert.equal(result.fetchCalls[0].init.headers.get("Cookie"), "docxtool_admin_session=growth-session");
+  assert.equal(result.fetchCalls[0].init.headers.get("X-Proxy-Secret"), "worker-secret");
+  assert.equal(result.fetchCalls[0].init.redirect, "manual");
+  for (const method of ["POST", "PUT", "DELETE", "PATCH", "HEAD"]) {
+    const rejected = await callWorker(path, { method });
+    assert.equal(rejected.response.status, 405, method);
+    assert.equal(rejected.fetchCalls.length, 0, method);
+    assert.equal(rejected.assetsCalls.length, 0, method);
+  }
+  const preflight = await callWorker(path, { method: "OPTIONS" });
+  assert.equal(preflight.response.status, 204);
+  assert.equal(preflight.fetchCalls.length, 0);
+  assert.equal(preflight.assetsCalls.length, 0);
 });
 
 test("root and static assets fall through to pages assets", async () => {
@@ -226,8 +355,8 @@ test("two Pages variables are sufficient for API proxying", async () => {
 });
 
 test("worker source keeps origin deployment details out of the public proxy", () => {
-  assert.equal(workerSource.includes("origin.toolpp.cn"), false);
-  assert.equal(workerSource.includes("43.130.232.115"), false);
+  assert.doesNotMatch(workerSource, /["']https?:\/\/[^"']+/);
+  assert.doesNotMatch(workerSource, /\b(?:\d{1,3}\.){3}\d{1,3}\b/);
   assert.equal(workerSource.includes("cloudflared"), false);
   assert.equal(workerSource.includes("env.BACKEND_BASE_URL"), true);
   assert.equal(workerSource.includes("env.PROXY_SECRET"), true);
@@ -308,6 +437,79 @@ test("WPS public routes preserve only their Bearer session and no browser cookie
   assert.equal((await callWorker("/wps-api/v1/heartbeat", { method: "POST", body: "{}" })).response.status, 209);
 });
 
+test("WPS client version proxies only its exact GET path with existing header boundaries", async () => {
+  const path = "/wps-api/v1/client/version";
+  assert.equal(worker.shouldProxyPath(path), true);
+  assert.equal(worker.backendPath(path), path);
+  const result = await callWorker(path, {
+    headers: {
+      Authorization: "Bearer version-test-session",
+      Cookie: "docxtool_admin_session=private; other=value",
+      "X-Proxy-Secret": "forged",
+      "CF-Connecting-IP": "203.0.113.8",
+      "X-Forwarded-For": "192.0.2.9",
+      "CF-Access-Client-Secret": "forged-access",
+      "X-DocxTool-IP-Country": "forged-location",
+    },
+  });
+  assert.equal(result.response.status, 209);
+  assert.equal(result.assetsCalls.length, 0);
+  assert.equal(result.fetchCalls[0].target, `https://backend.example${path}`);
+  const headers = result.fetchCalls[0].init.headers;
+  assert.equal(headers.get("Authorization"), "Bearer version-test-session");
+  assert.equal(headers.has("Cookie"), false);
+  assert.equal(headers.get("X-Proxy-Secret"), "worker-secret");
+  assert.equal(headers.get("CF-Connecting-IP"), "203.0.113.8");
+  assert.equal(headers.get("X-Forwarded-For"), "203.0.113.8");
+  assert.equal(headers.has("CF-Access-Client-Secret"), false);
+  assert.equal(headers.has("X-DocxTool-IP-Country"), false);
+  for (const method of ["POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]) {
+    assert.equal(worker.methodAllowed(path, method), false);
+    const denied = await callWorker(path, { method });
+    assert.equal(denied.response.status, 405, method);
+    assert.equal(denied.fetchCalls.length, 0, method);
+  }
+  for (const other of [`${path}/`, `${path}/extra`, "/wps-api/v1/client/unknown"]) {
+    assert.equal(worker.shouldProxyPath(other), false);
+    assert.equal(worker.backendPath(other), "");
+    assert.equal((await callWorker(other)).fetchCalls.length, 0);
+  }
+});
+
+test("WPS proxy removes forged location headers and rebuilds them from request.cf", async () => {
+  const result = await callWorker("/wps-api/v1/device/session", {
+    method: "POST",
+    body: "{}",
+    cf: { country: "JP", region: "Tokyo", city: "Tokyo" },
+    headers: {
+      "CF-Connecting-IP": "203.0.113.5",
+      "X-DocxTool-IP-Country": "attacker-country",
+      "X-DocxTool-IP-Region": "attacker-region",
+      "X-DocxTool-IP-City": "attacker-city",
+    },
+  });
+  const headers = result.fetchCalls[0].init.headers;
+
+  assert.equal(headers.get("X-DocxTool-IP-Country"), "JP");
+  assert.equal(headers.get("X-DocxTool-IP-Region"), "Tokyo");
+  assert.equal(headers.get("X-DocxTool-IP-City"), "Tokyo");
+
+  const missing = await callWorker("/wps-api/v1/device/session", {
+    method: "POST",
+    body: "{}",
+    cf: {},
+    headers: {
+      "X-DocxTool-IP-Country": "attacker-country",
+      "X-DocxTool-IP-Region": "attacker-region",
+      "X-DocxTool-IP-City": "attacker-city",
+    },
+  });
+  const missingHeaders = missing.fetchCalls[0].init.headers;
+  assert.equal(missingHeaders.has("X-DocxTool-IP-Country"), false);
+  assert.equal(missingHeaders.has("X-DocxTool-IP-Region"), false);
+  assert.equal(missingHeaders.has("X-DocxTool-IP-City"), false);
+});
+
 test("user auth routes proxy only their allowed methods", async () => {
   assert.equal((await callWorker("/api/auth/me", { method: "GET" })).response.status, 209);
   assert.equal((await callWorker("/api/auth/me", { method: "POST" })).response.status, 405);
@@ -345,4 +547,38 @@ test("admin login preserves backend relative redirects and secure session cookie
     result.response.headers.get("Set-Cookie"),
     "docxtool_admin_session=session-id; HttpOnly; SameSite=Strict; Secure; Path=/",
   );
+});
+
+test("worker failure boundaries log safe event fields", async () => {
+  const originalError = console.error;
+  const logs = [];
+  console.error = (...args) => logs.push(args);
+
+  try {
+    const invalidBackend = await callWorker("/api/presets", {
+      env: { BACKEND_BASE_URL: "not-a-url" },
+    });
+    assert.equal(invalidBackend.response.status, 500);
+
+    const proxyFailure = await callWorker("/api/presets", {
+      fetchError: new Error("secret backend URL"),
+    });
+    assert.equal(proxyFailure.response.status, 502);
+
+    const assetFailure = await callWorker("/download", {
+      assetsError: new Error("secret asset path"),
+    });
+    assert.equal(assetFailure.response.status, 500);
+  } finally {
+    console.error = originalError;
+  }
+
+  const loggedFields = logs.map((entry) => entry[1]);
+  assert.deepEqual(
+    loggedFields.map((fields) => fields.error_code).sort(),
+    ["BACKEND_URL_INVALID", "PROXY_WORKER_ERROR", "WORKER_ERROR"].sort(),
+  );
+  assert.ok(loggedFields.every((fields) => fields.error_type === "TypeError" || fields.error_type === "Error"));
+  assert.equal(JSON.stringify(logs).includes("secret backend URL"), false);
+  assert.equal(JSON.stringify(logs).includes("secret asset path"), false);
 });

@@ -16,9 +16,9 @@ from docxtool.document.style_config import StyleRule  # noqa: E402
 from batch_test_docx import physical_snapshot  # noqa: E402
 
 
-INPUT = ROOT / "test_docx" / "tset1" / "test1"
-OUTPUT = ROOT / "test_docx" / "tset1" / "test1测试结果"
-TEMPLATE = ROOT / "test_docx" / "tset1" / "test1正确格式" / "005班子对照检查材料_正确格式.docx"
+INPUT = ROOT / "test_docx" / "test0" / "03_随机格式"
+OUTPUT = ROOT / "var" / "test-runs" / "tset1"
+TEMPLATE = ROOT / "test_docx" / "专项精选" / "03_参考基准" / "005班子对照检查材料_正确格式.docx"
 
 
 def inspect(path: Path, importer: DocxImporter, rules: list[StyleRule]) -> dict:

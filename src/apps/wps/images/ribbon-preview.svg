@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+  <title>预览格式</title>
+  <path stroke="#383B40" d="M2 12c2.6-4.4 6.1-7 10-7s7.4 2.6 10 7c-2.6 4.4-6.1 7-10 7S4.6 16.4 2 12Z"/>
+  <circle cx="12" cy="12" r="3.5" stroke="#2878E8"/>
+</svg>

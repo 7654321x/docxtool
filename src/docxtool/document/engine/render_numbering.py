@@ -7,9 +7,7 @@ normalization 侧负责，避免 Renderer 反向参与识别定型。
 
 from __future__ import annotations
 
-from docx.shared import Pt
-
-from docxtool.document.engine.typography import set_run_fonts
+from docxtool.document.engine.typography import apply_run_style
 from docxtool.document.configuration.models import StyleRule, arabic_number, chinese_number
 from docxtool.document.diagnostics.logging import logger
 
@@ -85,7 +83,6 @@ def apply_numbering(paragraph, rule: StyleRule, counter: NumberingCounter) -> No
 
 def _format_numbering_run(run, rule: StyleRule) -> None:
     """设置编号 run 的字体；传入 run 和样式规则，直接修改 run 并返回 None。"""
-    set_run_fonts(run, cn_font=rule.font, en_font="Times New Roman")
-    run.font.size = Pt(rule.font_size_pt)
-    if rule.bold is not None:
-        run.font.bold = rule.bold
+    apply_run_style(
+        run, cn_font=rule.font, size_pt=rule.font_size_pt, bold=rule.bold,
+    )

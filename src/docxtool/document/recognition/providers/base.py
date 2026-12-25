@@ -19,6 +19,17 @@ _STRUCTURE_CONTEXT_TYPES = {
 
 
 @dataclass(frozen=True)
+class CandidateContribution:
+    """One original provider proposal; audit-only, never used for scoring."""
+
+    source: str
+    score: float
+    evidence: tuple[str, ...]
+    vetoes: frozenset[ParagraphType] = frozenset()
+    hard: bool = False
+
+
+@dataclass(frozen=True)
 class Candidate:
     paragraph_type: ParagraphType
     score: float
@@ -28,6 +39,8 @@ class Candidate:
     hard: bool = False
     section_hint: SectionKind | None = None
     heading_level: int | None = None
+    # Attached only when a type has multiple proposals; never affects the winner.
+    contributions: tuple[CandidateContribution, ...] = ()
 
 
 class CandidateContext(Protocol):
@@ -35,6 +48,8 @@ class CandidateContext(Protocol):
     previous_type: ParagraphType | None
     previous_types: tuple[ParagraphType, ...]
     following_features: tuple[ParagraphFeatures, ...]
+    previous_in_flow: ParagraphType | None
+    following_in_flow: ParagraphFeatures | None
     index: int
     boundary_before: bool
     document_context: DocumentContext
@@ -58,7 +73,7 @@ def _section_hint_for_type(paragraph_type: ParagraphType) -> SectionKind:
         return SectionKind.HEADER
     if paragraph_type == ParagraphType.DISPATCH_NUMBER:
         return SectionKind.DISPATCH_META
-    if paragraph_type in {ParagraphType.RECIPIENT, ParagraphType.ADDRESSING}:
+    if paragraph_type == ParagraphType.RECIPIENT:
         return SectionKind.RECIPIENT
     if paragraph_type in {ParagraphType.SIGNATURE_ORG, ParagraphType.SIGNATURE_DATE}:
         return SectionKind.SIGNATURE

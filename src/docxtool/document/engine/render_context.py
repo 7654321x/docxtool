@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 from docxtool.document.models import ParagraphData
+
+from .body_continuations import coalesce_body_continuations_for_render
+from .render_provenance import make_render_provenance, requires_native_anchor
 
 
 @dataclass
@@ -38,6 +41,10 @@ class RenderContext:
     letterhead_enabled: bool
     preserve_input_letterhead: bool
     style_profile: str
+    mixed_body_paragraph_elements: set = field(default_factory=set)
+    source_scripts: dict = field(default_factory=dict)
+    source_language_groups: list = field(default_factory=list)
+    provenance: Any = None
 
 
 def prepare_render_context(
@@ -68,6 +75,9 @@ def prepare_render_context(
         removed_external_relationships,
     )
     referenced_style_copier = compatibility_module._ReferencedStyleCopier(doc.styles.element)
+    if resolved_style_profile == "wps_builtin":
+        # Only native-WPS exports hide copied tool-specific isolation styles.
+        referenced_style_copier._hide_managed_gallery = True
     native_numbering_copier = compatibility_module._NativeNumberingCopier(
         doc.part.numbering_part.element
     )
@@ -80,6 +90,7 @@ def prepare_render_context(
         "removed_external_relationships": removed_external_relationships,
         "inline_heading_body_verified": 0,
         "native_numbering_preserved": 0,
+        "native_numbering_converted": 0,
     }
     page_rule = (
         rules[8]
@@ -145,6 +156,22 @@ def prepare_render_context(
             if strict_preservation
             else compatibility_module._normalize_signature_attachment_order(doc_data.paragraphs)
         )
+        if not strict_preservation:
+            render_items = coalesce_body_continuations_for_render(render_items)
+    provenance = make_render_provenance(doc_data)
+    if strict_preservation and provenance is not None and resolved_style_profile == "wps_builtin":
+        # Keep opaque controls and bookmark boundaries intact. Plain manual
+        # breaks have a separate, position-checked projection in the planner.
+        anchors = {row[1]: row[2] for row in doc_data.source_body_blocks
+                   if row[0] == "paragraph" and requires_native_anchor(row[2])}
+        if anchors:
+            render_items = [
+                ParagraphData("", "__preserved_source__", "", item.features,
+                              {"paragraph_xml": anchors[item.features.source_physical_paragraph_index]})
+                if not item.type_id.startswith("__") and item.features is not None
+                   and item.features.source_physical_paragraph_index in anchors else item
+                for item in render_items
+            ]
     if not strict_preservation and format_scope is None:
         compatibility_module._validate_signature_attachment_order(render_items)
     letterhead_detection = (
@@ -181,4 +208,5 @@ def prepare_render_context(
         letterhead_enabled=letterhead_enabled,
         preserve_input_letterhead=not letterhead_enabled,
         style_profile=resolved_style_profile,
+        provenance=provenance,
     )

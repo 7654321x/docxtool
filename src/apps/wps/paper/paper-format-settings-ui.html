@@ -1,0 +1,31 @@
+<div class="paper-editor-topbar" data-host="shared">
+  <div class="paper-editor-template">
+    <label for="paperTemplateSelect">论文模板</label>
+    <select id="paperTemplateSelect" disabled><option value="">正在加载论文模板…</option></select>
+  </div>
+  <span class="paper-editor-meta" id="paperTemplateMeta"></span>
+  <span class="paper-editor-state" id="paperSettingsState" role="status">正在加载模板规则</span>
+</div>
+<div class="paper-editor-layout">
+  <aside class="paper-editor-sidebar">
+    <nav id="paperSettingsToc" aria-label="论文设置模块导航">
+      <button class="is-active" type="button" data-paper-section="page"><span>01</span>页面设置</button>
+      <button type="button" data-paper-section="cover"><span>02</span>封面</button>
+      <button type="button" data-paper-section="abstract"><span>03</span>摘要</button>
+      <button type="button" data-paper-section="toc"><span>04</span>目录</button>
+      <button type="button" data-paper-section="body"><span>05</span>正文与标题</button>
+      <button type="button" data-paper-section="references"><span>06</span>参考文献</button>
+      <button type="button" data-paper-section="appendix"><span>07</span>附录</button>
+      <button type="button" data-paper-section="objects"><span>08</span>图表与公式</button>
+    </nav>
+  </aside>
+  <section class="paper-editor-content">
+    <header><h3 id="paperSectionTitle">页面设置</h3></header>
+    <div class="paper-editor-scroll" id="paperSectionContent"></div>
+  </section>
+</div>
+<div class="paper-editor-footer">
+  <button class="btn btn-secondary" id="paperResetButton" type="button">恢复模板默认</button>
+  <span id="paperSettingsSaveHint">修改仅覆盖当前模板允许编辑的格式字段。</span>
+  <div class="paper-editor-actions"><button class="btn btn-secondary" type="button" onclick="cancelPaperSettings()">取消</button><button class="btn btn-primary" type="button" onclick="savePaperSettings()">保存设置</button></div>
+</div>

@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import io
+import logging
 from contextlib import nullcontext
+from types import SimpleNamespace
 
 from docxtool.web.task_route_handlers import handle_download, handle_log, handle_status
 
@@ -119,6 +121,64 @@ def test_handle_status_returns_task_or_stable_errors() -> None:
     assert ok.responses == [("json", {"id": "task-1", "owner": "owner-1"})]
 
 
+def test_handle_status_long_poll_returns_when_phase_changes() -> None:
+    """状态未变化时短暂等待；phase 变化后立即返回新状态。"""
+    handler = FakeHandler()
+    states = [
+        {"id": "task-1", "status": "queued", "phase": "queued"},
+        {"id": "task-1", "status": "processing", "phase": "processing"},
+    ]
+    clock = [0.0]
+    sleeps: list[float] = []
+
+    def load_state(_task_id: str, _owner_id: str) -> dict:
+        return states.pop(0) if len(states) > 1 else states[0]
+
+    def monotonic() -> float:
+        return clock[0]
+
+    def sleep(delay: float) -> None:
+        sleeps.append(delay)
+        clock[0] += delay
+
+    handle_status(
+        handler,
+        "task-1",
+        is_safe_uuid=lambda value: value == "task-1",
+        invalid_task_id_error=lambda: ("INVALID_TASK_ID", "无效", 400),
+        task_not_found_error=lambda: ("TASK_NOT_FOUND", "不存在", 404),
+        principal=_principal,
+        public_task_state=load_state,
+        parsed=SimpleNamespace(query="wait_ms=5000&known_status=queued&known_phase=queued"),
+        monotonic=monotonic,
+        sleep=sleep,
+    )
+
+    assert sleeps
+    assert handler.responses == [
+        ("json", {"id": "task-1", "status": "processing", "phase": "processing"})
+    ]
+
+
+def test_status_metrics_exclude_identifiers_and_show_read_count(caplog) -> None:
+    import logging
+
+    handler = FakeHandler()
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.status_metrics"):
+        handle_status(
+            handler, "synthetic",
+            is_safe_uuid=lambda _value: True,
+            invalid_task_id_error=lambda: (),
+            task_not_found_error=lambda: (),
+            principal=_principal,
+            public_task_state=lambda *_args: {"status": "done", "phase": "completed"},
+        )
+    assert "web.status.metrics" in caplog.text
+    assert "state_reads=1" in caplog.text
+    assert "final_status=done" in caplog.text
+    assert "synthetic" not in caplog.text
+
+
 def test_handle_download_streams_memory_task_file() -> None:
     """下载处理器应优先使用内存完成任务，并发送 DOCX 下载头和文件流。"""
     handler = FakeHandler()
@@ -204,6 +264,42 @@ def test_handle_download_reports_not_ready_or_expired() -> None:
 
     assert not_ready.responses == [("json_error_fields", ("FILE_NOT_READY", "未就绪", 400))]
     assert expired.responses == [("json_error_fields", ("FILE_EXPIRED", "过期", 410))]
+
+
+def test_handle_download_size_failure_logs_without_path_or_exception_text(caplog) -> None:
+    handler = FakeHandler()
+    row = FakeRow(
+        status="done",
+        output_path="private/output.docx",
+        output_filename="download.docx",
+        filename="source.docx",
+    )
+    common = {
+        "is_safe_uuid": lambda value: value == "task-1",
+        "invalid_task_id_error": lambda: ("INVALID_TASK_ID", "无效", 400),
+        "file_not_ready_error": lambda: ("FILE_NOT_READY", "未就绪", 400),
+        "file_expired_error": lambda: ("FILE_EXPIRED", "过期", 410),
+        "principal": _principal,
+        "tasks": {},
+        "tasks_lock": nullcontext(),
+        "sql_lock": nullcontext(),
+        "safe_download_filename": lambda name: f"safe-{name}",
+        "content_disposition_filename": lambda name: name,
+        "docx_download_headers": lambda _disposition, _size: [],
+        "stream_file": lambda _path, _writer: None,
+        "path_exists": lambda _path: True,
+        "path_getsize": lambda _path: (_ for _ in ()).throw(PermissionError("private output path")),
+    }
+
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.status_metrics"):
+        handle_download(handler, "task-1", connect=lambda: FakeConnection(row), **common)
+
+    assert handler.responses == [("json_error_fields", ("FILE_EXPIRED", "过期", 410))]
+    failure = next(record for record in caplog.records if getattr(record, "event", "") == "web.task.download.size.failed")
+    assert failure.error_type == "PermissionError"
+    assert failure.exception_chain == "PermissionError"
+    assert "private output path" not in caplog.text
+    assert "private/output.docx" not in caplog.text
 
 
 def test_handle_log_reads_redacts_and_renders_log(tmp_path) -> None:

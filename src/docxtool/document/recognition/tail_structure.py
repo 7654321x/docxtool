@@ -123,7 +123,7 @@ def detect_legacy_tail_structural_type(
     if (
         ctx.last_structural_type == "attachment_page_mark"
         and ctx.attachment_page_mode
-        and len(text) <= 28
+        and 0 < len(text) <= 28
         and not contains_colon_func(text)
     ):
         type_id, _prefix = match_numbering_func(text)

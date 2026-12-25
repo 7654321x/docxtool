@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round">
+  <title>清除预览</title>
+  <g stroke="#383B40">
+    <path d="M8.3 5.9A10.1 10.1 0 0 1 12 5c3.9 0 7.4 2.6 10 7a19.8 19.8 0 0 1-3.6 4.3M15.7 18.1A10.1 10.1 0 0 1 12 19c-3.9 0-7.4-2.6-10-7a19.8 19.8 0 0 1 3.6-4.3"/>
+    <path d="M11 8.65a3.5 3.5 0 0 1 4.35 4.35M13 15.35A3.5 3.5 0 0 1 8.65 11"/>
+  </g>
+  <path stroke="#2878E8" d="m3.5 3.5 17 17"/>
+</svg>

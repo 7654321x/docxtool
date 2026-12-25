@@ -28,9 +28,11 @@ def test_style_id_for_type_maps_known_types_and_rejects_unknown_types() -> None:
         style_id_for_type("unknown_type")
 
 
-def test_wps_builtin_style_profile_maps_only_body_and_heading_types() -> None:
+def test_wps_builtin_style_profile_maps_all_common_body_types_and_headings() -> None:
     assert style_id_for_type("body", "wps_builtin") == "Normal"
     assert style_id_for_type("meeting_meta", "wps_builtin") == "Normal"
+    for body_type in ("key_value_line", "glossary_item", "list", "list_item", "note", "quote", "closing", "number", "annotation"):
+        assert style_id_for_type(body_type, "wps_builtin") == "Normal"
     assert style_id_for_type("meeting_title_meta", "wps_builtin") == "DCT-Author"
     assert style_id_for_type("heading1", "wps_builtin") == "Heading1"
     assert style_id_for_type("heading2", "wps_builtin") == "Heading2"
@@ -116,6 +118,25 @@ def test_wps_builtin_invariants_keep_managed_styles_and_fall_back_to_normal() ->
     assert stats == {"fallback_count": 1, "numpr_removed": 0}
     assert paragraph_style_id(heading) == "Heading1"
     assert paragraph_style_id(fallback) == "Normal"
+
+
+def test_wps_builtin_safe_legacy_style_migration_preserves_heading_level_and_text() -> None:
+    doc = Document()
+    body = doc.add_paragraph("旧版正文")
+    second = doc.add_paragraph("二级标题")
+    special = doc.add_paragraph("附件说明")
+    set_paragraph_style_id(body, "DCT-Body")
+    set_paragraph_style_id(second, "DCT-Heading2")
+    set_paragraph_style_id(special, "DCT-AttachmentNote")
+    original = [paragraph.text for paragraph in doc.paragraphs]
+
+    stats = enforce_body_paragraph_invariants(doc, style_profile="wps_builtin")
+
+    assert stats == {"fallback_count": 2, "numpr_removed": 0}
+    assert paragraph_style_id(body) == "Normal"
+    assert paragraph_style_id(second) == "Heading2"
+    assert paragraph_style_id(special) == "DCT-AttachmentNote"
+    assert [paragraph.text for paragraph in doc.paragraphs] == original
 
 
 def test_is_standalone_keep_heading_only_allows_attachment_mark_and_title() -> None:

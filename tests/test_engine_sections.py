@@ -44,6 +44,39 @@ def _style_without_font_sizes_xml(style_element) -> str:
     return copied.xml
 
 
+def test_section_orientation_probe_does_not_silently_default_incomplete_page_size() -> None:
+    sect_pr = OxmlElement("w:sectPr")
+    pg_sz = OxmlElement("w:pgSz")
+    pg_sz.set(qn("w:w"), "16838")
+    sect_pr.append(pg_sz)
+
+    with pytest.raises(ValueError, match="DOCX_SECTION_PAGE_SIZE_INCOMPLETE"):
+        sectPr_is_landscape(sect_pr)
+
+
+def test_section_orientation_probe_rejects_invalid_page_size_values() -> None:
+    sect_pr = OxmlElement("w:sectPr")
+    pg_sz = OxmlElement("w:pgSz")
+    pg_sz.set(qn("w:w"), "wide")
+    pg_sz.set(qn("w:h"), "11906")
+    sect_pr.append(pg_sz)
+
+    with pytest.raises(ValueError, match="DOCX_SECTION_PAGE_SIZE_INVALID"):
+        sectPr_is_landscape(sect_pr)
+
+
+def test_landscape_doc_grid_rejects_invalid_source_page_width() -> None:
+    sect_pr = OxmlElement("w:sectPr")
+    pg_sz = OxmlElement("w:pgSz")
+    pg_sz.set(qn("w:orient"), "landscape")
+    pg_sz.set(qn("w:w"), "wide")
+    pg_sz.set(qn("w:h"), "11906")
+    sect_pr.append(pg_sz)
+
+    with pytest.raises(ValueError, match="DOCX_SECTION_PAGE_WIDTH_INVALID"):
+        set_sectPr_page_layout(sect_pr, _settings())
+
+
 def test_section_margins_rotate_physical_edges_for_landscape() -> None:
     """横向分节应按物理边旋转页边距，而不是只交换页面宽高。"""
     settings = _settings()
@@ -84,8 +117,19 @@ def test_set_sectPr_page_layout_writes_portrait_page_and_grid() -> None:
     assert pg_sz.get(qn("w:orient")) is None
     assert pg_mar.get(qn("w:top")) == str(int(round(3.7 * 567)))
     assert pg_mar.get(qn("w:left")) == str(int(round(2.8 * 567)))
+    assert pg_mar.get(qn("w:header")) == str(int(round(1.5 * 567)))
+    assert pg_mar.get(qn("w:footer")) == str(int(round(2.5 * 567)))
     assert doc_grid.get(qn("w:charsPerLine")) == "28"
     assert doc_grid.get(qn("w:linePitch")) == "560"
+
+
+def test_set_sectPr_page_layout_uses_user_header_and_footer_distances() -> None:
+    settings = PageSettings(header_top_cm=1.75, footer_bottom_cm=2.30)
+    section = OxmlElement("w:sectPr")
+    set_sectPr_page_layout(section, settings)
+    margin = section.find(qn("w:pgMar"))
+    assert margin.get(qn("w:header")) == str(int(round(1.75 * 567)))
+    assert margin.get(qn("w:footer")) == str(int(round(2.30 * 567)))
 
 
 def test_set_sectPr_page_layout_preserves_landscape_size_and_rotates_margins() -> None:
@@ -240,7 +284,7 @@ def test_wps_docxtool_normalizes_missing_normal_size_over_11pt_doc_defaults() ->
         size_cs = OxmlElement("w:szCs")
         default_properties.append(size_cs)
     size_cs.set(qn("w:val"), "22")
-    defaults_before = etree.tostring(defaults)
+    r_pr_defaults_before = etree.tostring(defaults.find(qn("w:rPrDefault")))
 
     apply_page_settings(document, _settings(), style_profile="wps_docxtool")
 
@@ -248,9 +292,33 @@ def test_wps_docxtool_normalizes_missing_normal_size_over_11pt_doc_defaults() ->
     grid = document.sections[0]._sectPr.find(qn("w:docGrid"))
     assert normal_run_properties.find(qn("w:sz")).get(qn("w:val")) == "32"
     assert normal_run_properties.find(qn("w:szCs")).get(qn("w:val")) == "32"
-    assert etree.tostring(defaults) == defaults_before
+    assert (
+        etree.tostring(defaults.find(qn("w:rPrDefault"))) == r_pr_defaults_before
+    )
     assert grid.get(qn("w:charSpace")) == "-842"
     assert grid.get(qn("w:linePitch")) == "560"
+
+
+@pytest.mark.parametrize(
+    "style_profile",
+    ["docxtool", "wps_docxtool", "wps_builtin"],
+)
+def test_apply_page_settings_clears_template_default_spacing(style_profile: str) -> None:
+    """python-docx 模板 pPrDefault 自带段后 10 磅，任何 profile 都不能让它漏到产物。"""
+    document = Document()
+    defaults = document.styles._element.find(qn("w:docDefaults"))
+    default_spacing_path = f"{qn('w:pPrDefault')}/{qn('w:pPr')}/{qn('w:spacing')}"
+    assert defaults.find(default_spacing_path).get(qn("w:after")) == "200"
+
+    apply_page_settings(document, _settings(), style_profile=style_profile)
+
+    spacing = defaults.find(default_spacing_path)
+    assert spacing.get(qn("w:before")) == "0"
+    assert spacing.get(qn("w:after")) == "0"
+    assert spacing.get(qn("w:line")) == "560"
+    assert spacing.get(qn("w:lineRule")) == "exact"
+    assert len(defaults.findall(qn("w:pPrDefault"))) == 1
+
 
 @pytest.mark.parametrize(
     ("settings", "doc_mode"),

@@ -12,6 +12,11 @@ from dataclasses import dataclass
 import re
 import unicodedata
 
+from ..text.front_matter import (
+    is_organization_label as _shared_is_organization_label,
+    is_recipient_colon_line,
+)
+
 
 STRUCTURAL_KEY_VALUE_LABELS = frozenset({
     "责任单位", "责任人", "联系人", "联系电话", "联系地址",
@@ -37,12 +42,6 @@ STANDALONE_ADDRESSING_RE = re.compile(
     r"老师|教授|同志|先生|女士)"
     r")[：:！!]$"
 )
-ORGANIZATION_LABEL_SUFFIX_RE = re.compile(
-    r"(?:学院|学校|大学|公司|集团|委员会|政府|办公室|中心|协会|学会|医院|"
-    r"研究院|研究所|园区|社区|街道|机关|党委|党组|党支部|团委|工会|商会|"
-    r"局|厅|处|科|院|所|乡|镇)$"
-)
-RECIPIENT_LABEL_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9、，,（）()\s]{2,40}$")
 WRAPPING_QUOTE_PAIRS = {
     "“": "”",
     "‘": "’",
@@ -117,8 +116,7 @@ def is_standalone_addressing_text(value: str) -> bool:
 
 
 def is_organization_label(value: str) -> bool:
-    compact = compact_text(value).rstrip("：:")
-    return bool(compact and ORGANIZATION_LABEL_SUFFIX_RE.search(compact))
+    return _shared_is_organization_label(compact_text(value).rstrip("：:"))
 
 
 def _nearest_non_whitespace(value: str, start: int, step: int) -> str | None:
@@ -228,16 +226,41 @@ def analyze_colon_structure(value: str) -> ColonAnalysis:
             or len(value_compact) >= 10
         )
     )
+    # Generic short field labels are structural facts, not dedicated
+    # responsibility paragraphs. Prose introductions and clauses with a
+    # sentence-like value must remain BODY even when they contain a colon.
+    generic_label = bool(
+        1 <= len(label) <= 10
+        and not organization_label
+        and not standalone_addressing
+        and not re.search(r"[，。！？；;、（）()\[\]〔〕0-9]", label)
+        and not label.endswith(("如下", "包括", "说明如下"))
+    )
+    generic_value = bool(
+        value_compact
+        and len(value_compact) <= 48
+        and not value_sentence_like
+        and not re.search(r"[。！？；;]", after)
+    )
+    # Legacy combined responsibility rows can contain two adjacent labels.
+    # Preserve the historical split contract only for that narrow source
+    # shape; a single "责任单位：XX" is an ordinary generic field.
+    repeated_responsibility = (
+        label == "责任单位"
+        and len(re.findall(r"责\s*任\s*单\s*位\s*[:：]", raw)) >= 2
+    )
     key_value_candidate = bool(
         single_line
-        and structural_label
-        and (value_compact or label in EMPTY_VALUE_KEY_VALUE_LABELS)
+        and (structural_label or generic_label)
+        and (generic_value or repeated_responsibility
+             or (structural_label and value_compact and not value_sentence_like)
+             or label in EMPTY_VALUE_KEY_VALUE_LABELS)
     )
     recipient_candidate = bool(
         single_line
         and colon_at_end
         and not structural_label
-        and bool(RECIPIENT_LABEL_RE.fullmatch(label_raw))
+        and is_recipient_colon_line(f"{label_raw}{separator}")
     )
     body_label_candidate = bool(single_line and colon_at_end and organization_label)
     explanatory_body_candidate = bool(

@@ -1,0 +1,359 @@
+
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#FFFFFF">
+<title>在线排版 - 一键排版工具</title>
+<meta name="description" content="一键排版工具：粘贴文字或上传 Word，完成公文与论文格式设置，一键导出 DOCX。">
+<link rel="stylesheet" href="/assets/site.css?v=8da713da0c9d3202">
+<link rel="stylesheet" href="/assets/format.css?v=8da713da0c9d3202">
+<link rel="stylesheet" href="/assets/format-vue.css?v=8da713da0c9d3202">
+<link rel="stylesheet" href="/assets/format-tool.css?v=8da713da0c9d3202">
+</head>
+<body class="inner-shell format-shell">
+<a class="skip-link" href="#main-content">跳到主要内容</a>
+<header id="site-header" class="site-header">
+  <div class="container">
+    <div class="format-brand-group">
+      <a class="brand" href="/" aria-label="一键排版工具首页">
+        <span class="mark" aria-hidden="true">排</span>
+        <span><strong>一键排版工具</strong></span>
+      </a>
+      <h1 id="format-page-title">在线排版</h1>
+    </div>
+    <nav class="navlinks" aria-label="主导航">
+      <a href="/">在线排版</a>
+      <a href="/download">下载客户端</a>
+      <a href="/help">使用帮助</a>
+    </nav>
+    <div class="nav-side">
+      <button class="nav-toggle icon-button" type="button" aria-expanded="false" aria-controls="navMobile" aria-label="打开菜单">☰</button>
+    </div>
+  </div>
+  <nav class="nav-mobile" id="navMobile" aria-label="移动端导航">
+    <div class="container">
+      <a href="/">在线排版</a>
+      <a href="/download">下载客户端</a>
+      <a href="/help">使用帮助</a>
+    </div>
+  </nav>
+</header>
+<main id="main-content" tabindex="-1" class="format-page" data-format-page>
+  <div class="format-fullwidth-container">
+    <section class="format-workspace" aria-label="在线排版工作区">
+      <div id="formatApp" class="format-vue-shell" aria-busy="true">
+        <div class="format-vue-loading" role="status">正在加载在线排版工作区…</div>
+      </div>
+      <section class="format-settings-panel" aria-label="排版模板和操作">
+        <div class="format-template-control">
+          <label for="homeTemplateSelect" class="visually-hidden">当前模板</label>
+          <div class="format-rule-panel" id="officialRulePanel"><select class="home-rule-select" id="homeTemplateSelect" data-action="template-select" aria-label="公文排版模板"><option value="official_document">党政机关公文格式</option></select></div>
+          <div class="format-rule-panel paper-rule-panel" id="paperRulePanel" hidden><select class="home-rule-select" id="paperRuleTemplateSelect" data-action="paper-template-select" aria-label="论文排版模板" disabled><option value="">正在加载论文模板…</option></select></div>
+        </div>
+        <div id="formatActionsHost"></div>
+        <div class="format-rule-notice" id="formatRuleNotice" role="status" aria-live="polite" hidden></div>
+        <div id="formatStatusApp" class="format-status-host" aria-live="polite"></div>
+      </section>
+    </section>
+  </div>
+</main>
+<div class="modal auth-screen" id="authModal" role="dialog" aria-modal="true" aria-labelledby="authTitle" data-modal-backdrop="auth">
+  <div class="auth-shell">
+    <div class="auth-topbar">
+      <a class="auth-brand" href="/format" data-action="close-auth"><div class="mark">排</div><div><strong>一键排版工具</strong></div></a>
+      <button class="auth-close icon-button" type="button" data-action="close-auth" aria-label="关闭认证页面">×</button>
+    </div>
+    <div class="auth-main">
+      <h2 id="authTitle">登录账户</h2>
+      <form class="auth-form" id="authForm" autocomplete="on">
+        <div class="auth-field"><label for="authUsername">用户名<span class="auth-required">*</span></label><div class="auth-control"><span class="auth-icon" aria-hidden="true">✉</span><input id="authUsername" name="username" autocomplete="username" minlength="3" maxlength="32" placeholder="请输入用户名" required></div></div>
+        <div class="auth-field"><label for="authPassword">密码<span class="auth-required">*</span></label><div class="auth-control"><span class="auth-icon" aria-hidden="true">▣</span><input id="authPassword" name="password" type="password" autocomplete="current-password" minlength="8" maxlength="128" placeholder="请输入密码" required><button class="auth-toggle" id="authPasswordToggle" type="button" data-action="toggle-password" data-target="authPassword" aria-label="显示密码">◉</button></div></div>
+        <div class="auth-field" id="authConfirmField" hidden><label for="authConfirmPassword">确认密码<span class="auth-required">*</span></label><div class="auth-control"><span class="auth-icon" aria-hidden="true">▣</span><input id="authConfirmPassword" type="password" autocomplete="new-password" minlength="8" maxlength="128" placeholder="请再次输入密码"><button class="auth-toggle" type="button" data-action="toggle-password" data-target="authConfirmPassword" aria-label="显示确认密码">◉</button></div></div>
+        <label class="auth-remember" id="authRememberField"><input id="authRemember" name="remember" type="checkbox" checked><span>保持登录状态<small>30 天内自动登录</small></span></label>
+        <div class="auth-error" id="authError" role="alert"></div>
+        <button class="btn btn-primary auth-submit" id="authSubmit" type="submit">登录</button>
+      </form>
+      <div class="auth-switch"><span id="authSwitchText">还没有账号？</span><button class="auth-link" id="authSwitchButton" type="button" data-action="toggle-auth-mode">创建账号</button></div>
+    </div>
+  </div>
+</div>
+
+<div class="modal" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle">
+  <div class="settings settings-wide">
+    <div class="settings-head">
+      <h2 id="settingsTitle">格式设置</h2>
+      <button class="close icon-button" type="button" data-action="close-settings" aria-label="关闭">×</button>
+    </div>
+    <div id="settingsLoadingView" class="settings-loading-view" role="status" aria-live="polite" aria-busy="true" hidden>
+      <div class="settings-loading-skeleton" aria-hidden="true"><span></span><span></span><span></span><span></span></div>
+      <p id="settingsLoadingMessage">正在加载格式设置…</p>
+    </div>
+    <div id="settingsErrorView" class="settings-error-view" role="alert" aria-live="assertive" hidden>
+      <p id="settingsErrorMessage">格式设置加载失败，请检查网络后重试。</p>
+      <button class="btn btn-secondary" id="settingsRetryButton" type="button" data-action="retry-settings">重试</button>
+    </div>
+    <div id="paperSettingsView" data-paper-settings-static="true" hidden>
+      <!-- DOCXTOOL_EMBED_PAPER_SETTINGS_START -->
+<div class="paper-editor-topbar" data-host="shared">
+  <div class="paper-editor-template">
+    <label for="paperTemplateSelect">论文模板</label>
+    <select id="paperTemplateSelect" disabled><option value="">正在加载论文模板…</option></select>
+  </div>
+  <span class="paper-editor-meta" id="paperTemplateMeta"></span>
+  <span class="paper-editor-state" id="paperSettingsState" role="status">正在加载模板规则</span>
+</div>
+<div id="paperConflictActions" class="settings-conflict-actions" role="alert" aria-live="assertive" hidden>
+  <p>模板版本冲突</p>
+  <div class="settings-conflict-actions-buttons">
+    <button class="btn btn-secondary" type="button" data-action="restore-paper-server">恢复服务器版本</button>
+    <button class="btn btn-primary" type="button" data-action="rebase-paper-local">保留本地修改并重试</button>
+  </div>
+</div>
+<div class="paper-editor-layout">
+  <aside class="paper-editor-sidebar">
+    <nav id="paperSettingsToc" aria-label="论文设置模块导航">
+      <button class="is-active" type="button" data-paper-section="page"><span>01</span>页面设置</button>
+      <button type="button" data-paper-section="cover"><span>02</span>封面</button>
+      <button type="button" data-paper-section="abstract"><span>03</span>摘要</button>
+      <button type="button" data-paper-section="toc"><span>04</span>目录</button>
+      <button type="button" data-paper-section="body"><span>05</span>正文与标题</button>
+      <button type="button" data-paper-section="references"><span>06</span>参考文献</button>
+      <button type="button" data-paper-section="appendix"><span>07</span>附录</button>
+      <button type="button" data-paper-section="objects"><span>08</span>图表与公式</button>
+    </nav>
+  </aside>
+  <section class="paper-editor-content">
+    <header><h3 id="paperSectionTitle">页面设置</h3></header>
+    <div class="paper-editor-scroll" id="paperSectionContent"></div>
+  </section>
+</div>
+<div class="paper-editor-footer">
+  <button class="btn btn-secondary" id="paperResetButton" type="button">恢复模板默认</button>
+  <span id="paperSettingsSaveHint"></span>
+  <div class="paper-editor-actions"><button class="btn btn-secondary" type="button" data-action="cancel-paper-settings">取消</button><button class="btn btn-primary" type="button" data-action="save-paper-settings">保存设置</button></div>
+</div>
+<!-- DOCXTOOL_EMBED_PAPER_SETTINGS_END -->
+    </div>
+    <div id="officialSettingsView" class="official-settings-root" data-official-settings-static="true">
+      <!-- DOCXTOOL_EMBED_OFFICIAL_SETTINGS_START -->
+<header class="dialog-header wps-only">
+  <div>
+    <h1 id="dialog_title">格式设置</h1>
+  </div>
+  <button id="dialog_close" class="icon-button" type="button" data-action="cancel" aria-label="关闭格式设置">×</button>
+</header>
+<div class="settings-toolbar official-editor-topbar" data-host="shared">
+  <div class="settings-toolbar-left">
+    <label for="templateSelect">公文格式</label>
+    <select id="templateSelect"></select>
+    <div id="wpsTemplateNameField" class="template-name-field wps-template-name" hidden>
+      <label for="settingPresetName">模板名称</label>
+      <input id="settingPresetName" name="template_name" type="text" maxlength="80" autocomplete="off" value="党政机关公文格式">
+    </div>
+    <select id="settingMode" style="display:none"><option value="smart">智能处理</option></select>
+    <input id="outputSuffix" type="hidden" value="_排版文件">
+    <select id="configSource" style="display:none"><option value="builtin">内置默认</option><option value="custom">用户自定义</option><option value="database">数据库模板</option></select>
+  </div>
+  <div class="settings-toolbar-actions">
+    <button class="btn btn-secondary" type="button" data-action="create-template">＋ 添加模板</button>
+    <button class="btn btn-ghost wps-only-btn" type="button" data-action="cancel-new-template" hidden>取消新建</button>
+    <button id="wpsProfileDelete" class="btn btn-danger" type="button" data-action="delete-template" disabled>删除模板</button>
+  </div>
+  <p id="wpsTemplateState" class="wps-template-state wps-only-inline" role="status" aria-live="polite" hidden></p>
+  <p id="wpsDialogError" class="dialog-error wps-only-inline" aria-live="assertive"></p>
+</div>
+<p id="webTemplateOperationError" class="template-operation-error web-only-inline" role="alert" aria-live="assertive" hidden></p>
+<div id="templateConflictActions" class="settings-conflict-actions" role="alert" aria-live="assertive" hidden>
+  <p>模板版本冲突</p>
+  <div class="settings-conflict-actions-buttons">
+    <button class="btn btn-secondary" type="button" data-action="resolve-template-server">采用账号版本</button>
+    <button class="btn btn-primary" type="button" data-action="resolve-template-copy">保留本地为副本</button>
+  </div>
+</div>
+<div class="settings-workspace official-editor-layout">
+  <aside class="settings-sidebar official-editor-sidebar">
+    <nav class="settings-toc" aria-label="公文设置模块导航">
+      <a class="is-active" href="#settingGlobal"><span>01</span>页面与全局</a>
+      <a href="#settingFrontMatter"><span>02</span>文首信息</a>
+      <a href="#settingTitles"><span>03</span>标题与正文</a>
+      <a href="#settingSpecial"><span>04</span>特殊段落</a>
+      <a href="#settingAttachments"><span>05</span>附件</a>
+      <a href="#settingSignatures"><span>06</span>落款</a>
+      <a href="#settingFeatures"><span>07</span>功能开关</a>
+    </nav>
+  </aside>
+  <section class="official-editor-content">
+    <header class="official-editor-section-head">
+      <h3 id="officialSectionTitle">页面与全局</h3>
+    </header>
+    <div class="official-editor-scroll">
+      <section class="settings-block official-editor-section" id="settingGlobal" data-official-section>
+<div class="official-setting-group">
+          <div class="official-setting-group-head"><div><h4>页面版式</h4></div></div>
+          <div class="official-form-grid official-form-grid-4 page-layout-grid">
+            <div class="field"><label for="marginTop">上边距</label><select id="marginTop"></select></div>
+            <div class="field"><label for="marginBottom">下边距</label><select id="marginBottom"></select></div>
+            <div class="field"><label for="marginLeft">左边距</label><select id="marginLeft"></select></div>
+            <div class="field"><label for="marginRight">右边距</label><select id="marginRight"></select></div>
+            <div class="field"><label for="paperSize">纸张规格</label><select id="paperSize"><option>A4</option><option>A3</option><option>Letter</option></select></div>
+            <div class="field line-spacing-field"><label for="lineSpacing">网格行距（磅）</label><div class="line-spacing-input-row"><input id="lineSpacing" type="number" min="1" max="200" step="0.05" inputmode="decimal" value="28" required title="最多两位小数，按0.05磅递增，范围 1—200 磅"></div></div>
+            <div class="field"><label for="linesPerPage">每页行数</label><select id="linesPerPage"></select></div>
+            <div class="field"><label for="charsPerLine">每行字数</label><select id="charsPerLine"></select></div>
+            <div class="field page-grid-wide"><label for="gridAlign">网格对齐</label><select id="gridAlign"><option value="文字对齐字符网络">指定行和字符网格</option><option value="只指定行网格">只指定行网格</option><option value="只指定字符网格">只指定字符网格</option><option value="无网格">无网格</option></select></div>
+            <div class="field"><label for="spaceBefore">段前间距</label><select id="spaceBefore"></select></div>
+            <div class="field"><label for="spaceAfter">段后间距</label><select id="spaceAfter"></select></div>
+          </div>
+        </div>
+        <div class="official-setting-group">
+          <div class="official-setting-group-head"><div><h4>页眉页脚位置</h4></div></div>
+          <div class="official-form-grid official-form-grid-4">
+            <div class="field"><label for="eastAsiaLanguage">东亚排版语言（默认层）</label><select id="eastAsiaLanguage"><option value="zh-CN">简体中文（保留显式语言）</option><option value="preserve">保留原文</option></select></div>
+            <div class="field"><label for="headerTopCm">页眉上边距（厘米）</label><input id="headerTopCm" type="number" min="0" max="50" step="0.01" inputmode="decimal" value="1.50" required></div>
+            <div class="field"><label for="footerBottomCm">页脚下边距（厘米）</label><input id="footerBottomCm" type="number" min="0" max="50" step="0.01" inputmode="decimal" value="2.50" required></div>
+          </div>
+        </div>
+        <div class="official-setting-group">
+          <div class="official-setting-group-head"><div><h4>页码设置</h4></div></div>
+          <div class="official-form-grid official-form-grid-4">
+            <div class="field"><label for="pageFont">字体</label><select id="pageFont"></select></div>
+            <div class="field"><label for="pageSize">字号</label><select id="pageSize"></select></div>
+            <div class="field"><label for="pageStyle">样式</label><select id="pageStyle"><option value="dash">— 1 —</option><option value="plain">1</option><option value="cn">第 1 页</option><option value="cn_total">第 1 页 / 共 n 页</option></select></div>
+            <div class="field"><label for="pagePosition">位置</label><select id="pagePosition"><option value="outside">奇右偶左</option><option value="center">居中</option><option value="left">左对齐</option><option value="right">右对齐</option></select></div>
+          </div>
+        </div>
+        <div class="official-setting-group official-alpha-group">
+          <div class="official-setting-group-head"><div><h4>字符设置</h4></div></div>
+          <div class="official-form-grid official-form-grid-3">
+            <div class="field"><label for="numberFont">数字字体</label><select id="numberFont"></select></div>
+            <div class="field"><label for="numberSize">数字字号</label><select id="numberSize"></select></div>
+            <div class="field"><label for="letterFont">字母字体</label><select id="letterFont"></select></div>
+            <div class="field"><label for="letterSize">字母字号</label><select id="letterSize"></select></div>
+            <div class="field"><label for="superscriptFont">正文上标字体</label><select id="superscriptFont"></select></div>
+            <div class="field"><label for="superscriptSize">正文上标字号</label><select id="superscriptSize"></select></div>
+          </div>
+        </div>
+
+      </section>
+
+      <section class="settings-block official-editor-section" id="settingFrontMatter" data-official-section hidden>
+        <div class="official-setting-group official-letterhead-group" id="settingLetterhead">
+<div class="official-section-toggle">
+          <div><h4>版头处理</h4><p>启用后可按当前配置生成或重建公文版头；关闭时不新增或重建版头，但会保留已有版头并补齐可确定缺失的分隔线。</p></div>
+          <label class="switch" title="启用版头设置"><input type="checkbox" id="letterheadEnabled"><span></span></label>
+        </div>
+        <p class="letterhead-status" id="letterheadStatus" role="status" aria-live="polite" data-state="off">当前未启用版头生成；原文件中的版头将受到保护。</p>
+        <div class="letterhead-fields" id="letterheadFields" hidden>
+          <div class="letterhead-subsection"><h4>基本信息</h4><div class="letterhead-basic letterhead-basic-info"><div class="field"><label for="letterheadIssuanceMode">发文方式</label><select id="letterheadIssuanceMode" disabled><option value="single">单一机关</option></select></div><div class="field"><label for="letterheadDirection">行文方向</label><select id="letterheadDirection"><option value="downward">下行文</option><option value="parallel">平行文</option><option value="upward">上行文</option></select></div><div class="field"><label for="letterheadMarkDisplayMode">标志形式</label><select id="letterheadMarkDisplayMode"><option value="agency_with_document">机关名称＋“文件”</option><option value="agency_only">仅机关名称</option></select></div><div class="field"><label for="letterheadSeparatorStyle">分割线</label><select id="letterheadSeparatorStyle"><option value="straight">直线型</option><option value="star">五角星型</option></select></div><div class="field" id="letterheadJointScopeWrap" hidden><label for="letterheadJointScope">联合展示范围</label><select id="letterheadJointScope"><option value="all_agencies">全部机关</option><option value="sponsor_only">仅主办机关</option></select></div></div></div>
+          <div class="letterhead-subsection"><h4>机关列表</h4><div class="agency-list" id="letterheadAgencies"></div></div>
+          <div class="letterhead-subsection"><h4>发文字号</h4><div class="letterhead-basic letterhead-basic-number"><div class="field"><label for="letterheadAgencyCode">机关代字</label><input id="letterheadAgencyCode" maxlength="40"></div><div class="field"><label for="letterheadYear">四位年份</label><input id="letterheadYear" type="number" min="1900" max="2100"></div><div class="field"><label for="letterheadSequence">顺序号</label><input id="letterheadSequence" type="number" min="1"></div><div class="field"><label for="letterheadNumberPreview">实时预览</label><input id="letterheadNumberPreview" class="readonly-control" readonly></div></div></div>
+          <div class="letterhead-subsection" id="letterheadSignerSection" hidden><h4>签发人</h4><div class="signer-list" id="letterheadSigners"></div></div>
+          <div class="letterhead-subsection"><h4>版头字形与颜色</h4><div class="letterhead-basic letterhead-basic-number">
+            <div class="field"><label for="letterheadMarkFont">标志字体</label><input id="letterheadMarkFont" maxlength="80"></div>
+            <div class="field"><label for="letterheadMarkSize">标志字号（磅）</label><input id="letterheadMarkSize" type="number" min="26" max="72" step="0.5"></div>
+            <div class="field"><label for="letterheadMarkColor">标志颜色</label><select id="letterheadMarkColor"><option value="FF0000">正红</option><option value="C00000">深红</option><option value="B22222">砖红</option></select></div>
+            <div class="field"><label for="letterheadSeparatorColor">分割线颜色</label><select id="letterheadSeparatorColor"><option value="FF0000">正红</option><option value="C00000">深红</option><option value="B22222">砖红</option></select></div>
+            <div class="field"><label for="letterheadNumberFont">文号字体</label><input id="letterheadNumberFont" maxlength="80"></div>
+            <div class="field"><label for="letterheadNumberSize">文号字号（磅）</label><input id="letterheadNumberSize" type="number" min="10" max="36" step="0.5"></div>
+            <div class="field"><label for="letterheadSignerFont">签发人字体</label><input id="letterheadSignerFont" maxlength="80"></div>
+            <div class="field"><label for="letterheadSignerSize">签发人字号（磅）</label><input id="letterheadSignerSize" type="number" min="10" max="36" step="0.5"></div>
+          </div></div>
+          <div class="letterhead-subsection"><h4>已有版头</h4><p class="letterhead-note">机关与文号全部留空时，开启后自动读取并重建源文档版头；填写任一项后必须完整填写。</p></div>
+          <div class="letterhead-subsection letterhead-preview-wrap"><div><h4>A4 首页预览</h4><p class="letterhead-note">预览仅使用当前配置，不读取上传文件正文。</p></div><div class="letterhead-preview" id="letterheadPreview"><div class="preview-mark" id="previewLetterheadMark"></div><div class="preview-meta" id="previewLetterheadMeta"><div class="preview-number" id="previewDocumentNumber"></div><div class="preview-signers" id="previewSigners"></div></div><div class="preview-separator" id="previewLetterheadSeparator"></div><div class="preview-title">公文标题</div></div></div>
+        </div>
+        </div>
+        <div class="official-style-section-host" data-style-section="settingFrontMatter"></div>
+      </section>
+      <section class="settings-block official-editor-section" id="settingTitles" data-official-section hidden>
+        <div class="official-style-section-host" id="styleHostSettingTitles" data-style-section="settingTitles"></div>
+      </section>
+      <section class="settings-block official-editor-section" id="settingSpecial" data-official-section hidden>
+        <div class="official-style-section-host" data-style-section="settingSpecial"></div>
+      </section>
+      <section class="settings-block official-editor-section" id="settingAttachments" data-official-section hidden>
+        <div class="official-style-section-host" data-style-section="settingAttachments"></div>
+      </section>
+      <section class="settings-block official-editor-section" id="settingSignatures" data-official-section hidden>
+        <div class="field"><label for="signatureBlockMode">落款方式</label><select id="signatureBlockMode"><option value="with_seal">有印章</option><option value="without_seal">无印章</option><option value="preserve">不自动调整</option></select></div>
+        <div class="official-style-section-host" data-style-section="settingSignatures"></div>
+      </section>
+<section class="settings-block official-editor-section" id="settingFeatures" data-official-section hidden>
+        <div class="official-setting-group">
+          <div class="official-setting-group-head"><div><h4>排版功能</h4></div></div>
+          <div class="switch-grid full">
+            <label class="switch-card"><span><strong>标点修复</strong><small>修复中英文标点和空格</small></span><span class="switch"><input type="checkbox" id="punctuationEnabled" checked><span></span></span></label>
+            <label class="switch-card"><span><strong>页码处理</strong><small>统一页码样式和位置</small></span><span class="switch"><input type="checkbox" id="pageNumberEnabled" checked><span></span></span></label>
+            <label class="switch-card"><span><strong>键值行跟随正文</strong><small>联系人、责任单位等使用正文的字体和段落设置</small></span><span class="switch"><input type="checkbox" id="keyValueFollowBody"><span></span></span></label>
+            <label class="switch-card"><span><strong>特殊加粗</strong><small>控制“一是、二要、比如”等序数引导句加粗</small></span><span class="switch"><input type="checkbox" id="specialBold" checked><span></span></span></label>
+            <label class="switch-card"><span><strong>安全标点</strong><small>保护链接、邮箱、版本号等片段</small></span><span class="switch"><input type="checkbox" id="punctuationSafeEnabled" checked><span></span></span></label>
+            <label class="switch-card"><span><strong>序号规范</strong><small>修正常见人工序号格式</small></span><span class="switch"><input type="checkbox" id="numberingEnabled" checked><span></span></span></label>
+            <label class="switch-card"><span><strong>中文标点换行禁则</strong><small>控制行首禁则和行末标点溢出，不转换文字；可能影响分页</small></span><span class="switch"><input type="checkbox" id="chineseLineBreakEnabled"><span></span></span></label>
+          </div>
+          <div class="official-setting-group-head"><div><h4>表格格式（可选）</h4><p>默认保持原表格；启用后仅调整选定的格式属性，不改写单元格文字。</p></div></div>
+          <div class="switch-grid full">
+            <label class="switch-card"><span><strong>启用表格格式</strong><small>仅本次排版应用以下可选设置</small></span><span class="switch"><input type="checkbox" id="tableFormatEnabled"><span></span></span></label>
+            <label class="switch-card"><span><strong>表格内容智能对齐</strong><small>数值右对齐、短文本居中；复杂表格建议关闭</small></span><span class="switch"><input type="checkbox" id="tableSmartAlignment"><span></span></span></label>
+            <label class="switch-card"><span><strong>表头跨页重复</strong><small>将首行标记为重复表头</small></span><span class="switch"><input type="checkbox" id="tableHeaderRepeat"><span></span></span></label>
+            <label class="switch-card"><span><strong>表头加粗</strong><small>仅设置第一行文字加粗</small></span><span class="switch"><input type="checkbox" id="tableHeaderBold"><span></span></span></label>
+          </div>
+          <div class="table-dimensions-grid">
+            <div class="field"><label for="tableWidthPct">表格宽度</label><select id="tableWidthPct"><option value="">保留原宽度</option><option value="100">版心 100%</option><option value="90">版心 90%</option><option value="80">版心 80%</option></select></div>
+            <div class="field"><label for="tableCellMarginCm">单元格内边距</label><select id="tableCellMarginCm"><option value="">保留原边距</option><option value="0.05">0.05 cm</option><option value="0.1">0.1 cm</option><option value="0.2">0.2 cm</option></select></div>
+          </div>
+        </div>
+      </section>
+    </div>
+  </section>
+</div>
+<div id="officialHostLifecycle" hidden></div>
+<div class="settings-foot official-editor-footer">
+  <button class="btn btn-ghost" type="button" data-action="reset">恢复默认</button>
+  <div class="official-editor-actions"><button class="btn btn-secondary" type="button" data-action="cancel">取消</button><button class="btn btn-primary" type="button" data-action="save">保存设置</button></div>
+</div>
+<!-- DOCXTOOL_EMBED_OFFICIAL_SETTINGS_END -->
+    </div>
+  </div>
+</div>
+<dialog id="templateDeleteDialog" class="template-delete-dialog" aria-labelledby="templateDeleteTitle">
+  <h2 id="templateDeleteTitle">删除“<span id="templateDeleteName"></span>”？</h2>
+  <form method="dialog" class="template-delete-actions">
+    <button type="submit" value="cancel" class="btn btn-secondary" autofocus>取消</button>
+    <button type="submit" value="delete" class="btn template-delete-confirm">确定</button>
+  </form>
+</dialog>
+<!-- DOCXTOOL_EMBED_FORMAT_TYPES_START -->
+<script id="formatTypesData" type="application/json">{
+  "schema_version": 1,
+  "types": [
+    {
+      "id": "official",
+      "name": "公文排版",
+      "description": "适用于政府公文、单位文件等规范化排版。",
+      "action": "进入排版",
+      "tag": "正式文件",
+      "icon": "公",
+      "processing_label": "公文格式",
+      "upload_label": "公文排版规则",
+      "preset_id": "official_document"
+    },
+    {
+      "id": "paper",
+      "name": "论文排版",
+      "description": "适用于毕业论文、学术文档等格式规范化处理。",
+      "action": "进入排版",
+      "tag": "学术文档",
+      "icon": "论",
+      "processing_label": "论文格式",
+      "upload_label": "论文排版规则",
+      "preset_id": ""
+    }
+  ]
+}</script>
+<!-- DOCXTOOL_EMBED_FORMAT_TYPES_END -->
+<script src="/assets/site.js?v=8da713da0c9d3202" defer></script>
+<script src="/assets/template-store.js?v=8da713da0c9d3202" defer></script>
+<script src="/assets/format-vue.js?v=8da713da0c9d3202" defer></script>
+<script src="/assets/format.js?v=8da713da0c9d3202" defer></script>
+</body>
+</html>

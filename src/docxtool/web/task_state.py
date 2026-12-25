@@ -3,29 +3,38 @@
 from __future__ import annotations
 
 import json
+import logging
 from collections import Counter
 from typing import Any, Callable, Mapping, MutableMapping
 
+from docxtool.document.diagnostics import log_event
 
-SENSITIVE_PUBLIC_TASK_KEYS = (
-    "output",
-    "output_path",
-    "output_dir",
-    "download_name",
-    "error",
-    "error_message",
-    "internal_error_detail",
-    "log_path",
-    "client_ip",
-    "ip",
-    "ua",
-)
+
+_LOGGER = logging.getLogger("docx_tool.web.task_state")
+
+
+# Explicit, versioned public data contract: database and memory fields are
+# never implicitly exposed. Review each addition as an API/privacy decision.
+PUBLIC_TASK_V1_KEYS = frozenset((
+    "status", "phase", "time", "queued_at", "started_at", "finished_at",
+    "done_at", "duration", "duration_ms", "paragraphs", "headings",
+    "doc_type", "format_mode", "uses_format_config", "compatibility_warnings",
+    "error_code", "message", "queue_ahead",
+    "queue_position",
+))
+PUBLIC_TASK_V2_KEYS = frozenset((
+    "status", "phase", "time", "queued_at", "started_at", "finished_at",
+    "done_at", "duration", "duration_ms", "paragraphs", "headings",
+    "doc_type", "format_mode", "compatibility_warnings", "error_code",
+    "message", "queue_ahead", "queue_position",
+))
 
 
 def active_count(tasks: Mapping[str, Mapping[str, Any]], tasks_lock) -> int:
     """传入任务映射和任务锁，返回当前处于 processing 状态的任务数量。"""
     with tasks_lock:
-        return sum(1 for task in tasks.values() if task.get("status") == "processing")
+        return sum(1 for task in tasks.values() if task.get("status") == "processing"
+                   and not task.get("persistence_pending"))
 
 
 def queued_count(task_queue: Mapping[str, Any], queue_cond) -> int:
@@ -62,6 +71,7 @@ def public_task_state(
     task_queue: Mapping[str, Any],
     queue_cond,
     load_task: Callable[[str, str], Mapping[str, Any] | None],
+    version: int = 1,
 ) -> dict:
     """传入任务 ID、所有者、内存任务和数据库加载器，返回脱敏后的公开任务状态。"""
     with tasks_lock:
@@ -73,21 +83,28 @@ def public_task_state(
         if not loaded:
             return {}
         task = dict(loaded)
-    for key in SENSITIVE_PUBLIC_TASK_KEYS:
-        task.pop(key, None)
-    status = task.get("status", "")
+    persistence_pending = task.get("persistence_pending") is True
+    allowed = PUBLIC_TASK_V2_KEYS if version == 2 else PUBLIC_TASK_V1_KEYS
+    task = {key: value for key, value in task.items() if key in allowed}
+    status = str(task.get("status", "") or "")
+    stored_phase = str(task.get("phase", "") or "").strip().lower()
     if status == "queued":
         task.update(task_queue_info(task_id, task_queue, queue_cond))
+        task["phase"] = "queued"
     elif status == "processing":
-        task.update({"queue_position": 0, "queue_ahead": 0, "message": "正在排版"})
+        task.update({"queue_position": 0, "queue_ahead": 0,
+                     "message": "排版文件已生成，正在确认结果" if persistence_pending else "正在排版"})
+        task["phase"] = stored_phase if stored_phase in {"processing", "exporting"} else "processing"
     elif status == "done":
-        task.update({"queue_position": 0, "queue_ahead": 0, "message": "排版完成"})
+        task.update({"queue_position": 0, "queue_ahead": 0, "message": "排版完成", "phase": "completed"})
     elif status in ("error", "timeout", "failed"):
-        task.update({"queue_position": 0, "queue_ahead": 0, "message": "排版失败"})
+        task.update({"queue_position": 0, "queue_ahead": 0, "message": "排版失败", "phase": "failed"})
     elif status == "interrupted":
-        task.update({"queue_position": 0, "queue_ahead": 0, "message": "任务已中断"})
+        task.update({"queue_position": 0, "queue_ahead": 0, "message": "任务已中断", "phase": "failed"})
     elif status == "expired":
-        task.update({"queue_position": 0, "queue_ahead": 0, "message": "任务已过期"})
+        task.update({"queue_position": 0, "queue_ahead": 0, "message": "任务已过期", "phase": "failed"})
+    else:
+        task["phase"] = stored_phase or "unknown"
     return task
 
 
@@ -158,5 +175,15 @@ def task_processing_options(format_config: Mapping[str, Any] | None = None, requ
         }
     try:
         return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    except Exception:
+    except Exception as exc:
+        log_event(
+            _LOGGER,
+            logging.ERROR,
+            "web.task.options.serialize.failed",
+            "任务处理元数据序列化失败，未保存可选元数据",
+            module="web",
+            component="task_state",
+            fields={"stage": "task_processing_options_serialize"},
+            error=exc,
+        )
         return ""

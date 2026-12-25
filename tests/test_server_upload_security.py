@@ -60,6 +60,16 @@ class UploadSecurityTest(unittest.TestCase):
     def test_validate_docx_upload_accepts_minimal_valid_archive(self):
         validate_docx_upload(_valid_docx_bytes(), **_validation_limits())
 
+    def test_validate_docx_upload_rejects_encrypted_zip_as_invalid_docx(self):
+        archive = bytearray(_valid_docx_bytes())
+        # Mark a minimal local test ZIP member as requiring encryption.
+        archive[6] |= 1
+        archive[archive.index(b"PK\x01\x02") + 8] |= 1
+        with self.assertRaises(DocxValidationError) as ctx:
+            validate_docx_upload(bytes(archive), **_validation_limits())
+        self.assertEqual(ctx.exception.code, "INVALID_DOCX")
+        self.assertEqual(ctx.exception.status, 400)
+
     def test_validate_docx_upload_accepts_minimal_valid_archive_path(self):
         archive = _valid_docx_bytes()
         with tempfile.NamedTemporaryFile(suffix=".docx", delete=False) as tmp:

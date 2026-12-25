@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from importlib.util import find_spec
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,6 @@ from docxtool.sdk import (
     recognize_docx,
     validate_recognition_plan,
 )
-from docxtool.sdk.cli import main as sdk_main, recognize_main
 
 
 def _source_document(path: Path) -> None:
@@ -177,28 +177,21 @@ def test_sdk_locates_front_role_and_date_split_from_one_physical_paragraph(tmp_p
         assert selected == block.raw_fragment_text
 
 
-def test_sdk_cli_writes_json_plan(tmp_path: Path) -> None:
+def test_recognition_is_a_read_only_module(tmp_path: Path) -> None:
     source = tmp_path / "source.docx"
-    output = tmp_path / "plan.json"
     _source_document(source)
+    original = source.read_bytes()
 
-    assert sdk_main([str(source), "--output", str(output)]) == 0
-    payload = json.loads(output.read_text(encoding="utf-8"))
-    assert payload["ok"] is True
-    assert payload["data"]["schema_version"] == "recognition-plan-v1"
-    assert payload["data"]["blocks"]
+    plan = recognize_docx(source)
+    assert plan.blocks and validate_recognition_plan(plan).valid
+    assert source.read_bytes() == original
+    assert list(tmp_path.iterdir()) == [source]
 
 
-def test_sdk_legacy_entry_point_writes_json_plan(tmp_path: Path) -> None:
-    source = tmp_path / "source.docx"
-    output = tmp_path / "legacy-plan.json"
-    _source_document(source)
-
-    assert recognize_main([str(source), "--output", str(output)]) == 0
-    payload = json.loads(output.read_text(encoding="utf-8"))
-    assert payload["ok"] is True
-    assert payload["data"]["schema_version"] == "recognition-plan-v1"
-    assert payload["data"]["blocks"]
+def test_sdk_has_no_standalone_command() -> None:
+    project = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    assert "docxtool-recognize" not in project and "docxtool-sdk" not in project
+    assert find_spec("docxtool.sdk.cli") is None
 
 
 def test_sdk_rejects_invalid_input_and_modes(tmp_path: Path) -> None:

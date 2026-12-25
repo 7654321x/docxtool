@@ -26,11 +26,11 @@ jobs:
           python -m pip install --require-hashes -r requirements-dev.lock
           python -m pip install --no-deps -e .
 
-      - name: Run tests
-        run: python -m pytest
+      - name: Run Full Python suite (deployment parity has a separate gate)
+        run: python scripts/run_test_suites.py --suite full
 
       - name: Run ruff
-        run: python -m ruff check src tests scripts apps/reader apps/wps
+        run: python -m ruff check src tests scripts
 
       - name: Verify package build
         run: python -m build
@@ -43,26 +43,43 @@ jobs:
           "$RUNNER_TEMP/docxtool-wheel-smoke/bin/python" -m pip install "$WHEEL"
           cd "$RUNNER_TEMP"
           "$RUNNER_TEMP/docxtool-wheel-smoke/bin/python" - <<'PY'
-          import json
-          import subprocess
-          import sys
+          import os
+          from importlib.metadata import distribution
+          from importlib.util import find_spec
           from pathlib import Path
+          from tempfile import TemporaryDirectory
 
           from docx import Document
 
+          from apps.paper.templates import list_templates
+          from apps.reader import ReaderService
+          from docxtool.application import official_document
+          from docxtool.document import official_service
           from docxtool.sdk import (
               bind_recognition_plan,
               get_json_schema,
+              get_sdk_manifest,
               host_snapshot_from_dict,
               recognize_docx,
               recognition_plan_from_dict,
               summarize_host_snapshot,
+              validate_host_snapshot_summary,
               validate_recognition_binding,
               validate_recognition_plan,
+              validate_sdk_manifest,
+              validate_validation_report,
           )
 
           work = Path.cwd() / "docxtool-wheel-smoke-data"
           work.mkdir(exist_ok=True)
+          assert official_document is official_service
+          assert {"xizheng", "science_general"} <= {t["template_id"] for t in list_templates()}
+          assert find_spec("apps.wps") is None
+          with TemporaryDirectory(dir=work) as home:
+              os.environ["DOCXTOOL_HOME"] = home
+              reader = ReaderService()
+              book = reader.import_bytes(b"reader smoke", "sample.txt").book
+              assert reader.get_content(book.id, 0, limit=6).text == "reader"
           source = work / "source.docx"
           document = Document()
           document.add_paragraph("普通正文内容")
@@ -105,33 +122,14 @@ jobs:
           assert validate_recognition_binding(binding).valid
           summary = summarize_host_snapshot(host_snapshot_from_dict(snapshot)).to_dict()
           assert summary["summary_type"] == "host-snapshot-summary-v1"
-          snapshot_path = work / "snapshot.json"
-          summary_path = work / "summary.json"
-          report_path = work / "report.json"
-          snapshot_path.write_text(json.dumps(snapshot, ensure_ascii=False), encoding="utf-8")
-          subprocess.run([sys.executable, "-m", "docxtool.sdk.cli", "manifest"], check=True)
-          subprocess.run([
-              sys.executable,
-              "-m",
-              "docxtool.sdk.cli",
-              "summarize-snapshot",
-              "--snapshot",
-              str(snapshot_path),
-              "--output",
-              str(summary_path),
-          ], check=True)
-          subprocess.run([
-              sys.executable,
-              "-m",
-              "docxtool.sdk.cli",
-              "validate",
-              "--kind",
-              "host-snapshot-summary",
-              "--input",
-              str(summary_path),
-              "--output",
-              str(report_path),
-          ], check=True)
+          assert validate_sdk_manifest(get_sdk_manifest().to_dict()).valid
+          report = validate_host_snapshot_summary(summary)
+          assert report.valid and validate_validation_report(report.to_dict()).valid
+          assert find_spec("docxtool.sdk.cli") is None
+          assert not any(
+              ep.group == "console_scripts" and ep.value.startswith("docxtool.sdk")
+              for ep in distribution("docxtool").entry_points
+          )
           PY
 
   node-tests:
@@ -142,15 +140,15 @@ jobs:
 
       - name: Check WPS JavaScript syntax
         run: |
-          node --check apps/wps/main.js
-          node --check apps/wps/js/bootstrap-log.js
-          node --check apps/wps/js/bootstrap-complete.js
-          node --check apps/wps/js/ribbon.js
-          node --check apps/wps/host-runtime.js
-          node --check apps/wps/taskpane.js
+          node --check src/apps/wps/main.js
+          node --check src/apps/wps/js/bootstrap-log.js
+          node --check src/apps/wps/js/bootstrap-complete.js
+          node --check src/apps/wps/js/ribbon.js
+          node --check src/apps/wps/host-runtime.js
+          node --check src/apps/wps/taskpane.js
 
       - name: Run WPS Node regression tests
-        run: node --test apps/wps/tests/run-node-tests.mjs
+        run: node --test tests/wps/run-node-tests.mjs
 
       - name: Validate WPS static configuration
         run: |
@@ -159,27 +157,25 @@ jobs:
           import xml.etree.ElementTree as ET
           from pathlib import Path
 
-          root = Path("apps/wps")
+          root = Path("src/apps/wps")
           ET.parse(root / "manifest.xml")
           ET.parse(root / "ribbon.xml")
           json.loads((root / "package.json").read_text(encoding="utf-8"))
           json.loads((root / "package-lock.json").read_text(encoding="utf-8"))
           PY
 
-      - name: Run worker routing tests
-        run: node --test tests/worker-routing.test.mjs
-
-      - name: Run frontend format configuration tests
-        run: node --test tests/frontend-format-config.test.mjs
-
-  ubuntu-deployment-package:
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Check managed-session deployment scripts
-        run: bash -n docxtool/setup.sh docxtool/start.sh
+      - name: Run frontend Node regression tests
+        run: |
+          node --test \
+            tests/changelog-page.test.mjs \
+            tests/frontend-background-sync.test.mjs \
+            tests/frontend-conflict-resolution.test.mjs \
+            tests/frontend-format-config.test.mjs \
+            tests/frontend-paper-format-settings.test.mjs \
+            tests/lazy-resource-loader.test.mjs \
+            tests/preset-csrf-session.test.mjs \
+            tests/template-store.test.mjs \
+            tests/worker-routing.test.mjs
 
   windows-wps-release:
     runs-on: windows-latest
@@ -198,12 +194,12 @@ jobs:
           python -m venv .venv
           .\.venv\Scripts\python.exe -m pip install --upgrade pip
           .\.venv\Scripts\python.exe -m pip install --require-hashes -r requirements-dev.lock
-          .\.venv\Scripts\python.exe -m pip install -r apps/wps/requirements-build.txt
+          .\.venv\Scripts\python.exe -m pip install --require-hashes -r src/apps/wps/requirements-build.lock
 
       - name: Run Windows WPS release gate
         shell: pwsh
-        run: pwsh -NoProfile -File .\apps\wps\scripts\verify.ps1
+        run: pwsh -NoProfile -File .\src\apps\wps\scripts\verify.ps1
 
       - name: Build and verify packaged WPS executable
         shell: pwsh
-        run: pwsh -NoProfile -File .\apps\wps\scripts\build-exe.ps1 -PublicApiBaseUrl "https://acceptance.invalid" -SkipInstall
+        run: pwsh -NoProfile -File .\src\apps\wps\scripts\build-exe.ps1 -PublicApiBaseUrl "https://acceptance.invalid" -SkipInstall

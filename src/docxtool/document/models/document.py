@@ -40,6 +40,10 @@ class DocumentData:
     tables: list = field(default_factory=list)
     body_blocks: list = field(default_factory=list)
     filepath: str = ""
+    # Already-open validated OPC source: export never reopens the raw
+    # damaged input to recover note relationships.
+    source_document: object = None
+    preflight_actions: tuple[str, ...] = ()
     has_cover: bool = False
     doc_mode: str = ""
     body_sectPr: object = None

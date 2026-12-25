@@ -16,6 +16,7 @@ def main(argv: list[str] | None = None) -> None:
 
     from docxtool.env import load_dotenv_file
 
+    load_dotenv_file(Path(__file__).resolve().parents[1] / ".env")
     load_dotenv_file(Path.cwd() / ".env")
 
     from docxtool.web.app import main as web_main

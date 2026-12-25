@@ -120,15 +120,6 @@ def _coerce_snapshot(value: HostSnapshot | Mapping[str, Any]) -> HostSnapshot:
     return host_snapshot_from_dict(value)
 
 
-def _coerce_plan(value: RecognitionPlan | Mapping[str, Any]) -> RecognitionPlan:
-    if isinstance(value, RecognitionPlan):
-        _raise_plan_report(validate_recognition_plan(value))
-        return value
-    if isinstance(value, Mapping):
-        return recognition_plan_from_dict(value)
-    raise BindingError("plan 必须为 RecognitionPlan 或 JSON 对象")
-
-
 def _validate_snapshot_contract(snapshot: HostSnapshot) -> None:
     if snapshot.text_contract_version != SDK_HOST_TEXT_CONTRACT_VERSION:
         raise UnsupportedContractError(

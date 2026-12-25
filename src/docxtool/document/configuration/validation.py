@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import logging
+
+from docxtool.document.diagnostics.logging import log_event, logger
 from docxtool.document.errors import ConfigValidationError
 from docxtool.paths import default_format_config_path
+from .processing import DEFAULT_PROCESSING_STRATEGY, normalize_processing_strategy
 from .models import (
     PageSettings,
     StyleRule,
@@ -125,9 +129,30 @@ def load_default_format_config() -> dict:
     try:
         with open(str(path), "r", encoding="utf-8") as f:
             data = _json.load(f)
-    except (OSError, ValueError):
+    except (OSError, ValueError) as exc:
+        log_event(
+            logger,
+            logging.WARNING,
+            "document.config.default_load.failed",
+            "随包默认格式配置读取失败，使用空默认配置",
+            module="document",
+            component="configuration",
+            fields={"stage": "default_format_config_load"},
+            error=exc,
+        )
         return {}
-    return data if isinstance(data, dict) else {}
+    if not isinstance(data, dict):
+        log_event(
+            logger,
+            logging.WARNING,
+            "document.config.default_load.invalid_shape",
+            "随包默认格式配置结构无效，使用空默认配置",
+            module="document",
+            component="configuration",
+            fields={"stage": "default_format_config_shape"},
+        )
+        return {}
+    return data
 
 
 def default_feature_options() -> dict:
@@ -139,6 +164,7 @@ def default_feature_options() -> dict:
         key: parsed[key]
         for key in (
             "punctuation",
+            "chinese_line_break",
             "classification",
             "numbering",
             "page_number",
@@ -147,6 +173,22 @@ def default_feature_options() -> dict:
             "cleanup",
         )
     }
+
+
+def configured_processing_strategy(config_dict: dict) -> str | None:
+    """Read aliases in the same priority order for uploads and the renderer.
+
+    Missing is deliberately distinct from smart: an explicit request header
+    may select strict mode when the profile has no processing preference.
+    """
+    processing = _dict_field(config_dict, "processing")
+    raw = (
+        processing.get("strategy")
+        or processing.get("mode")
+        or config_dict.get("processing_mode")
+        or config_dict.get("mode")
+    )
+    return normalize_processing_strategy(raw) if raw else None
 
 
 def _parse_core_feature_options(config_dict: dict, *, explicit_canonical: bool = True) -> dict:
@@ -161,12 +203,8 @@ def _parse_core_feature_options(config_dict: dict, *, explicit_canonical: bool =
     page_number = _dict_field(config_dict, "page_number")
     signature_block = _dict_field(config_dict, "signature_block")
     table_format = _dict_field(config_dict, "table_format")
-    if _safe_bool(table_format.get("enabled", False), False):
-        raise ConfigValidationError(
-            "table_format.enabled", "当前版本暂不支持表格格式化"
-        )
+    chinese_line_break = _dict_field(config_dict, "chinese_line_break")
     cleanup = _dict_field(config_dict, "cleanup")
-    processing = _dict_field(config_dict, "processing")
     raw_features = config_dict.get("features", {})
     legacy_page_number_enabled = None
     if isinstance(raw_features, dict) and "page_number_enabled" in raw_features:
@@ -180,28 +218,12 @@ def _parse_core_feature_options(config_dict: dict, *, explicit_canonical: bool =
         page_number_enabled = legacy_page_number_enabled
     else:
         page_number_enabled = True
-    raw_processing_mode = (
-        processing.get("strategy")
-        or processing.get("mode")
-        or config_dict.get("processing_mode")
-        or config_dict.get("mode")
-        or "smart"
-    )
-    if not isinstance(raw_processing_mode, str):
-        raise ConfigValidationError("processing.mode", "必须是字符串")
-    processing_mode = raw_processing_mode.strip().lower()
-    processing_strategy = {
-        "smart": "structural",
-        "structural": "structural",
-        "strict": "strict",
-        "normalize": "normalize",
-    }.get(processing_mode)
-    if processing_strategy is None:
-        raise ConfigValidationError(
-            "processing.mode",
-            "仅支持 smart、strict、normalize 或 structural",
-        )
+    processing_strategy = configured_processing_strategy(config_dict) or DEFAULT_PROCESSING_STRATEGY
     return {
+        "key_value_follow_body": _bool_field(
+            raw_features if isinstance(raw_features, dict) else {},
+            "key_value_follow_body", "features.key_value_follow_body", False,
+        ),
         "processing": {
             "strategy": processing_strategy,
         },
@@ -220,7 +242,7 @@ def _parse_core_feature_options(config_dict: dict, *, explicit_canonical: bool =
             ),
         },
         "numbering": {
-            "enabled": _safe_bool(numbering.get("enabled", False), False),
+            "enabled": _safe_bool(numbering.get("enabled", True), True),
             "mode": _safe_mode("numbering.mode", numbering.get("mode", "safe"), {"off", "safe"}, "safe"),
         },
         "page_number": {
@@ -271,9 +293,21 @@ def _parse_core_feature_options(config_dict: dict, *, explicit_canonical: bool =
                 "preserve",
             ),
         },
+        "chinese_line_break": {
+            "enabled": _bool_field(chinese_line_break, "enabled", "chinese_line_break.enabled", False),
+            "scope": _scope_options("chinese_line_break.scope", chinese_line_break.get("scope", {})),
+        },
         "table_format": {
-            "enabled": _safe_bool(table_format.get("enabled", False), False),
-            "smart_alignment": _safe_bool(table_format.get("smart_alignment", False), False),
+            "enabled": _bool_field(table_format, "enabled", "table_format.enabled", False),
+            "smart_alignment": _bool_field(table_format, "smart_alignment", "table_format.smart_alignment", False),
+            "header_repeat": _bool_field(table_format, "header_repeat", "table_format.header_repeat", False),
+            "header_bold": _bool_field(table_format, "header_bold", "table_format.header_bold", False),
+            "cell_margin_cm": None if table_format.get("cell_margin_cm") in (None, "") else finite_float(
+                "table_format.cell_margin_cm", table_format["cell_margin_cm"], 0, 1
+            ),
+            "width_pct": None if table_format.get("width_pct") in (None, "") else finite_float(
+                "table_format.width_pct", table_format["width_pct"], 10, 100
+            ),
         },
         "cleanup": {
             "enabled": _safe_bool(cleanup.get("enabled", False), False),
@@ -314,4 +348,7 @@ def load_rules_and_settings(config_dict: dict = None):
         from docxtool.document.letterhead_config import normalize_letterhead_config
 
         features["letterhead"] = normalize_letterhead_config(default_config.get("letterhead"))
+    # A:B and responsibility lines share the body rule. Bind the per-request
+    # preference here, without sending it through recognition or changing roles.
+    rules[5].key_value_follow_body = features["key_value_follow_body"]
     return rules, settings, features

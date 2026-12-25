@@ -509,7 +509,7 @@ class ProcessingFlagsTest(unittest.TestCase):
             self.assertEqual(
                 headings,
                 [
-                    ("DCT-Heading1", "一、阶段工作安排"),
+                    ("DCT-Heading1", "•阶段工作安排"),
                     ("DCT-Heading2", "（一）第一项工作"),
                 ],
             )

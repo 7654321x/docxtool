@@ -11,7 +11,9 @@ from docx.enum.text import WD_ALIGN_PARAGRAPH
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
+from docxtool.document.diagnostics.logging import logger
 from docxtool.document.errors import ExportError
+from docxtool.document.normalization.dates import normalize_sign_date
 
 
 _SIGNATURE_STYLE_ID = "DCT-Signature"
@@ -20,7 +22,7 @@ _COMPLEX_TAGS = ("w:drawing", "w:pict", "w:object")
 _MULTI_AGENCY_SPACING_RE = re.compile(r"\s{2,}")
 
 
-def apply_signature_block(document, options: Mapping[str, Any] | None = None) -> int:
+def apply_signature_block(document, options: Mapping[str, Any] | None = None, *, profile_rules=None) -> int:
     """Apply the selected layout to reliable single-agency signature pairs."""
 
     mode = str((options or {}).get("mode", "preserve")).strip().lower()
@@ -36,7 +38,20 @@ def apply_signature_block(document, options: Mapping[str, Any] | None = None) ->
         signature_paragraph = _reliable_signature_before(date_paragraph)
         if signature_paragraph is None:
             continue
-        if mode == "with_seal":
+        if profile_rules is not None:
+            # Both rows have already been formatted from the active profile.
+            # Only the automatic seal offset remains; do not rewrite the date
+            # or clear the user's alignment, first line and left indent.
+            org, date = profile_rules[22], profile_rules[23]
+            automatic = (mode == "with_seal" and not org.right_indent_explicit
+                         and org.alignment in {"右对齐", "right"} and date.alignment in {"右对齐", "right"})
+            logger.debug("[落款] 模式=%s 自动对中=%s 署名右缩进已设置=%s 日期右缩进=%s",
+                         mode, automatic, org.right_indent_explicit, date.right_indent)
+            if not automatic:
+                continue
+            right = _seal_offset(signature_paragraph, date_paragraph, date.right_indent)
+            _set_right_indent(signature_paragraph, right, keep_layout=True, size_pt=org.font_size_pt)
+        elif mode == "with_seal":
             _apply_with_seal(signature_paragraph, date_paragraph)
         else:
             _apply_without_seal(signature_paragraph, date_paragraph)
@@ -103,9 +118,22 @@ def _is_ignorable_tail_gap(item: Any) -> bool:
     )
 
 
+def _adjacent_content(element, *, forward=False):
+    """Look across layout blanks only, never across controls or section breaks."""
+    while True:
+        element = element.getnext() if forward else element.getprevious()
+        if element is None or element.tag != qn("w:p"):
+            return element
+        if (element.xpath("./w:pPr/w:sectPr | ./w:pPr/w:pageBreakBefore | ./w:pPr/w:numPr")
+                or any(c.tag not in (qn("w:pPr"), qn("w:r")) for c in element)
+                or any(c.tag != qn("w:rPr") and (c.tag != qn("w:t") or c.text)
+                       for r in element.findall(qn("w:r")) for c in r)):
+            return element
+
+
 def _reliable_signature_before(date_paragraph):
     date_element = date_paragraph._p
-    signature_element = date_element.getprevious()
+    signature_element = _adjacent_content(date_element)
     if signature_element is None or signature_element.tag != qn("w:p"):
         return None
     if _element_style_id(signature_element) != _SIGNATURE_STYLE_ID:
@@ -113,11 +141,11 @@ def _reliable_signature_before(date_paragraph):
     if date_element.getparent() is not signature_element.getparent():
         return None
 
-    previous = signature_element.getprevious()
+    previous = _adjacent_content(signature_element)
     if previous is not None and previous.tag == qn("w:p"):
         if _element_style_id(previous) == _SIGNATURE_STYLE_ID:
             return None
-    following = date_element.getnext()
+    following = _adjacent_content(date_element, forward=True)
     if following is not None and following.tag == qn("w:p"):
         if _element_style_id(following) == _DATE_STYLE_ID:
             return None
@@ -158,16 +186,16 @@ def _apply_without_seal(signature_paragraph, date_paragraph) -> None:
     _set_right_indent(date_paragraph, 4.0)
 
 
-def _apply_with_seal(signature_paragraph, date_paragraph) -> None:
+def _seal_offset(signature_paragraph, date_paragraph, date_right_indent: float) -> float:
     signature_width = _display_width(signature_paragraph.text)
-    date_width = _display_width(date_paragraph.text)
-    date_right_indent = 4.0
-    signature_right_indent = max(
-        0.0,
-        date_right_indent + (date_width - signature_width) / 2,
-    )
-    _set_right_indent(signature_paragraph, signature_right_indent)
-    _set_right_indent(date_paragraph, date_right_indent)
+    # Use the same reference width without rewriting an in-place Chinese date.
+    date_width = _display_width(normalize_sign_date(date_paragraph.text))
+    return max(0.0, date_right_indent + (date_width - signature_width) / 2)
+
+
+def _apply_with_seal(signature_paragraph, date_paragraph) -> None:
+    _set_right_indent(signature_paragraph, _seal_offset(signature_paragraph, date_paragraph, 4.0))
+    _set_right_indent(date_paragraph, 4.0)
 
 
 def _display_width(text: str) -> float:
@@ -179,24 +207,18 @@ def _display_width(text: str) -> float:
     return width
 
 
-def _set_right_indent(paragraph, characters: float) -> None:
-    paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
+def _set_right_indent(paragraph, characters: float, *, keep_layout=False, size_pt=16.0) -> None:
+    if not keep_layout:
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.RIGHT
     properties = paragraph._element.get_or_add_pPr()
     indent = properties.find(qn("w:ind"))
     if indent is None:
         indent = OxmlElement("w:ind")
         properties.append(indent)
-    for name in (
-        "w:left",
-        "w:leftChars",
-        "w:right",
-        "w:rightChars",
-        "w:firstLine",
-        "w:firstLineChars",
-        "w:hanging",
-        "w:hangingChars",
-    ):
-        indent.attrib.pop(qn(name), None)
+    if not keep_layout:
+        for name in ("w:left", "w:leftChars", "w:right", "w:rightChars",
+                     "w:firstLine", "w:firstLineChars", "w:hanging", "w:hangingChars"):
+            indent.attrib.pop(qn(name), None)
     hundredths = max(0, round(characters * 100))
     indent.set(qn("w:rightChars"), str(hundredths))
-    indent.set(qn("w:right"), str(round(characters * 16 * 20)))
+    indent.set(qn("w:right"), str(round(characters * size_pt * 20)))

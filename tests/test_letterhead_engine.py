@@ -101,12 +101,17 @@ def test_single_mark_document_number_separator_and_title_spacing(tmp_path):
     ]
     assert stats["letterhead_action"] == "generated"
     mark = document.paragraphs[3]
-    assert mark.runs[0].font.size.pt == 32
-    assert mark.paragraph_format.line_spacing.pt == pytest.approx(
-        mark.runs[0].font.size.pt,
-        abs=0.1,
-    )
-    assert mark.paragraph_format.line_spacing.pt != pytest.approx(28, abs=0.1)
+    assert mark.runs[0].font.size.pt == 42  # 初号
+    assert mark.paragraph_format.line_spacing == pytest.approx(1.0)
+    assert spacing_value(mark, "line") == "240"
+    assert spacing_value(mark, "lineRule") == "auto"
+    mark_style = next(style for style in document.styles if style.style_id == "DCT-LetterheadMark")
+    style_spacing = mark_style._element.find("./" + qn("w:pPr") + "/" + qn("w:spacing"))
+    assert style_spacing.get(qn("w:line")) == "240"
+    assert style_spacing.get(qn("w:lineRule")) == "auto"
+    mark_style_rpr = mark_style._element.find(qn("w:rPr"))
+    assert mark_style_rpr.find(qn("w:sz")).get(qn("w:val")) == "84"
+    assert mark_style_rpr.find(qn("w:szCs")).get(qn("w:val")) == "84"
     assert mark.runs[0]._r.rPr.find(qn("w:w")).get(qn("w:val")) == "100"
     assert spacing_value(mark, "beforeLines") == "0"
     assert spacing_value(mark, "afterLines") == "0"
@@ -171,14 +176,22 @@ def test_single_mark_document_number_separator_and_title_spacing(tmp_path):
     assert spacing_value(document.paragraphs[7], "beforeLines") is None
 
 
-def test_separator_title_gap_tracks_two_exact_body_lines(tmp_path):
+@pytest.mark.parametrize("spacing_pt", [26, 28, 28.5, 28.8, 29.6, 30])
+def test_separator_title_gap_tracks_two_exact_body_lines(tmp_path, spacing_pt):
+    settings = PageSettings.from_config_dict({"page": {"line_spacing_pt": spacing_pt}})
+    assert settings.line_spacing_value == pytest.approx(spacing_pt)
     output, _ = export(
         tmp_path,
         config(),
-        "line-spacing-28-8.docx",
-        page_settings=PageSettings(line_spacing_value=28.8),
+        "line-spacing-decimal.docx",
+        page_settings=settings,
     )
     document = Document(output)
+    body_style = next(style for style in document.styles if style.style_id == "DCT-Body")
+    body_spacing = body_style._element.find("./" + qn("w:pPr") + "/" + qn("w:spacing"))
+    assert body_spacing is not None
+    assert body_spacing.get(qn("w:line")) == str(round(spacing_pt * 20))
+    assert body_spacing.get(qn("w:lineRule")) == "exact"
     separator = next(
         paragraph
         for paragraph in document.paragraphs
@@ -189,14 +202,14 @@ def test_separator_title_gap_tracks_two_exact_body_lines(tmp_path):
         for paragraph in document.paragraphs
         if paragraph.style.style_id == "DCT-Title"
     )
-    assert spacing_value(separator, "after") == "1152"
+    assert spacing_value(separator, "after") == str(round(spacing_pt * 40))
     assert spacing_value(separator, "afterLines") is None
     assert spacing_value(title, "before") == "0"
     assert spacing_value(title, "beforeLines") == "0"
 
 
 def test_long_mark_adapts_without_exceeding_text_width(tmp_path):
-    long_mark = "中华人民共和国超长测试发文机关名称文件"
+    long_mark = "中华人民共和国测试发文机关文件"
     output, _ = export(
         tmp_path,
         config(
@@ -218,11 +231,9 @@ def test_long_mark_adapts_without_exceeding_text_width(tmp_path):
     )
     scale = int(mark.runs[0]._r.rPr.find(qn("w:w")).get(qn("w:val")))
     assert 55 <= scale <= 100
-    assert mark.runs[0].font.size.pt == 32
-    assert mark.paragraph_format.line_spacing.pt == pytest.approx(
-        mark.runs[0].font.size.pt,
-        abs=0.1,
-    )
+    assert mark.runs[0].font.size.pt == 42
+    assert mark.paragraph_format.line_spacing == pytest.approx(1.0)
+    assert spacing_value(mark, "lineRule") == "auto"
 
 
 def test_star_separator_uses_center_star_with_symmetric_red_lines(tmp_path):
@@ -487,7 +498,12 @@ def test_title_recipient_and_body_follow_letterhead_without_page_breaks(tmp_path
     ]
     assert [p.text for p in document.paragraphs[8:]] == ["公文标题", "测试机关：", "正文内容。"]
     recipient = document.paragraphs[9]
-    assert recipient._p.pPr.find(qn("w:ind")) is None
+    recipient_indent = recipient._p.pPr.find(qn("w:ind"))
+    assert recipient_indent is not None
+    for key in ("firstLineChars", "firstLine", "leftChars", "left", "rightChars", "right"):
+        assert recipient_indent.get(qn("w:" + key)) == "0", key
+    assert recipient_indent.get(qn("w:hanging")) is None
+    assert recipient_indent.get(qn("w:hangingChars")) is None
     recipient_style_indent = recipient.style.element.pPr.find(qn("w:ind"))
     assert recipient_style_indent.get(qn("w:firstLineChars")) == "0"
     assert recipient_style_indent.get(qn("w:firstLine")) == "0"

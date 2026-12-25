@@ -1,0 +1,35 @@
+.format-vue-shell{display:contents}
+.format-vue-loading{grid-column:1/3;min-height:420px;display:grid;place-items:center;padding:28px;color:var(--muted);font-size:14px;background:var(--surface)}
+.format-vue-file-input{position:absolute!important;width:1px!important;height:1px!important;overflow:hidden!important;clip:rect(0 0 0 0)!important;clip-path:inset(50%)!important;white-space:nowrap!important}
+.format-vue-primary-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));flex:0 0 auto;gap:12px;margin-top:16px}
+.format-vue-primary-actions .btn{width:100%;min-height:44px}
+.format-status-host{margin:0}
+.format-status-stack{display:grid;gap:16px}
+.format-status-card{padding:16px}
+.format-status-card .progress-area{margin:0;padding:0;border:0}
+.format-status-card .stepper{position:relative;display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:0;margin:0;padding:0}
+.format-status-card .stepper::before{content:"";position:absolute;top:16px;left:12.5%;right:12.5%;height:2px;background:var(--line)}
+.format-status-card .mini-step{position:relative;z-index:1;display:grid;grid-template-rows:32px auto;justify-items:center;align-content:start;gap:8px;min-width:0;color:var(--muted);font-size:12px;line-height:1.5;text-align:center}
+.format-status-card .mini-step i{display:grid;place-items:center;width:32px;height:32px;border:0;border-radius:50%;background:var(--bg-soft);color:var(--muted);font-size:12px;font-style:normal;box-shadow:0 0 0 4px var(--surface)}
+.format-status-card .mini-step span{min-height:3em;max-width:6em;padding-inline:2px;white-space:normal;overflow-wrap:anywhere;text-wrap:balance}
+.format-status-card .mini-step.active{color:var(--text);font-weight:700}
+.format-status-card .mini-step.active i{background:var(--primary);color:#fff}
+.format-status-card .mini-step.done i{background:var(--primary-bg);color:var(--primary)}
+.format-status-card .status-msg{min-height:0;margin:13px 0 0;padding:8px 10px;border-radius:8px;background:var(--bg);color:var(--muted);font-size:12px;line-height:1.6}
+.format-status-card .status-msg.done{background:#eef9f3;color:#117349}
+.format-status-card .status-msg.error{background:#fff1f2;color:#c73747}
+.format-completion-inline{display:grid;gap:14px;margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
+.format-completion-heading{display:flex;align-items:center;gap:10px;min-width:0}
+.format-completion-icon{display:grid;place-items:center;flex:0 0 32px;width:32px;height:32px;border-radius:50%;background:#eef9f3;color:#117349}
+.format-completion-icon svg{width:18px;height:18px;stroke:currentColor;stroke-width:2.2;stroke-linecap:round;stroke-linejoin:round}
+.format-completion-copy{display:grid;gap:3px;min-width:0}
+.format-completion-copy>strong{color:#117349;font-size:14px;line-height:1.4}
+.format-completion-copy>span{color:var(--muted);font-size:12px;line-height:1.5}
+.format-completion-inline .format-action-row{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:0}
+.format-completion-inline .btn{min-width:0;min-height:44px;padding:0 6px;font-size:12px}
+@media(max-width:640px){
+  .format-vue-primary-actions{position:sticky;bottom:10px;z-index:8;margin:16px -4px 0;padding:8px;border:1px solid var(--line);border-radius:13px;background:var(--bg);box-shadow:0 12px 32px rgba(23,76,67,.10)}
+}
+@media(max-width:420px){
+  .format-completion-inline .format-action-row{grid-template-columns:minmax(0,1fr)}
+}

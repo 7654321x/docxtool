@@ -25,13 +25,14 @@ from docxtool.sdk import (
     summarize_host_snapshot,
     recognize_docx,
     validate_host_snapshot,
+    validate_host_snapshot_summary,
     validate_recognition_binding,
     validate_recognition_plan,
     validate_recognition_request,
     validate_sdk_error,
     validate_sdk_manifest,
+    validate_validation_report,
 )
-from docxtool.sdk.cli import main as sdk_cli
 from docxtool.sdk.constants import SCHEMA_FILENAMES
 
 
@@ -248,14 +249,11 @@ def test_binding_id_changes_when_target_span_status_or_preconditions_change(tmp_
     assert changed_hash.binding_id != binding.binding_id
 
 
-def test_request_boolean_contract_rejects_strings_and_cli_uses_same_code(tmp_path: Path) -> None:
+def test_request_boolean_contract_rejects_strings_with_consistent_code(tmp_path: Path) -> None:
     source = tmp_path / "source.docx"
-    request_path = tmp_path / "request.json"
-    output_path = tmp_path / "output.json"
     _write_document(source, ["普通正文内容"])
     request = RecognitionRequest().to_dict()
     request["include_text"] = "false"
-    request_path.write_text(json.dumps(request, ensure_ascii=False), encoding="utf-8")
 
     report = validate_recognition_request(request)
     assert not report.valid
@@ -265,10 +263,9 @@ def test_request_boolean_contract_rejects_strings_and_cli_uses_same_code(tmp_pat
     with pytest.raises(InvalidRequestError):
         recognize_docx(source, include_text="false")
 
-    assert sdk_cli(["recognize", "--source", str(source), "--request", str(request_path), "--output", str(output_path)]) == 2
-    payload = json.loads(output_path.read_text(encoding="utf-8"))
-    assert payload["ok"] is False
-    assert payload["error"]["code"] == report.errors[0].code
+    with pytest.raises(InvalidRequestError) as error:
+        recognize_docx(source, request=request)
+    assert error.value.to_dict()["code"] == report.errors[0].code
 
 
 def test_strict_mode_rejects_unknown_fields_but_non_strict_warns() -> None:
@@ -478,97 +475,27 @@ def test_host_snapshot_redacted_to_dict_uses_summary_schema() -> None:
     Draft202012Validator(get_json_schema("host-snapshot-summary")).validate(redacted)
 
 
-def test_validation_report_and_summary_schema_are_public_and_cli_validates(tmp_path: Path) -> None:
-    snapshot_path = tmp_path / "snapshot.json"
-    summary_path = tmp_path / "summary.json"
-    report_path = tmp_path / "report.json"
-    output_path = tmp_path / "validate.json"
-    snapshot_path.write_text(json.dumps(_snapshot("普通正文内容"), ensure_ascii=False), encoding="utf-8")
-
+def test_validation_report_and_summary_are_public_module_contracts() -> None:
     report = validate_recognition_request({"schema_version": "recognition-request-v1", "include_text": "false"})
-    report_path.write_text(json.dumps(report.to_dict(), ensure_ascii=False), encoding="utf-8")
+    assert not report.valid
     Draft202012Validator(get_json_schema("validation-report")).validate(report.to_dict())
+    assert validate_validation_report(report.to_dict()).valid
 
-    assert sdk_cli([
-        "summarize-snapshot",
-        "--snapshot",
-        str(snapshot_path),
-        "--output",
-        str(summary_path),
-    ]) == 0
-    assert sdk_cli([
-        "validate",
-        "--kind",
-        "host-snapshot-summary",
-        "--input",
-        str(summary_path),
-        "--output",
-        str(output_path),
-    ]) == 0
-    assert json.loads(output_path.read_text(encoding="utf-8"))["data"]["valid"] is True
-
-    assert sdk_cli([
-        "validate",
-        "--kind",
-        "validation-report",
-        "--input",
-        str(report_path),
-        "--output",
-        str(output_path),
-    ]) == 0
-    assert json.loads(output_path.read_text(encoding="utf-8"))["data"]["valid"] is True
-
-
-def test_cli_manifest_recognize_bind_and_validate_round_trip(tmp_path: Path) -> None:
-    source = tmp_path / "source.docx"
-    manifest_output = tmp_path / "manifest.json"
-    plan_output = tmp_path / "plan.json"
-    binding_output = tmp_path / "binding.json"
-    snapshot_output = tmp_path / "snapshot.json"
-    validate_output = tmp_path / "valid.json"
-    _write_document(source, ["普通正文内容"])
-    snapshot_output.write_text(json.dumps(_snapshot("普通正文内容"), ensure_ascii=False), encoding="utf-8")
-
-    assert sdk_cli(["manifest", "--output", str(manifest_output)]) == 0
-    assert json.loads(manifest_output.read_text(encoding="utf-8"))["data"]["schema_version"] == "sdk-manifest-v1"
-
-    assert sdk_cli(["recognize", "--source", str(source), "--output", str(plan_output)]) == 0
-    plan_payload = json.loads(plan_output.read_text(encoding="utf-8"))
-    assert plan_payload["data"]["schema_version"] == "recognition-plan-v1"
-
-    assert sdk_cli([
-        "bind",
-        "--plan",
-        str(plan_output),
-        "--snapshot",
-        str(snapshot_output),
-        "--output",
-        str(binding_output),
-    ]) == 0
-    binding_payload = json.loads(binding_output.read_text(encoding="utf-8"))
-    assert binding_payload["data"]["schema_version"] == "recognition-binding-v1"
-
-    assert sdk_cli([
-        "validate",
-        "--kind",
-        "recognition-binding",
-        "--input",
-        str(binding_output),
-        "--output",
-        str(validate_output),
-    ]) == 0
-    assert json.loads(validate_output.read_text(encoding="utf-8"))["data"]["valid"] is True
-
-    assert sdk_cli([
-        "summarize-snapshot",
-        "--snapshot",
-        str(snapshot_output),
-        "--output",
-        str(validate_output),
-    ]) == 0
-    summary = json.loads(validate_output.read_text(encoding="utf-8"))["data"]
-    assert summary["summary_type"] == "host-snapshot-summary-v1"
+    summary = summarize_host_snapshot(host_snapshot_from_dict(_snapshot("普通正文内容"))).to_dict()
+    assert validate_host_snapshot_summary(summary).valid
     assert "raw_text" not in json.dumps(summary, ensure_ascii=False)
+
+
+def test_module_manifest_recognize_bind_and_validate_round_trip(tmp_path: Path) -> None:
+    source = tmp_path / "source.docx"
+    _write_document(source, ["普通正文内容"])
+    assert validate_sdk_manifest(get_sdk_manifest().to_dict()).valid
+    plan = recognize_docx(source)
+    restored = recognition_plan_from_dict(json.loads(json.dumps(plan.to_dict())))
+    assert validate_recognition_plan(restored).valid
+    binding = bind_recognition_plan(restored, _snapshot("普通正文内容"))
+    assert validate_recognition_binding(binding.to_dict()).valid
+    assert binding.blocks[0].binding_status == "confirmed"
 
 
 def test_error_payload_matches_public_schema() -> None:

@@ -7,6 +7,8 @@ import re
 import unicodedata
 from typing import Any
 
+from docx.oxml.ns import qn
+
 from .colon import (
     MEETING_KEY_VALUE_LABELS,
     analyze_colon_structure,
@@ -17,7 +19,7 @@ from .model import DocumentModeDecision, DocumentMode
 
 DISPATCH_RE = re.compile(r"^(?P<issuer>[\u4e00-\u9fffA-Za-z0-9]{0,16})(?:〔|\[)(?P<year>\d{4})(?:〕|\])\s*(?P<number>\d+)\s*号$")
 DATE_RE = re.compile(r"^(?:19|20)\d{2}年\s*\d{1,2}月\s*\d{1,2}日$")
-NUMBERING_RE = re.compile(r"^(?P<prefix>(?:[一二三四五六七八九十百千万零〇]{1,5}[、.．]+|[（(][一二三四五六七八九十百千万零〇]{1,5}[）)]|\d{1,2}[.．、]+|[（(]\d{1,2}[）)]|[①②③④⑤⑥⑦⑧⑨⑩]))(?P<body>.*)$")
+NUMBERING_RE = re.compile(r"^(?P<prefix>(?:[一二三四五六七八九十百千万零〇]{1,5}[、.．]+|[（(][一二三四五六七八九十百千万零〇]{1,5}[）)]|\d{1,2}(?:[、]+|[.．]+(?!\d))|[（(]\d{1,2}[）)]|[①②③④⑤⑥⑦⑧⑨⑩]))(?P<body>.*)$")
 MEETING_LABELS = MEETING_KEY_VALUE_LABELS
 SOURCE_NOTE_RE = re.compile(r"^(?:来源|注|说明|备注)\s*[:：]")
 ATTACHMENT_RE = re.compile(r"^附件\s*[:：]")
@@ -28,6 +30,7 @@ class BlockKind(str):
     TABLE = "table"
     IMAGE = "image"
     CAPTION = "caption"
+    PROTECTED = "protected"
     EMPTY = "empty"
     PAGE_BREAK = "page_break"
     SECTION_BREAK = "section_break"
@@ -57,6 +60,10 @@ class DocumentBlock:
     bold_char_ratio: float = 0.0
     italic_char_ratio: float = 0.0
     explicitly_formatted_char_ratio: float = 0.0
+    first_line_indent: float = 0.0  # Physical first-line indent in centimeters (cm)
+    first_line_indent_known: bool = False
+    preceding_blank_count: int = 0
+    follows_page_boundary: bool = False
 
 
 @dataclass(frozen=True)
@@ -123,6 +130,9 @@ class ParagraphFeatures:
     native_numbering_start: int | None = None
     native_numbering_level_source: str = ""
     native_numbering_body_list: bool = False
+    first_line_indent: float = 0.0  # Physical first-line indent in centimeters (cm)
+    alignment: str = ""
+    first_line_indent_known: bool = False
 
 
 def normalize_text(value: str) -> str:
@@ -139,7 +149,21 @@ def ends_with_unicode_punctuation(value: str) -> bool:
 def _paragraph_blocks(data: Any) -> list[DocumentBlock]:
     blocks: list[DocumentBlock] = []
     table_index = 0
-    for index, paragraph in enumerate(getattr(data, "paragraphs", ())):
+    paragraphs = getattr(data, "paragraphs", ())
+    blank_count = 0
+    follows_page = False
+    # A paragraph sectPr ends the preceding section. The section *starting*
+    # after it owns w:type, including the default nextPage when omitted.
+    next_section = getattr(data, "body_sectPr", None)
+    new_pages = set()
+    for i in range(len(paragraphs) - 1, -1, -1):
+        section = (getattr(paragraphs[i], "meta", {}) or {}).get("sectPr")
+        if section is not None:
+            kind = next_section.find(qn("w:type")) if next_section is not None else None
+            if kind is None or kind.get(qn("w:val")) in {"nextPage", "oddPage", "evenPage"}:
+                new_pages.add(i)
+            next_section = section
+    for index, paragraph in enumerate(paragraphs):
         text = str(getattr(paragraph, "original_text", "") or getattr(paragraph, "text", "") or "")
         pf = getattr(paragraph, "features", None)
         kind = BlockKind.EMPTY if not text.strip() else BlockKind.PARAGRAPH
@@ -151,11 +175,18 @@ def _paragraph_blocks(data: Any) -> list[DocumentBlock]:
             table_index += 1
         elif type_id in {"__image__", "__letterhead__"}:
             kind = BlockKind.IMAGE
+        elif type_id in {"__preserved_source__", "__preserved_block__"}:
+            kind = BlockKind.PROTECTED
         elif type_id == "__object_caption__":
             kind = BlockKind.CAPTION
         tokens = getattr(paragraph, "inline_tokens", ()) or ()
         has_page_break = any(getattr(token, "kind", "") == "page_break" for token in tokens)
-        has_section_break = (getattr(paragraph, "meta", {}) or {}).get("sectPr") is not None
+        paragraph_meta = getattr(paragraph, "meta", {}) or {}
+        has_page_break_before = bool(
+            paragraph_meta.get("page_break_before")
+            or getattr(pf, "page_break_before", False)
+        )
+        has_section_break = paragraph_meta.get("sectPr") is not None
         paragraph_index = index if kind in {BlockKind.PARAGRAPH, BlockKind.EMPTY, BlockKind.CAPTION} else None
         blocks.append(DocumentBlock(
             index=index,
@@ -168,9 +199,12 @@ def _paragraph_blocks(data: Any) -> list[DocumentBlock]:
             font_size_pt=getattr(pf, "weighted_font_size", None) or getattr(pf, "font_size_pt", None),
             has_image=kind == BlockKind.IMAGE,
             table_index=current_table,
+            page_break_before=has_page_break_before,
             page_break_after=has_page_break,
             section_break=has_section_break,
             raw_reference=paragraph,
+            preceding_blank_count=blank_count,
+            follows_page_boundary=follows_page,
             legacy_type_id=type_id,
             dominant_font_name=getattr(pf, "dominant_font_name", "") or getattr(pf, "font_name", ""),
             weighted_font_size=getattr(pf, "weighted_font_size", None),
@@ -179,7 +213,15 @@ def _paragraph_blocks(data: Any) -> list[DocumentBlock]:
             bold_char_ratio=float(getattr(pf, "bold_char_ratio", 0.0) or 0.0),
             italic_char_ratio=float(getattr(pf, "italic_char_ratio", 0.0) or 0.0),
             explicitly_formatted_char_ratio=float(getattr(pf, "explicitly_formatted_char_ratio", 0.0) or 0.0),
+            first_line_indent=float(getattr(pf, "first_line_indent", 0.0) or 0.0),
+            first_line_indent_known=bool(getattr(pf, "first_line_indent_known", False)),
         ))
+        blank_count = blank_count + 1 if kind == BlockKind.EMPTY else 0
+        follows_page = bool(
+            (kind == BlockKind.EMPTY and follows_page)
+            or index in new_pages or getattr(pf, "empty_page_break", False)
+            or (tokens and getattr(tokens[-1], "kind", None) == "page_break")
+        )
     return blocks
 
 
@@ -277,6 +319,9 @@ def extract_features(block: DocumentBlock, previous: DocumentBlock | None = None
         ),
         "",
         False,
+        float(block.first_line_indent or 0.0),
+        str(block.alignment or ""),
+        bool(block.first_line_indent_known),
     )
 
 

@@ -19,22 +19,24 @@ def test_gateway_allows_business_routes_without_secret_only_in_development() -> 
     )
 
 
-def test_gateway_allows_only_health_and_ready_directly_in_production() -> None:
-    for path in ("/health", "/ready"):
-        assert gateway_request_authorized(
+def test_gateway_requires_secret_for_health_ready_and_business_routes_in_production() -> None:
+    for path in ("/health", "/ready", "/version", "/wps-api/v1/auth/login"):
+        assert not gateway_request_authorized(
             {},
             path,
             production_mode=True,
+            bind_host="127.0.0.1",
             proxy_secret="gateway-secret",
             compare_secret=_compare_secret,
         )
-    assert not gateway_request_authorized(
-        {},
-        "/version",
-        production_mode=True,
-        proxy_secret="gateway-secret",
-        compare_secret=_compare_secret,
-    )
+        assert gateway_request_authorized(
+            {"X-Proxy-Secret": "gateway-secret"},
+            path,
+            production_mode=True,
+            bind_host="127.0.0.1",
+            proxy_secret="gateway-secret",
+            compare_secret=_compare_secret,
+        )
 
 
 def test_gateway_rejects_missing_or_wrong_secret_for_production_business_routes() -> None:

@@ -32,8 +32,8 @@ from docxtool.document.importer import DocxImporter  # noqa: E402
 from docxtool.document.style_config import PageSettings, StyleRule  # noqa: E402
 
 
-STANDARD_ROOT = ROOT / "test_docx" / "tset1" / "test1"
-SPECIAL_ROOT = ROOT / "test_docx" / "test2" / "test2"
+STANDARD_ROOT = ROOT / "test_docx" / "test0" / "03_随机格式"
+SPECIAL_ROOT = ROOT / "test_docx" / "test2" / "初稿"
 MODES = ("strict", "structural", "normalize")
 _CONTENT_TYPES_PART = "[Content_Types].xml"
 _CONTENT_TYPES_CONTENT_TYPE = "application/vnd.openxmlformats-package.content-types+xml"

@@ -5,10 +5,17 @@
 
 from __future__ import annotations
 
+import logging
 import threading
 import time
 from queue import Empty
 from typing import Callable
+
+from docxtool.application.document_result import from_web_task_result
+from docxtool.document.diagnostics import log_event
+
+
+_WORKER_METRICS_LOGGER = logging.getLogger("docx_tool.web.worker_metrics")
 
 
 def run_task_with_execution_boundary(
@@ -23,7 +30,7 @@ def run_task_with_execution_boundary(
     is_main_thread: bool,
     direct_runner: Callable[[str, str, str, str, str, dict | None, dict | None], dict],
     subprocess_runner: Callable[[str, str, str, str, str, dict | None, dict | None], dict],
-    record_result: Callable[[str, str, str, str, str, dict], None],
+    record_result: Callable[[str, str, str, str, str, dict], bool | None],
     validate_result: Callable[[dict], dict] | None = None,
 ) -> dict:
     """传入任务参数、执行器和记录回调，选择 direct/subprocess 路径并返回任务结果。"""
@@ -33,7 +40,32 @@ def run_task_with_execution_boundary(
         result = subprocess_runner(task_id, input_path, orig_name, ip, ua, format_config, request_meta)
     if validate_result is not None:
         result = validate_result(result)
-    record_result(task_id, input_path, orig_name, ip, ua, result)
+    persisted = record_result(task_id, input_path, orig_name, ip, ua, result)
+    if persisted is False and isinstance(result, dict) and result.get("status") == "done":
+        return {**result, "status": "processing", "phase": "exporting",
+                "error_code": "TASK_STATISTICS_PERSIST_FAILED"}
+    if isinstance(result, dict) and result.get("status") in {"done", "error"}:
+        # Internal v1 result projection is diagnostic only. A malformed legacy
+        # response remains owned by the existing validator/recorder; it must
+        # not override the public result or break the worker's finalization.
+        domain = str((request_meta or {}).get("format_mode") or "official").strip().lower()
+        try:
+            internal_result = from_web_task_result(task_id, domain, result)
+            _WORKER_METRICS_LOGGER.info(
+                "document.job.result",
+                extra={
+                    "document_type": internal_result["document_type"],
+                    "result_status": internal_result["status"],
+                    "duration_ms": internal_result["timing"]["duration_ms"],
+                    "error_code": internal_result["error"]["code"],
+                    "task_short": task_id[:8],
+                },
+            )
+        except ValueError:
+            _WORKER_METRICS_LOGGER.warning(
+                "document.job.result.invalid",
+                extra={"task_short": task_id[:8], "document_type": domain},
+            )
     return result
 
 
@@ -42,11 +74,16 @@ def start_worker_threads(
     worker_target: Callable[[], None],
     *,
     thread_factory: Callable[..., threading.Thread] = threading.Thread,
+    start_index: int = 0,
 ) -> list[threading.Thread]:
     """传入 worker 数量和目标函数，启动 daemon 线程并返回线程对象列表。"""
     threads = []
     for index in range(max_workers):
-        thread = thread_factory(target=worker_target, name=f"docx-worker-{index + 1}", daemon=True)
+        thread = thread_factory(
+            target=worker_target,
+            name=f"docx-worker-{start_index + index + 1}",
+            daemon=True,
+        )
         thread.start()
         threads.append(thread)
     return threads
@@ -59,7 +96,7 @@ def ensure_worker_threads_started(
     *,
     max_workers: int,
     worker_target: Callable[[], None],
-    start_threads: Callable[[int, Callable[[], None]], list[threading.Thread]] = start_worker_threads,
+    start_threads: Callable[..., list[threading.Thread]] = start_worker_threads,
     now: Callable[[], float] = time.time,
 ) -> bool:
     """Prune dead workers, replenish configured capacity, and report whether any started."""
@@ -71,18 +108,29 @@ def ensure_worker_threads_started(
         ]
         worker_threads[:] = alive_threads
         missing = max(0, max_workers - len(alive_threads))
-        if missing:
-            worker_threads.extend(start_threads(missing, worker_target))
-        worker_state.update(
-            {
-                "started": bool(worker_threads),
-                "alive_count": len(worker_threads),
-                "expected_count": max_workers,
-            }
-        )
-        if missing:
-            worker_state["last_replenished_at"] = now()
-        return bool(missing)
+        started_any = False
+        try:
+            for _ in range(missing):
+                created = start_threads(
+                    1, worker_target, start_index=len(worker_threads)
+                )
+                worker_threads.extend(created)
+                started_any = started_any or bool(created)
+        finally:
+            worker_threads[:] = [
+                thread for thread in worker_threads
+                if callable(getattr(thread, "is_alive", None)) and thread.is_alive()
+            ]
+            worker_state.update(
+                {
+                    "started": bool(worker_threads),
+                    "alive_count": len(worker_threads),
+                    "expected_count": max_workers,
+                }
+            )
+            if started_any:
+                worker_state["last_replenished_at"] = now()
+        return started_any
 
 
 def worker_readiness(worker_threads: list, expected_count: int, workers_lock) -> dict[str, int | bool]:
@@ -100,12 +148,26 @@ def worker_readiness(worker_threads: list, expected_count: int, workers_lock) ->
     }
 
 
-def wait_for_next_task(task_queue, queue_condition) -> tuple[str, tuple]:
-    """传入有序任务队列和条件变量，阻塞等待并返回最早入队的任务 ID 与 payload。"""
+def wait_for_next_task(
+    task_queue,
+    queue_condition,
+    *,
+    tasks: dict | None = None,
+    tasks_lock=None,
+    started_at: float | None = None,
+    now: Callable[[], float] = time.time,
+) -> tuple[str, tuple]:
+    """传入有序队列和条件变量，原子地出队并发布 processing 内存状态。"""
     with queue_condition:
         while not task_queue:
             queue_condition.wait()
-        return task_queue.popitem(last=False)
+        task_id, payload = task_queue.popitem(last=False)
+        if tasks is not None:
+            if tasks_lock is None:
+                raise ValueError("tasks_lock is required when publishing processing state")
+            mark_memory_task_processing(task_id, tasks, tasks_lock,
+                                        started_at=now() if started_at is None else started_at)
+        return task_id, payload
 
 
 def mark_memory_task_processing(
@@ -121,6 +183,7 @@ def mark_memory_task_processing(
     with tasks_lock:
         task = tasks.get(task_id, {})
         task["status"] = "processing"
+        task["phase"] = "processing"
         task["started_at"] = started_at
         task["queue_ahead"] = 0
         task["queue_position"] = 0
@@ -140,11 +203,16 @@ def process_next_queued_task(
     now: Callable[[], float] = time.time,
 ) -> str:
     """传入队列、状态容器和处理回调，消费一个任务并返回已处理的任务 ID。"""
-    task_id, payload = wait_for_next_task(task_queue, queue_condition)
+    task_id, payload = wait_for_next_task(
+        task_queue,
+        queue_condition,
+        tasks=tasks,
+        tasks_lock=tasks_lock,
+        now=now,
+    )
     input_path, orig_name, ip, ua, format_config, request_meta = payload
     try:
         mark_task_processing(task_id)
-        mark_memory_task_processing(task_id, tasks, tasks_lock, started_at=now())
         process_task(task_id, input_path, orig_name, ip, ua, format_config, request_meta)
     except Exception as exc:
         if handle_unexpected_task_failure is not None:
@@ -210,17 +278,60 @@ def run_task_in_subprocess(
         args=(result_queue, task_id, input_path, orig_name, ip, ua, format_config, request_meta),
         daemon=True,
     )
+    spawn_start = time.monotonic()
     process.start()
-    process.join(process_timeout)
+    spawn_ms = int((time.monotonic() - spawn_start) * 1000)
+    deadline = time.monotonic() + process_timeout
+    result = None
+    # Drain the result pipe *before* joining: a Queue feeder cannot finish
+    # flushing a large result while the parent blocks in process.join().
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            result = result_queue.get(timeout=min(result_queue_timeout, remaining))
+            break
+        except Empty:
+            process.join(0)
+            if not process.is_alive():
+                # A just-exited child may still have a final feeder message.
+                try:
+                    result = result_queue.get(timeout=min(result_queue_timeout, max(0, deadline - time.monotonic())))
+                except Empty:
+                    pass
+                break
+    join_started = time.monotonic()
+    process.join(max(0, deadline - join_started))
+    join_ms = int((time.monotonic() - join_started) * 1000)
     if process.is_alive():
         process.terminate()
         process.join(5)
         if process.is_alive():
             try:
                 process.kill()
-            except Exception:
-                pass
+            except Exception as exc:
+                log_event(
+                    _WORKER_METRICS_LOGGER,
+                    logging.WARNING,
+                    "web.worker.subprocess.kill.failed",
+                    "后台任务子进程强制结束失败",
+                    module="web",
+                    component="worker",
+                    fields={"stage": "process_kill", "task_id": task_id[:8]},
+                    error=exc,
+                )
             process.join(5)
+            if process.is_alive():
+                log_event(
+                    _WORKER_METRICS_LOGGER,
+                    logging.ERROR,
+                    "web.worker.subprocess.still_alive",
+                    "后台任务子进程在强制结束后仍未退出",
+                    module="web",
+                    component="worker",
+                    fields={"stage": "process_kill", "task_id": task_id[:8]},
+                )
         result = {
             "status": "timeout",
             "log_filename": "",
@@ -239,10 +350,22 @@ def run_task_in_subprocess(
             "error_message": f"排版超时：超过 {process_timeout} 秒",
         }
         cleanup_output_path(task_output_dir(task_id))
+        if _WORKER_METRICS_LOGGER.isEnabledFor(logging.DEBUG):
+            _WORKER_METRICS_LOGGER.debug(
+                "web.worker.metrics | spawn_ms=%d join_ms=%d outcome=timeout",
+                spawn_ms, join_ms,
+            )
         return result
-    try:
-        result = result_queue.get(timeout=result_queue_timeout)
-    except Empty:
+    if not isinstance(result, dict):
+        log_event(
+            _WORKER_METRICS_LOGGER,
+            logging.ERROR,
+            "web.worker.subprocess.result_missing",
+            "后台任务子进程退出但未返回结果",
+            module="web",
+            component="worker",
+            fields={"stage": "result_collection", "task_id": task_id[:8], "exit_code": process.exitcode},
+        )
         result = {
             "status": "error",
             "log_filename": "",
@@ -262,6 +385,12 @@ def run_task_in_subprocess(
         }
     if result.get("status") != "done":
         cleanup_output_path(task_output_dir(task_id))
+    if _WORKER_METRICS_LOGGER.isEnabledFor(logging.DEBUG):
+        _WORKER_METRICS_LOGGER.debug(
+            "web.worker.metrics | spawn_ms=%d join_ms=%d result_ms=%d outcome=%s",
+            spawn_ms, join_ms, int((time.monotonic() - spawn_start) * 1000),
+            "done" if result.get("status") == "done" else "error",
+        )
     return result
 
 
@@ -280,11 +409,24 @@ def run_task_process_entry(
     sanitize_error: Callable[[object], str],
 ) -> dict:
     """传入结果队列、任务参数和处理回调，执行子进程任务并返回已写队列的结果字典。"""
+    stage = "prepare_process"
     try:
         if prepare_process is not None:
             prepare_process()
+        stage = "process_task_body"
         result = process_task_body(task_id, input_path, orig_name, ip, ua, format_config, request_meta)
     except Exception as exc:
+        if stage == "prepare_process":
+            log_event(
+                _WORKER_METRICS_LOGGER,
+                logging.ERROR,
+                "web.worker.process.prepare.failed",
+                "后台任务子进程运行环境初始化失败",
+                module="web",
+                component="worker",
+                fields={"stage": stage, "task_id": task_id[:8]},
+                error=exc,
+            )
         result = {
             "status": "error",
             "log_filename": "",
@@ -305,6 +447,15 @@ def run_task_process_entry(
         }
     try:
         result_queue.put(result)
-    except Exception:
-        pass
+    except Exception as exc:
+        log_event(
+            _WORKER_METRICS_LOGGER,
+            logging.WARNING,
+            "web.worker.result_queue.put.failed",
+            "后台任务子进程结果发送失败",
+            module="web",
+            component="worker",
+            fields={"stage": "result_queue_put", "task_id": task_id[:8]},
+            error=exc,
+        )
     return result

@@ -34,13 +34,14 @@ class ParagraphType(str, Enum):
     KEY_VALUE = "key_value"
     MEETING_META = "meeting_meta"
     MEETING_TITLE_META = "meeting_title_meta"
+    MEETING_OCCASION = "meeting_occasion"
     SIGNATURE_ORG = "signature_org"
     SIGNATURE_DATE = "signature_date"
     SOURCE_NOTE = "source_note"
     EMBEDDED_DOCUMENT_TITLE = "embedded_document_title"
     ATTACHMENT_NOTE = "attachment_note"
     ATTACHMENT_TITLE = "attachment_title"
-    ADDRESSING = "addressing"
+    ADDRESSING = "recipient"  # Backward-compatible alias for RECIPIENT.
     DATE_LINE = "date_line"
     AUTHOR_LINE = "author_line"
     ROLE_NAME = "role_name"
@@ -61,6 +62,12 @@ class ParagraphType(str, Enum):
     SUPERSCRIPT = "superscript"
     CAPTION = "caption"
     UNKNOWN = "unknown"
+
+    @classmethod
+    def _missing_(cls, value):
+        if value == "addressing":
+            return cls.RECIPIENT
+        return None
 
 
 class RecognitionMode(str, Enum):

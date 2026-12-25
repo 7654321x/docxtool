@@ -1,7 +1,9 @@
+import logging
 from pathlib import Path
 
 import pytest
 
+import docxtool.web.task_paths as task_paths
 from docxtool.web import app as server
 from docxtool.web.task_paths import (
     cleanup_expired_outputs,
@@ -68,3 +70,25 @@ def test_task_paths_cleanup_incomplete_upload_and_permanent_noops(tmp_path):
     assert cleanup_expired_tmp() == {"removed": 0, "errors": 0}
     assert cleanup_expired_outputs() == {"removed": 0, "errors": 0}
     assert cleanup_expired_task_records() == {"removed": 0, "errors": 0}
+
+
+def test_task_path_cleanup_failure_is_logged_without_exposing_path(tmp_path, monkeypatch, caplog):
+    target = tmp_path / "outputs" / "private-task"
+    target.mkdir(parents=True)
+    original_rmtree = task_paths.shutil.rmtree
+
+    def fail_only_target(path, *args, **kwargs):
+        if Path(path) == target:
+            raise PermissionError("private output path")
+        return original_rmtree(path, *args, **kwargs)
+
+    monkeypatch.setattr(task_paths.shutil, "rmtree", fail_only_target)
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.storage"):
+        cleanup_output_path(str(target))
+
+    assert target.is_dir()
+    failure = next(record for record in caplog.records if getattr(record, "event", "") == "web.task.output_cleanup.failed")
+    assert failure.error_type == "PermissionError"
+    assert failure.exception_chain == "PermissionError"
+    assert str(target) not in caplog.text
+    assert "private output path" not in caplog.text

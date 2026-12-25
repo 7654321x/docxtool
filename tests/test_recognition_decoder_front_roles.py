@@ -6,11 +6,20 @@ import pytest
 from docxtool.document.recognition import (
     apply_recognition,
 )
+from docxtool.document.recognition.compatibility import to_format_role, to_paragraph_type
+from docxtool.document.recognition.model import ParagraphType
 from docxtool.sdk import recognize_docx
 
 
 
 from tests.support.recognition_helpers import _document, _paragraph
+
+
+def test_recipient_and_legacy_addressing_share_one_recognition_role() -> None:
+    assert ParagraphType.ADDRESSING is ParagraphType.RECIPIENT
+    assert ParagraphType("addressing") is ParagraphType.RECIPIENT
+    assert to_paragraph_type(ParagraphType.ADDRESSING) == "addressing"
+    assert to_format_role("addressing") == to_format_role("recipient") == "recipient"
 
 
 def test_front_matter_scan_skips_empty_and_caption_placeholders() -> None:
@@ -211,14 +220,14 @@ def test_front_meeting_date_and_context_are_distinct_from_title(date_text: str) 
     assert [item.type_id for item in data.paragraphs] == [
         "title",
         "meeting_title_meta",
-        "meeting_title_meta",
+        "location_line",
         "addressing",
         "body",
     ]
     context = data.recognition_diagnostics["document_context"]
     assert context["front_metadata"] == [
         {"position": 1, "kind": "meeting_title_meta"},
-        {"position": 2, "kind": "meeting_title_meta"},
+        {"position": 2, "kind": "location_line"},
     ]
 
 
@@ -777,9 +786,78 @@ def test_front_role_name_shape_survives_changed_names_and_roles(role_text):
     apply_recognition(data)
 
     assert data.paragraphs[1].type_id == "role_name"
-    context = data.recognition_diagnostics["document_context"]
-    assert {item["position"]: item["kind"] for item in context["front_metadata"]}[1] == "role_name"
-    trace = data.recognition_diagnostics["candidate_trace"][1]
+
+
+def test_report_front_date_meeting_and_leadership_roles() -> None:
+    data = _document(
+        _paragraph("政府工作报告", "title", 0, alignment="CENTER"),
+        _paragraph("2026年3月5日在第十四届全国人民代表大会第四次会议上", "body", 1, alignment="CENTER"),
+        _paragraph("国务院总理 李强", "body", 2, alignment="CENTER"),
+        _paragraph("各位代表：", "addressing", 3),
+        _paragraph("现在，我代表国务院，向大会作政府工作报告，请予审议。", "body", 4),
+    )
+
+    apply_recognition(data)
+
+    assert [p.type_id for p in data.paragraphs[:4]] == [
+        "title",
+        "meeting_title_meta",
+        "role_name",
+        "addressing",
+    ]
+
+
+@pytest.mark.parametrize(
+    "role_text",
+    [
+        "国务院总理 李强",
+        "国务院副总理 丁测试",
+        "国务委员 王测试",
+        "省长 陈测试",
+        "副省长 李测试",
+        "州长 扎西",
+        "盟长 乌力吉",
+        "旗长 额尔敦",
+        "司令员 张测试",
+        "参谋长 刘测试",
+        "大法官 孙测试",
+        "大检察官 赵测试",
+    ],
+)
+def test_leadership_role_names_are_recognized(role_text: str) -> None:
+    data = _document(
+        _paragraph("工作报告", "title", 0, alignment="CENTER"),
+        _paragraph("2026 年 3 月 5 日在第十四届全国人民代表大会第四次会议上", "body", 1, alignment="CENTER"),
+        _paragraph(role_text, "body", 2, alignment="CENTER"),
+        _paragraph("各位代表：", "addressing", 3),
+        _paragraph("正文第一段。", "body", 4),
+    )
+
+    apply_recognition(data)
+
+    assert data.paragraphs[2].type_id == "role_name"
+    assert data.paragraphs[1].type_id in {"meeting_title_meta", "date_line"}
+
+
+def test_title_style_on_metadata_lines_does_not_force_title_continuation() -> None:
+    data = _document(
+        _paragraph("政府工作报告", "title", 0, alignment="CENTER", style_name="Docxtool Title"),
+        _paragraph("2026年3月5日在第十四届全国人民代表大会第四次会议上", "body", 1, alignment="CENTER", style_name="Docxtool Title"),
+        _paragraph("国务院总理 李强", "body", 2, alignment="CENTER", style_name="Docxtool Title"),
+        _paragraph("各位代表：", "addressing", 3),
+        _paragraph("现在，我代表国务院，向大会作政府工作报告，请予审议。", "body", 4),
+    )
+
+    apply_recognition(data)
+
+    assert data.paragraphs[1].type_id != "title_cont"
+    assert data.paragraphs[2].type_id != "title_cont"
+    assert data.paragraphs[1].type_id == "meeting_title_meta"
+    assert data.paragraphs[2].type_id == "role_name"
+    front_meta = {item["position"]: item["kind"] for item in data.recognition_diagnostics["document_context"]["front_metadata"]}
+    assert front_meta[1] == "meeting_title_meta"
+    assert front_meta[2] == "role_name"
+    trace = data.recognition_diagnostics["candidate_trace"][2]
     assert "role_name" in [item["type"] for item in trace["candidates"]]
 
 def test_spaced_role_name_can_use_previous_title_anchor_without_date():

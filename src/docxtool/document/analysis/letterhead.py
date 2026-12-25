@@ -8,6 +8,8 @@ import re
 from lxml import etree
 from docx.oxml.ns import qn
 
+from docxtool.ooxml import parse_xml
+
 MANAGED_PROPERTY = "DocxtoolLetterheadVersion"
 MANAGED_VERSION = "1"
 LETTERHEAD_STYLE_IDS = (
@@ -314,7 +316,7 @@ def _custom_property_value(document, name: str) -> str | None:
         if str(part.partname) != "/docProps/custom.xml":
             continue
         try:
-            root = etree.fromstring(part.blob)
+            root = parse_xml(part.blob)
         except (ValueError, etree.XMLSyntaxError):
             return None
         for prop in root.findall(f"{{{_CUSTOM_NS}}}property"):

@@ -1,0 +1,4 @@
+interface:
+  display_name: "一键排版工具公文排版规则"
+  short_description: "按中文公文规则识别结构并整理格式，覆盖标题、正文、落款、附件和页码"
+  default_prompt: "使用 $docxtool-skill 按公文规则整理文档，保留原稿和正文，另存为新 DOCX，并列出复核项。"

@@ -196,13 +196,10 @@ def has_native_numbering(paragraph: object) -> bool:
     element = getattr(paragraph, "_element", None)
     if element is None:
         return False
-    try:
-        from docx.oxml.ns import qn
+    from docx.oxml.ns import qn
 
-        ppr = element.find(qn("w:pPr"))
-        return ppr is not None and ppr.find(qn("w:numPr")) is not None
-    except Exception:
-        return False
+    ppr = element.find(qn("w:pPr"))
+    return ppr is not None and ppr.find(qn("w:numPr")) is not None
 
 
 def _matched_style(match: re.Match[str]) -> NumberingStyle:
@@ -286,8 +283,3 @@ def chinese_integer(value: int) -> str:
             pieces.append("零")
         pieces.append(digits[remaining])
     return "".join(pieces)
-
-
-def _int_to_cn(value: int) -> str:
-    """Compatibility alias; all conversion now uses ``chinese_integer``."""
-    return chinese_integer(value)

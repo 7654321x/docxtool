@@ -1,0 +1,40 @@
+/* Download center page. */
+.download-page{background:var(--bg)}
+.download-content{padding:24px 0 54px}
+.platform-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:20px}
+.platform-card{display:flex;flex-direction:column;min-width:0;min-height:330px;padding:28px 24px 24px;border:1px solid var(--line);border-radius:24px;background:var(--surface);box-shadow:none}
+.platform-card-featured{border-color:#aebfc4;box-shadow:var(--shadow-sm)}
+.platform-card-top{display:flex;align-items:center;justify-content:space-between;min-height:42px}
+.platform-glyph{width:42px;height:42px;display:grid;place-items:center;border-radius:11px;background:var(--bg-soft);color:var(--text)}
+.platform-glyph-windows{background:var(--primary-bg);color:var(--primary)}
+.platform-card h2{margin-top:22px;font-size:19px;line-height:1.3;letter-spacing:-.35px}
+.platform-system{margin-top:5px;color:var(--muted);font-size:13px}
+.platform-meta{display:flex;gap:28px;flex-wrap:wrap;margin-top:21px;padding-top:14px;border-top:1px solid var(--line)}
+.platform-meta div{display:flex;flex-direction:column;gap:2px;min-width:0}
+.platform-meta span{color:var(--muted-2);font-size:12px}
+.platform-meta strong{color:var(--text);font-size:14px;font-weight:700;font-variant-numeric:tabular-nums;overflow-wrap:anywhere}
+.platform-download-group{display:flex;flex-direction:column;gap:14px;margin-top:auto;padding-top:20px;width:100%}
+.download-access-code{margin:0;color:var(--muted);font-size:12px;line-height:1.5}
+.download-access-code strong{margin-left:6px;color:var(--text);font-size:14px;font-weight:700;font-variant-numeric:tabular-nums}
+.platform-download{width:100%;min-height:40px;padding:0 16px;font-size:13px;margin-top:2px}
+.platform-download span{font-size:17px;line-height:1}
+.latest-download{margin-top:20px;padding:24px 26px;border:1px solid var(--line);border-radius:24px;background:var(--surface)}
+.latest-download-head{display:flex;align-items:flex-end;justify-content:space-between;gap:18px;flex-wrap:wrap}
+.latest-download h2{margin-top:4px;font-size:19px;line-height:1.3}
+.latest-download-head>a{color:var(--primary);font-size:13px;font-weight:700}
+.latest-download-head>a:hover{text-decoration:underline}
+.latest-version{margin-top:14px;color:var(--muted);font-size:14px}
+.latest-version strong{color:var(--text)}
+.latest-download ul{display:grid;gap:7px;margin:9px 0 0;padding-left:20px;color:var(--muted);font-size:14px;line-height:1.7}
+.latest-empty{margin-top:14px;color:var(--muted-2);font-size:13px}
+@media(max-width:800px){
+  .platform-grid{grid-template-columns:1fr 1fr}
+  .platform-card-featured{grid-column:1/-1;min-height:280px}
+}
+@media(max-width:560px){
+  .download-content{padding-top:16px}
+  .platform-grid{grid-template-columns:1fr}
+  .platform-card-featured{grid-column:auto}
+  .platform-card{min-height:280px}
+  .latest-download{padding:20px 17px}
+}

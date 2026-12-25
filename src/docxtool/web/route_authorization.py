@@ -7,10 +7,23 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+import ipaddress
 from typing import Any
 
+from docxtool.web.request_params import parse_query_params
 
-DIRECT_ORIGIN_PATHS = frozenset({"/health", "/ready"})
+
+def _is_loopback_bind_host(bind_host: str) -> bool:
+    """Return true only for an explicitly loopback bind address."""
+    host = str(bind_host or "").strip().lower()
+    if host == "localhost":
+        return True
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
 def gateway_request_authorized(
@@ -20,12 +33,13 @@ def gateway_request_authorized(
     production_mode: bool,
     proxy_secret: str,
     compare_secret: Callable[[str, str], bool],
+    bind_host: str = "127.0.0.1",
 ) -> bool:
-    """Return whether one request may enter the backend outside development mode."""
-    if not production_mode or path in DIRECT_ORIGIN_PATHS:
+    """Require the public gateway in production or whenever the socket is non-loopback."""
+    if not production_mode and _is_loopback_bind_host(bind_host):
         return True
     token = headers.get("X-Proxy-Secret", "") if headers else ""
-    return compare_secret(token, proxy_secret)
+    return bool(token and compare_secret(token, proxy_secret))
 
 
 def set_preset_mutation_context(handler, context: dict[str, object]) -> None:
@@ -91,8 +105,8 @@ def require_preset_mutation(
     preset_mutation_context: Callable[..., dict[str, object]],
 ) -> bool:
     """传入 handler 和 URL，校验管理员或私人 preset 修改权限；返回是否允许继续。"""
-    admin_context = admin_request_context(parsed, handler.headers, handler.headers.get("Cookie", ""))
-    if admin_context.get("authorized"):
+    personal = parse_query_params(getattr(parsed, "query", "")).get("scope") == "personal"
+    if not personal and admin_request_context(parsed, handler.headers, handler.headers.get("Cookie", "")).get("authorized"):
         if not require_admin_post(parsed):
             return False
         set_preset_mutation_context(handler, preset_mutation_context(admin=True))

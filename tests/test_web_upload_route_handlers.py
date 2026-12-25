@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import io
+import logging
 from pathlib import Path
 
-from docxtool.web.upload_route_handlers import handle_upload_raw
+from docxtool.web.upload_route_handlers import _restore_connection_timeout, handle_upload_raw
 
 
 class FakeConnection:
@@ -158,7 +159,11 @@ def test_handle_upload_raw_rejects_banned_ip(tmp_path: Path) -> None:
     handle_upload_raw(handler, **kwargs)
 
     assert handler.responses == [("json_error_fields", ("IP_BANNED", "IP 已封禁", 403))]
-    assert logger.messages == [("warning", "[Security] banned ip blocked: 127.0.0.1")]
+    assert len(logger.messages) == 1
+    assert logger.messages[0][0] == "warning"
+    assert "安全策略禁止" in logger.messages[0][1]
+    assert "[WEB][upload] web.upload.security.ip_blocked" in logger.messages[0][1]
+    assert "127.0.0.1" not in logger.messages[0][1]
 
 
 def test_handle_upload_raw_returns_format_config_error(tmp_path: Path) -> None:
@@ -243,6 +248,61 @@ def test_handle_upload_raw_cleans_incomplete_upload(tmp_path: Path) -> None:
     assert not (tmp_path / "task-1" / "a.docx").exists()
 
 
+def test_response_disconnect_after_enqueue_does_not_delete_accepted_source(tmp_path: Path) -> None:
+    logger = FakeLogger()
+    kwargs = _default_kwargs(tmp_path, logger)
+    accepted = []
+    kwargs["enqueue_task"] = lambda *args, **kw: accepted.append(args[1]) or {"queue_position": 1}
+    handler = FakeHandler(b"accepted-file")
+
+    def disconnect(*_args, **_kwargs):
+        raise BrokenPipeError("simulated client disconnect")
+
+    handler._json = disconnect
+    handle_upload_raw(handler, **kwargs)
+    assert accepted == [str(tmp_path / "task-1" / "a.docx")]
+    assert (tmp_path / "task-1" / "a.docx").read_bytes() == b"accepted-file"
+    assert handler.responses == []
+    assert any("任务已成功入队" in message and "保留任务与源文件" in message for _, message in logger.messages)
+    assert any("web.upload.request.failed.diagnostic" in message for _, message in logger.messages)
+
+
+def test_upload_connection_timeout_failures_are_logged_without_socket_details(tmp_path: Path, caplog) -> None:
+    class BrokenRestoreConnection:
+        def settimeout(self, _value):
+            raise PermissionError("private socket details")
+
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.upload"):
+        _restore_connection_timeout(BrokenRestoreConnection(), 30)
+
+    restore_failure = next(
+        record for record in caplog.records
+        if getattr(record, "event", "") == "web.upload.connection_timeout.restore.failed"
+    )
+    assert restore_failure.error_type == "PermissionError"
+    assert restore_failure.exception_chain == "PermissionError"
+
+    kwargs = _default_kwargs(tmp_path, FakeLogger())
+    kwargs["logger"] = logging.getLogger("docx_tool.web.upload")
+    handler = FakeHandler(b"docx")
+
+    def fail_gettimeout():
+        raise OSError("private socket state")
+
+    handler.connection.gettimeout = fail_gettimeout
+    with caplog.at_level(logging.DEBUG, logger="docx_tool.web.upload"):
+        handle_upload_raw(handler, **kwargs)
+
+    read_failure = next(
+        record for record in caplog.records
+        if getattr(record, "event", "") == "web.upload.connection_timeout.read.failed"
+    )
+    assert read_failure.error_type == "OSError"
+    assert read_failure.exception_chain == "OSError"
+    assert "private socket details" not in caplog.text
+    assert "private socket state" not in caplog.text
+
+
 def test_handle_upload_raw_enqueues_successful_upload(tmp_path: Path) -> None:
     """上传成功时，处理器应校验 DOCX、启动 worker、入队并返回任务 payload。"""
     logger = FakeLogger()
@@ -268,4 +328,42 @@ def test_handle_upload_raw_enqueues_successful_upload(tmp_path: Path) -> None:
         )
     ]
     assert (tmp_path / "task-1" / "a.docx").read_bytes() == b"abcd"
-    assert any(level == "info" and "md5=" in message for level, message in logger.messages)
+    assert any(level == "info" and "DOCX 上传内容和安全校验完成" in message for level, message in logger.messages)
+    assert any("web.upload.queued" in message for _, message in logger.messages)
+    assert not any("md5=" in message or "anon=1" in message for _, message in logger.messages)
+
+
+def test_handle_upload_raw_passes_valid_browser_device_id_to_queue(tmp_path: Path) -> None:
+    logger = FakeLogger()
+    kwargs = _default_kwargs(tmp_path, logger)
+    captured = {}
+    original_enqueue = kwargs["enqueue_task"]
+
+    def capture_enqueue(*args, **values):
+        captured.update(values)
+        return original_enqueue(*args, **values)
+
+    kwargs["enqueue_task"] = capture_enqueue
+    handler = FakeHandler(b"abcd", headers={"X-DocxTool-Web-Device-ID": "device_1234567890"})
+
+    handle_upload_raw(handler, **kwargs)
+
+    assert captured["web_device_id"] == "device_1234567890"
+
+
+def test_handle_upload_raw_ignores_invalid_browser_device_id(tmp_path: Path) -> None:
+    logger = FakeLogger()
+    kwargs = _default_kwargs(tmp_path, logger)
+    captured = {}
+    original_enqueue = kwargs["enqueue_task"]
+
+    def capture_enqueue(*args, **values):
+        captured.update(values)
+        return original_enqueue(*args, **values)
+
+    kwargs["enqueue_task"] = capture_enqueue
+    handler = FakeHandler(b"abcd", headers={"X-DocxTool-Web-Device-ID": "anonymous:device_1234567890"})
+
+    handle_upload_raw(handler, **kwargs)
+
+    assert captured["web_device_id"] == ""

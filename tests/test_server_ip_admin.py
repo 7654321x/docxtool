@@ -4,6 +4,7 @@ import unittest
 from pathlib import Path
 
 from docxtool.web import app as server
+from docxtool.web.admin_web_pages import render_admin_web_page
 
 
 class IpAdminTest(unittest.TestCase):
@@ -69,10 +70,13 @@ class IpAdminTest(unittest.TestCase):
         server._save_limit_settings(False, 1800, 5)
         self.assertFalse(server._upload_limit_exceeded("203.0.113.8"))
 
-    def test_monitor_html_includes_upload_limit_form(self):
+    def test_runtime_page_includes_persisted_upload_limit_form(self):
         server._save_limit_settings(True, 1800, 5)
 
-        html = server._monitor_html(server.get_sql_stats())
+        html = render_admin_web_page(
+            section="runtime", stats={}, query={}, readiness={"ok": True},
+            runtime={}, limit=server._limit_settings(), csrf_input="",
+        )
 
         self.assertIn('action="/limit"', html)
         self.assertIn('name="window_seconds" value="1800"', html)

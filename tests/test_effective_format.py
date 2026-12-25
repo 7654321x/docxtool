@@ -1,11 +1,15 @@
 from __future__ import annotations
 
+import logging
+from types import SimpleNamespace
+
 from docx import Document
 from docx.enum.style import WD_STYLE_TYPE
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 from docx.shared import Pt
 
+from docxtool.document import effective_format
 from docxtool.document.importer import (
     ParagraphFeatures,
     SourceRun,
@@ -23,6 +27,30 @@ def _set_east_asia_font(run, name: str, ascii_name: str = "Arial") -> None:
     fonts.set(qn("w:eastAsia"), name)
     fonts.set(qn("w:ascii"), ascii_name)
     fonts.set(qn("w:hAnsi"), ascii_name)
+
+
+def test_invalid_theme_xml_logs_safe_fallback_without_document_content(caplog) -> None:
+    theme = SimpleNamespace(
+        partname="/word/theme/theme1.xml",
+        blob=b"<theme><broken></theme>",
+    )
+    paragraph = SimpleNamespace(
+        part=SimpleNamespace(package=SimpleNamespace(parts=[theme]))
+    )
+
+    with caplog.at_level(
+        logging.DEBUG,
+        logger="docx_tool.document.effective_format",
+    ):
+        assert effective_format._theme_fonts(paragraph) == {}
+
+    failure = next(
+        record for record in caplog.records
+        if getattr(record, "event", "") == "document.import.theme_fonts.read.failed"
+    )
+    assert failure.error_type == "XMLSyntaxError"
+    assert failure.exception_chain == "XMLSyntaxError"
+    assert "<theme>" not in caplog.text
 
 
 def test_effective_format_uses_direct_east_asia_font_and_preserves_boolean_unknown() -> None:

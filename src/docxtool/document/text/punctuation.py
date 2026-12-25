@@ -69,7 +69,8 @@ _ABBR_RE = re.compile(
 _DOT_RUN_RE = re.compile(r"\.{3,}")
 _DASH_RUN_RE = re.compile(r"-{2,}")
 _NUMBERING_MARKER_RE = re.compile(
-    r"(?m)^\s*(?:附件\s*[:：]\s*)?\d{1,3}(?P<marker>[.．])(?=\s*\S)"
+    r"(?m)^[^\S\r\n]*(?:附件[^\S\r\n]*[:：][^\S\r\n]*)?"
+    r"(?:\d{1,3}|[一二三四五六七八九十百]{1,5})(?P<marker>[.．])(?=[^\S\r\n]*\S)"
 )
 _DUPLICATE_NUMBERING_PUNCT_RE = re.compile(
     r"(?m)^\s*(?:附件\s*[:：]\s*)?\d{1,3}[.．](?P<extra>[.．。]+)(?=\s*\S)"

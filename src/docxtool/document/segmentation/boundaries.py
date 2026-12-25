@@ -218,6 +218,38 @@ def segment_boundary_candidates(
     return tuple(sorted(candidates, key=lambda item: (-item.confidence, item.raw_end)))
 
 
+def split_terminal_signature_spans(
+    source: str,
+    spans: list[Tuple[int, int]],
+    *,
+    is_tail_signature_org_func: Callable[[str], bool],
+    find_date_suffix_span_func: Callable[[str], Optional[Tuple[int, int]]],
+) -> list[Tuple[int, int]]:
+    """Release a terminal concatenated agency/date only with exact source ranges.
+
+    The caller must separately establish post-body, end-of-document context.
+    The lexical predicate does not itself decide signature semantics.
+    """
+    if len(spans) != 1:
+        return spans
+    start, end = spans[0]
+    text = source[start:end]
+    suffix = find_date_suffix_span_func(text)
+    if suffix is None:
+        return spans
+    date_start, date_end = suffix
+    org_start, org_end = trim_source_span(source, start, start + date_start)
+    date_abs_start, date_abs_end = trim_source_span(
+        source, start + date_start, start + date_end
+    )
+    if (
+        org_start >= org_end or date_abs_start >= date_abs_end
+        or not is_tail_signature_org_func(source[org_start:org_end])
+    ):
+        return spans
+    return [(org_start, org_end), (date_abs_start, date_abs_end)]
+
+
 def split_inline_heading_body_spans(
     source: str,
     start: int,

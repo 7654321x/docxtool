@@ -16,6 +16,7 @@ class RuntimeState:
     tasks_lock: threading.Lock
     task_queue: OrderedDict
     queue_condition: threading.Condition
+    task_reservations: set
     worker_state: dict
     workers_lock: threading.Lock
     worker_threads: list
@@ -34,6 +35,7 @@ def create_runtime_state() -> RuntimeState:
         tasks_lock=threading.Lock(),
         task_queue=OrderedDict(),
         queue_condition=threading.Condition(),
+        task_reservations=set(),
         worker_state={"started": False},
         workers_lock=threading.Lock(),
         worker_threads=[],

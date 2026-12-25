@@ -160,7 +160,7 @@ def _legacy_type(paragraph) -> ParagraphType:
         "heading4": ParagraphType.HEADING_4,
         "sign_org": ParagraphType.SIGNATURE_ORG,
         "sign_date": ParagraphType.SIGNATURE_DATE,
-        "addressing": ParagraphType.ADDRESSING,
+        "addressing": ParagraphType.RECIPIENT,
         "meeting_meta": ParagraphType.MEETING_META,
         "meeting_title_meta": ParagraphType.MEETING_TITLE_META,
         "date_line": ParagraphType.DATE_LINE,

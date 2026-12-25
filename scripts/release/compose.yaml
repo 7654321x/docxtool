@@ -1,0 +1,14 @@
+# Two architecture-native, disposable build/debug environments shared by UOS and Kylin.
+# These run Debian bullseye, not the actual UOS/Kylin operating system.
+name: docxtool-release-builders
+services:
+  linux_x86_64:
+    image: docxtool-release-linux-x86_64:py310-bullseye
+    platform: linux/amd64
+    profiles: ["linux"]
+    build: {context: ., dockerfile: Dockerfile.builder, args: {TARGET_OS: linux, TARGET_ARCH: x86_64}}
+  linux_aarch64:
+    image: docxtool-release-linux-aarch64:py310-bullseye
+    platform: linux/arm64
+    profiles: ["linux"]
+    build: {context: ., dockerfile: Dockerfile.builder, args: {TARGET_OS: linux, TARGET_ARCH: aarch64}}

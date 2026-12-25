@@ -6,7 +6,14 @@ from __future__ import annotations
 import functools
 from http.server import BaseHTTPRequestHandler
 
+from docxtool.web.admin_system_page import render_admin_system_page as _admin_system_render_page
+from docxtool.web.admin_wps_pages import render_wps_diagnostics_page
+from docxtool.web.admin_system_routes import handle_system_page as _admin_system_route_handle
+from docxtool.web.config import parse_int_env
 from docxtool.web.hooks import sync_app_namespace
+from docxtool.web.request_policy import prebody_rate_limit, request_body_limit
+from docxtool.web.server_metrics import collect_system_metrics as _server_metrics_collect
+from docxtool.wps_server.diagnostic_store import DiagnosticStore
 
 
 def _sync_from_app() -> None:
@@ -48,6 +55,15 @@ class Handler(BaseHTTPRequestHandler):
             authorize=self._require_public_gateway,
         )
 
+    def do_HEAD(self):
+        """无需传入数据，使用 GET 相同的路径解析并分派 HEAD 路由。"""
+        _handler_lifecycle_dispatch_http_method(
+            self,
+            route_path=_route_path,
+            dispatch=_dispatch_head,
+            authorize=self._require_public_gateway,
+        )
+
     def do_POST(self):
         """无需传入数据，解析当前路径并分派 POST 路由。"""
         _handler_lifecycle_dispatch_http_method(
@@ -55,6 +71,7 @@ class Handler(BaseHTTPRequestHandler):
             route_path=_route_path,
             dispatch=_dispatch_post,
             authorize=self._require_public_gateway,
+            preflight=self._request_cost_preflight,
         )
 
     def do_PUT(self):
@@ -64,6 +81,7 @@ class Handler(BaseHTTPRequestHandler):
             route_path=_route_path,
             dispatch=_dispatch_put,
             authorize=self._require_public_gateway,
+            preflight=self._request_cost_preflight,
         )
 
     def do_DELETE(self):
@@ -73,11 +91,23 @@ class Handler(BaseHTTPRequestHandler):
             route_path=_route_path,
             dispatch=_dispatch_delete,
             authorize=self._require_public_gateway,
+            preflight=self._request_cost_preflight,
         )
 
-    def _serve_html(self):
-        """无需传入数据，发送前端首页 HTML；页面缺失时返回 404。"""
-        _page_route_handle_frontend_index(self, load_index_html=_frontend_load_index_html)
+    def _serve_frontend_resource(self, relative_path: str, *, send_body: bool = True):
+        """传入受限相对路径，发送前端公开资源；非法路径或资源缺失时返回 404。"""
+        _page_route_handle_frontend_resource(
+            self,
+            relative_path=relative_path,
+            load_resource_bytes=_frontend_load_resource_bytes,
+            send_bytes=_handler_send_bytes_response,
+            send_body=send_body,
+            dev_mode=DOCXTOOL_DEV_MODE,
+        )
+
+    def _handle_frontend_dev_reload(self):
+        """开发模式下保持前端 SSE 刷新连接。"""
+        _page_route_handle_frontend_dev_reload(self, dev_mode=DOCXTOOL_DEV_MODE)
 
     def _serve_admin_login(self):
         """无需传入数据，发送管理员登录页面 HTML。"""
@@ -92,8 +122,40 @@ class Handler(BaseHTTPRequestHandler):
         _health_route_handle_ready(self, ready_payload=_ready_payload)
 
     def _handle_version(self):
-        """无需传入数据，发送版本信息 JSON 响应并返回 None。"""
-        _health_route_handle_version(self, version_payload=_version_payload)
+        """无需传入数据，仅发送公开兼容所需的版本字段。"""
+        _health_route_handle_version(
+            self,
+            version_payload=lambda: _build_public_version_payload(_version_payload()),
+        )
+
+    def _handle_client_config(self):
+        """无需传入数据，发送公开客户端配置 JSON（包含统一最大上传大小）。"""
+        max_mb = parse_int_env("MAX_UPLOAD_SIZE_MB", 10)
+        self._json({"max_upload_size_mb": max_mb})
+
+    def _handle_page_visit(self):
+        """记录不依赖注册账号的公开网页访问次数。"""
+        _page_visit_route_handle(
+            self,
+            origin_allowed=_anonymous_template_origin_allowed,
+            connect=_sql,
+            sql_lock=_SQL_LOCK,
+            now_func=_now_unix,
+        )
+
+    def _handle_paper_templates(self):
+        """无需传入数据，发送公开论文模板目录。"""
+        _paper_route_handle_templates(self, list_templates=_paper_templates_payload)
+
+    def _handle_paper_overlays_sync(self, parsed):
+        """传入已解析 URL，发送当前 owner 的 Paper overlay 增量。"""
+        self._parsed_query_params = self._request_params(parsed)
+        _paper_overlay_route_handle_sync(
+            self,
+            principal=_principal,
+            sync_overlays=_sync_paper_overlays,
+            optional_set_cookie_headers=_responses_optional_set_cookie_headers,
+        )
 
     def _handle_stats(self, parsed):
         """传入已解析 URL，通过管理员鉴权后发送监控统计 JSON。"""
@@ -126,12 +188,12 @@ class Handler(BaseHTTPRequestHandler):
             require_file_api=self._require_file_api, action=self._handle_upload_raw
         )
 
-    def _handle_status_route(self, task_id: str):
-        """传入任务 ID，通过文件 API 鉴权后发送任务状态响应。"""
+    def _handle_status_route(self, task_id: str, parsed=None, version: int = 1):
+        """传入任务 ID 与可选查询参数，通过文件 API 鉴权后发送任务状态响应。"""
         _protected_route_handle_file_api_resource(
             task_id,
             require_file_api=self._require_file_api,
-            action=self._handle_status,
+            action=lambda resource_id: self._handle_status(resource_id, parsed=parsed, version=version),
         )
 
     def _handle_download_route(self, file_id: str):
@@ -239,6 +301,24 @@ class Handler(BaseHTTPRequestHandler):
             action=self._handle_preset_delete,
         )
 
+    def _handle_paper_overlay_update_route(self, parsed, template_id: str):
+        """传入 Paper 模板 ID，通过私人资源鉴权后保存 overlay。"""
+        _protected_route_handle_preset_resource_mutation(
+            parsed,
+            template_id,
+            require_preset_mutation=self._require_paper_overlay_mutation,
+            action=self._handle_paper_overlay_update,
+        )
+
+    def _handle_paper_overlay_delete_route(self, parsed, template_id: str):
+        """传入 Paper 模板 ID，通过私人资源鉴权后删除 overlay。"""
+        _protected_route_handle_preset_resource_mutation(
+            parsed,
+            template_id,
+            require_preset_mutation=self._require_paper_overlay_mutation,
+            action=self._handle_paper_overlay_delete,
+        )
+
     def _admin_context_or_default(self):
         return _admin_access_context_or_default(getattr(self, "_admin_context", None))
 
@@ -322,15 +402,71 @@ class Handler(BaseHTTPRequestHandler):
             preset_mutation_context=_preset_mutation_context,
         )
 
+    def _require_paper_overlay_mutation(self, parsed) -> bool:
+        """传入已解析 URL，校验私人 Paper overlay 修改权限。"""
+        if not self._require_preset_mutation(parsed):
+            return False
+        if getattr(self, "_preset_admin", False):
+            self._json_error("PAPER_OVERLAY_PRIVATE_ONLY", "论文格式覆盖只允许私人账户修改", 403)
+            return False
+        return True
+
     def _require_file_api(self) -> bool:
         """无需传入数据，校验文件 API 访问权限；失败时发送代理密钥错误。"""
         return _route_auth_require_file_api(self, file_api_authorized=_file_api_authorized)
 
     def _require_public_gateway(self, path: str) -> bool:
         """传入规范化路径，拒绝绕过公共网关的生产业务请求。"""
+        if path == "/__dev/reload" and not DOCXTOOL_DEV_MODE:
+            self.send_error(404)
+            return False
         if _gateway_request_authorized(self.headers, path):
             return True
         self._json_error("PUBLIC_GATEWAY_REQUIRED", "需要通过公共网关访问", 403)
+        return False
+
+    def _request_cost_preflight(self, path: str) -> bool:
+        """在读取请求体之前执行统一体积上限和高风险入口 IP 限流。"""
+        limit = request_body_limit(path, self.command, upload_limit=MAX_SIZE)
+        if limit is not None:
+            raw_length = self.headers.get("Content-Length", "0")
+            try:
+                length = int(raw_length or 0)
+            except (TypeError, ValueError):
+                self._json_error("INVALID_CONTENT_LENGTH", "请求体长度无效", 400)
+                return False
+            if length < 0:
+                self._json_error("INVALID_CONTENT_LENGTH", "请求体长度无效", 400)
+                return False
+            if length > limit:
+                self._json_error("REQUEST_BODY_TOO_LARGE", "请求体过大", 413)
+                return False
+
+        policy = prebody_rate_limit(path)
+        if policy is None:
+            return True
+        # Only honor forwarded client-IP headers when this same request already
+        # carries a valid public-gateway credential. Origin-direct traffic via
+        # the co-located reverse proxy is rate-limited by its socket peer and
+        # cannot rotate CF-Connecting-IP to evade the pre-body gate.
+        if _gateway_request_authorized(self.headers, path):
+            ip = _client_ip(self.headers, self.client_address)
+        else:
+            ip = self.client_address[0] if self.client_address else ""
+        allowed, retry_after = _auth_rate_allow(
+            policy.scope,
+            ip,
+            policy.window_seconds,
+            policy.limit,
+        )
+        if allowed:
+            return True
+        self._json_error(
+            "RATE_LIMITED",
+            f"请求过于频繁，请在 {retry_after} 秒后重试",
+            429,
+            retry_after=retry_after,
+        )
         return False
 
     def _parsed_url(self):
@@ -423,7 +559,10 @@ class Handler(BaseHTTPRequestHandler):
         )
 
     def _handle_wps_api(self, action: str):
-        """传入 WPS API 动作，执行独立账号或排版授权请求。"""
+        """按 WPS 公网接口动作分派，诊断入库使用独立存储。"""
+        diagnostic_store = None
+        if action == "machine_format_diagnostic":
+            diagnostic_store = DiagnosticStore(LOG_DIR, min_free_bytes=MIN_FREE_DISK_BYTES)
         _wps_route_handle_action(
             self,
             action,
@@ -433,6 +572,8 @@ class Handler(BaseHTTPRequestHandler):
             now_func=_now_unix,
             client_ip_func=_client_ip,
             rate_allow=_auth_rate_allow,
+            client_location_func=_client_location,
+            diagnostic_store=diagnostic_store,
         )
 
     def _handle_admin_workspace(self, parsed):
@@ -446,25 +587,44 @@ class Handler(BaseHTTPRequestHandler):
             wps_connect=_wps_sql,
             wps_lock=_WPS_SQL_LOCK,
             now_func=_now_unix,
+            growth_data=_admin_growth_data,
             ready_payload=_ready_payload,
             csrf_input=_csrf_hidden_input,
             render_page=_admin_workspace_render_home,
         )
 
+    def _handle_admin_system(self, parsed):
+        """发送经过管理员 Session 鉴权的服务器监控页面。"""
+        _admin_system_route_handle(
+            self,
+            parsed,
+            require_admin=self._require_workspace_admin,
+            collect_metrics=lambda: _server_metrics_collect(
+                web_database_path=_DB_PATH,
+                wps_database_path=_WPS_DB_PATH,
+                log_directory=LOG_DIR,
+                upload_directory=UPLOAD_DIR,
+                output_directory=OUTPUT_DIR,
+                runtime=_version_payload(),
+                readiness=_ready_payload(),
+                worker_threads=WORKER_THREADS,
+                workers_lock=WORKERS_LOCK,
+            ),
+            csrf_input=_csrf_hidden_input,
+            render_page=_admin_system_render_page,
+        )
+
     def _handle_admin_web(self, parsed, section: str = "tasks"):
         """发送共享 shell 中的网页业务二级页面。"""
+
+        if section == "logs":
+            task_id = _admin_workspace_task_id_from_query(parsed)
+            target = _admin_workspace_log_compat_target(task_id) if task_id else "/admin/web/tasks"
+            self._redirect_legacy_admin_to_workspace(parsed, target)
+            return
         if section == "security" and self._query_ip(parsed):
             _protected_route_handle_admin(
                 parsed, require_admin=self._require_workspace_admin, action=self._handle_ip_detail
-            )
-            return
-        task_id = _admin_workspace_task_id_from_query(parsed) if section == "logs" else ""
-        if task_id:
-            _protected_route_handle_admin_resource(
-                parsed,
-                task_id,
-                require_admin=self._require_workspace_admin,
-                action=self._handle_log,
             )
             return
         _admin_workspace_route_handle_web(
@@ -479,6 +639,19 @@ class Handler(BaseHTTPRequestHandler):
             limit_settings=_limit_settings,
             csrf_input=_csrf_hidden_input,
             render_page=_admin_workspace_render_web,
+            task_detail=get_admin_task_detail,
+            task_log=_admin_task_log_data,
+        )
+
+    def _handle_admin_growth(self, parsed):
+        """发送网页访问次数与 WPS 设备身份分别统计的增长页。"""
+        _admin_workspace_route_handle_growth(
+            self,
+            parsed,
+            require_admin=self._require_workspace_admin,
+            growth_data=_admin_growth_data,
+            csrf_input=_csrf_hidden_input,
+            render_page=_admin_growth_render_page,
         )
 
     def _handle_admin_wps_overview(self, parsed):
@@ -494,6 +667,16 @@ class Handler(BaseHTTPRequestHandler):
             render_page=_admin_workspace_render_wps_overview,
         )
 
+    def _handle_admin_wps_machines(self, parsed):
+        """Administrator-only read view for public machine-code labels."""
+        _wps_admin_route_handle_machines(
+            self, parsed,
+            require_admin=self._require_workspace_admin,
+            wps_connect=_wps_sql, wps_lock=_WPS_SQL_LOCK,
+            csrf_input=_csrf_hidden_input,
+            render_page=_admin_workspace_render_machines,
+        )
+
     def _handle_admin_wps_users(self, parsed):
         """发送 WPS 用户列表。"""
         _wps_admin_route_handle_users(
@@ -505,22 +688,12 @@ class Handler(BaseHTTPRequestHandler):
             now_func=_now_unix,
             csrf_input=_csrf_hidden_input,
             render_page=_admin_workspace_render_users,
-            mutations_enabled=_WPS_ADMIN_MUTATIONS_ENABLED,
+            mutations_enabled=False,  # Machine-only mode: historical account data are read-only.
         )
 
     def _handle_admin_wps_devices(self, parsed):
-        """发送 WPS 设备列表。"""
-        _wps_admin_route_handle_devices(
-            self,
-            parsed,
-            require_admin=self._require_workspace_admin,
-            wps_connect=_wps_sql,
-            wps_lock=_WPS_SQL_LOCK,
-            now_func=_now_unix,
-            csrf_input=_csrf_hidden_input,
-            render_page=_admin_workspace_render_devices,
-            mutations_enabled=_WPS_ADMIN_MUTATIONS_ENABLED,
-        )
+        """Keep the legacy device URL as an alias for canonical machine-identity management."""
+        self._handle_admin_wps_users(parsed)
 
     def _handle_admin_wps_tasks(self, parsed):
         """发送 WPS 排版请求列表。"""
@@ -532,6 +705,9 @@ class Handler(BaseHTTPRequestHandler):
             wps_lock=_WPS_SQL_LOCK,
             csrf_input=_csrf_hidden_input,
             render_page=_admin_workspace_render_tasks,
+            now_func=_now_unix,
+            diagnostic_store=DiagnosticStore(LOG_DIR),
+            render_diagnostics=render_wps_diagnostics_page,
         )
 
     def _handle_admin_wps_user(self, parsed, user_id: str):
@@ -546,7 +722,7 @@ class Handler(BaseHTTPRequestHandler):
             now_func=_now_unix,
             csrf_input=_csrf_hidden_input,
             render_page=_admin_workspace_render_user,
-            mutations_enabled=_WPS_ADMIN_MUTATIONS_ENABLED,
+            mutations_enabled=False,  # Machine-only mode: historical account data are read-only.
         )
 
     def _handle_admin_wps_user_status(self, parsed, user_id: str):
@@ -560,7 +736,7 @@ class Handler(BaseHTTPRequestHandler):
             wps_connect=_wps_sql,
             wps_lock=_WPS_SQL_LOCK,
             now_func=_now_unix,
-            mutations_enabled=_WPS_ADMIN_MUTATIONS_ENABLED,
+            mutations_enabled=False,  # Machine-only mode: historical account data are read-only.
         )
 
     def _handle_admin_wps_device_status(self, parsed, device_id: str):
@@ -574,7 +750,7 @@ class Handler(BaseHTTPRequestHandler):
             wps_connect=_wps_sql,
             wps_lock=_WPS_SQL_LOCK,
             now_func=_now_unix,
-            mutations_enabled=_WPS_ADMIN_MUTATIONS_ENABLED,
+            mutations_enabled=False,  # Machine-only mode: historical account data are read-only.
         )
 
     def _handle_admin_wps_user_password_reset(self, parsed, user_id: str):
@@ -588,7 +764,7 @@ class Handler(BaseHTTPRequestHandler):
             wps_connect=_wps_sql,
             wps_lock=_WPS_SQL_LOCK,
             now_func=_now_unix,
-            mutations_enabled=_WPS_ADMIN_MUTATIONS_ENABLED,
+            mutations_enabled=False,  # Machine-only mode: historical account data are read-only.
         )
 
     def _handle_admin_wps_user_notification(self, parsed, user_id: str):
@@ -602,7 +778,7 @@ class Handler(BaseHTTPRequestHandler):
             wps_connect=_wps_sql,
             wps_lock=_WPS_SQL_LOCK,
             now_func=_now_unix,
-            mutations_enabled=_WPS_ADMIN_MUTATIONS_ENABLED,
+            mutations_enabled=False,  # Machine-only mode: historical account data are read-only.
         )
 
     def _handle_admin_wps_user_delete(self, parsed, user_id: str):
@@ -616,7 +792,7 @@ class Handler(BaseHTTPRequestHandler):
             wps_connect=_wps_sql,
             wps_lock=_WPS_SQL_LOCK,
             now_func=_now_unix,
-            mutations_enabled=_WPS_ADMIN_MUTATIONS_ENABLED,
+            mutations_enabled=False,  # Machine-only mode: historical account data are read-only.
         )
 
     def _handle_upload_raw(self):
@@ -670,10 +846,12 @@ class Handler(BaseHTTPRequestHandler):
             storage_capacity_error=lambda error: _responses_storage_capacity_error(
                 str(getattr(error, "code", ""))
             ),
+            try_reserve_task_slot=_try_reserve_task_slot,
+            release_task_reservation=_release_task_reservation,
         )
 
-    def _handle_status(self, task_id: str):
-        """传入任务 ID，发送公开任务状态或稳定错误响应。"""
+    def _handle_status(self, task_id: str, parsed=None, version: int = 1):
+        """传入任务 ID 与可选查询参数，发送公开任务状态或稳定错误响应。"""
         _task_route_handle_status(
             self,
             task_id,
@@ -681,7 +859,8 @@ class Handler(BaseHTTPRequestHandler):
             invalid_task_id_error=_responses_invalid_task_id_error,
             task_not_found_error=_responses_task_not_found_error,
             principal=_principal,
-            public_task_state=_public_task_state,
+            public_task_state=lambda resource_id, owner_id: _public_task_state(resource_id, owner_id, version=version),
+            parsed=parsed,
         )
 
     def _handle_download(self, task_id: str):
@@ -780,6 +959,16 @@ class Handler(BaseHTTPRequestHandler):
             optional_set_cookie_headers=_responses_optional_set_cookie_headers,
         )
 
+    def _handle_presets_sync(self, parsed):
+        """传入已解析 URL，发送当前 owner 的模板增量同步包。"""
+        self._parsed_query_params = self._request_params(parsed)
+        _preset_route_handle_sync(
+            self,
+            principal=_principal,
+            sync_presets=_sync_presets,
+            optional_set_cookie_headers=_responses_optional_set_cookie_headers,
+        )
+
     def _handle_preset_detail(self, preset_id: str):
         """传入模板 ID，发送单个 preset 或稳定错误响应。"""
         _preset_route_handle_detail(
@@ -816,6 +1005,24 @@ class Handler(BaseHTTPRequestHandler):
             preset_id,
             delete_preset=_delete_preset,
             preset_error_from_exception=_preset_error_from_exception,
+            optional_set_cookie_headers=_responses_optional_set_cookie_headers,
+        )
+
+    def _handle_paper_overlay_update(self, template_id: str):
+        """传入 Paper 模板 ID，根据请求体保存 overlay。"""
+        _paper_overlay_route_handle_upsert(
+            self,
+            template_id,
+            upsert_overlay=_upsert_paper_overlay,
+            optional_set_cookie_headers=_responses_optional_set_cookie_headers,
+        )
+
+    def _handle_paper_overlay_delete(self, template_id: str):
+        """传入 Paper 模板 ID，根据请求体删除 overlay。"""
+        _paper_overlay_route_handle_delete(
+            self,
+            template_id,
+            delete_overlay=_delete_paper_overlay,
             optional_set_cookie_headers=_responses_optional_set_cookie_headers,
         )
 

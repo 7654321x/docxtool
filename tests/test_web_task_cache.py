@@ -28,7 +28,7 @@ def test_prune_task_cache_uses_minimum_of_runtime_limits() -> None:
     assert list(tasks) == ["c", "d"]
 
 
-def test_prune_task_cache_preserves_existing_grouped_order_policy() -> None:
+def test_prune_task_cache_never_evicts_active_tasks_for_terminal_history() -> None:
     tasks = _tasks(
         ("old-processing", "processing"),
         ("old-done", "done"),
@@ -40,7 +40,22 @@ def test_prune_task_cache_preserves_existing_grouped_order_policy() -> None:
     removed = prune_task_cache(tasks, max_tasks=3, max_cached_tasks=3)
 
     assert removed == 2
-    assert list(tasks) == ["new-processing", "old-done", "new-done"]
+    assert list(tasks) == ["old-processing", "new-queued", "new-processing"]
+
+
+def test_prune_task_cache_keeps_active_tasks_even_when_they_exceed_limit() -> None:
+    tasks = _tasks(
+        ("queued", "queued"),
+        ("processing-a", "processing"),
+        ("done-a", "done"),
+        ("processing-b", "processing"),
+        ("done-b", "error"),
+    )
+
+    removed = prune_task_cache(tasks, max_tasks=1, max_cached_tasks=1)
+
+    assert removed == 2
+    assert list(tasks) == ["queued", "processing-a", "processing-b"]
 
 
 def test_prune_task_cache_never_uses_less_than_one_slot() -> None:

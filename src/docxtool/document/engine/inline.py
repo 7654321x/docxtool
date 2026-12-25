@@ -10,7 +10,7 @@ import copy
 from collections.abc import Callable
 
 from docx.enum.text import WD_BREAK
-from docx.shared import Pt
+from docxtool.document.engine.typography import apply_run_style
 
 
 def copy_run_style(src_run, dst_run) -> None:
@@ -55,12 +55,13 @@ def segment_writer(para, *, set_run_fonts: Callable | None = None):
             copy_run_style(base_run, run)
         used_base = True
         run.text = text
-        if cn_font and set_run_fonts is not None:
-            set_run_fonts(run, cn_font=cn_font, en_font="Times New Roman")
-        if size_pt is not None:
-            run.font.size = Pt(size_pt)
-        if bold is not None:
-            run.font.bold = bold
+        apply_run_style(
+            run,
+            cn_font=cn_font if set_run_fonts is not None else None,
+            size_pt=size_pt,
+            bold=bold,
+            font_writer=set_run_fonts,
+        )
         return run
 
     return write

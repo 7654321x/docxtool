@@ -1,0 +1,17 @@
+<customUI xmlns="http://schemas.microsoft.com/office/2006/01/customui" onLoad="OnAddinLoad">
+  <ribbon>
+    <tabs>
+      <tab id="docxtoolTab" label="一键排版">
+        <group id="docxtoolPanel" label="一键排版">
+          <button id="apply" getLabel="GetApplyLabel" onAction="OnAction" getEnabled="GetActionEnabled" getImage="GetImage" size="large"/>
+          <button id="cancel_apply" label="取消排版" getVisible="GetCancelVisible" onAction="OnAction" getEnabled="GetActionEnabled" getImage="GetImage" size="large"/>
+          <button id="format_settings" label="格式设置" onAction="OnAction" getEnabled="GetActionEnabled" getImage="GetImage" size="large"/>
+          <button id="preview" label="预览格式" onAction="OnAction" getEnabled="GetActionEnabled" getImage="GetImage" size="large"/>
+          <button id="clear_preview" label="清除预览" onAction="OnAction" getEnabled="GetActionEnabled" getImage="GetImage" size="large"/>
+          <button id="add_letterhead" label="添加版头" onAction="OnAction" getEnabled="GetActionEnabled" getImage="GetImage" size="large"/>
+          <button id="optional_tools" getLabel="GetOptionalToolsLabel" getVisible="GetOptionalToolsVisible" onAction="OnAction" getEnabled="GetActionEnabled" getImage="GetImage" size="large"/>
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>

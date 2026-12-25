@@ -113,8 +113,13 @@ def auth_logout_extra_headers(clear_user_cookie_header: str) -> list[tuple[str, 
 def auth_me_data(principal: Mapping[str, object] | None) -> dict:
     """传入当前 principal 字典，返回 /auth/me 的 data 响应体。"""
     current = principal or {}
-    data = {"authenticated": bool(current.get("authenticated")), "user": None, "csrf_token": None}
-    if current.get("authenticated"):
+    authenticated = bool(current.get("authenticated"))
+    owner_id = str(current.get("owner_id", "") or "")
+    namespace = f"user:{current.get('user_id', '')}" if authenticated else (f"anonymous:{owner_id}" if owner_id else "")
+    data = {"authenticated": authenticated, "user": None, "csrf_token": None}
+    if owner_id:
+        data["account_namespace"] = namespace
+    if authenticated:
         data["user"] = public_user_data(current.get("user_id", ""), current.get("username", ""), current.get("display_name", ""))
         data["csrf_token"] = current.get("csrf_token")
     return data

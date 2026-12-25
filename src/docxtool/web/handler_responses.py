@@ -31,6 +31,31 @@ def send_redirect_response(
     handler.end_headers()
 
 
+def send_bytes_response(
+    handler: Any,
+    *,
+    body: bytes,
+    mime: str,
+    status: int = 200,
+    cors_headers: Callable[[], None],
+    security_headers: Callable[[], None],
+    extra_headers=None,
+    content_length: int | None = None,
+) -> None:
+    """传入 handler、字节内容和 MIME，按指定类型发送响应；空字节仅发送响应头。
+
+    HEAD 场景传 content_length 表示对应 GET 正文的字节长度，正文保持为空。
+    """
+    handler.send_response(status)
+    for key, value in text_response_headers(mime, len(body) if content_length is None else content_length, extra_headers):
+        handler.send_header(key, value)
+    cors_headers()
+    security_headers()
+    handler.end_headers()
+    if body:
+        handler.wfile.write(body)
+
+
 def send_text_response(
     handler: Any,
     *,

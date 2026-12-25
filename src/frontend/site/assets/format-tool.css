@@ -1,0 +1,114 @@
+/* The editor uses the shared paper-white surfaces and green action color.
+   All formatting logic, dialog ownership and DOM action hooks remain unchanged. */
+.format-shell{--workspace-width:min(1360px,calc(100% - 48px));background:var(--bg)}
+.format-shell .site-header{position:relative;inset:auto}
+.format-shell .site-header>.container{width:var(--workspace-width);max-width:none;min-height:76px}
+.format-brand-group{display:flex;align-items:center;gap:16px}
+.format-brand-group h1{margin:0;color:var(--text);font-size:18px;font-weight:700;line-height:1.3;white-space:nowrap}
+.format-shell .navlinks{margin-left:auto;margin-right:0}
+.format-shell .navlinks a{border-radius:999px}
+.format-shell .navlinks a[href="/"]{display:none}
+.format-page{min-height:calc(100dvh - 76px);padding:24px 0 48px;background:var(--bg)}
+.format-fullwidth-container{width:var(--workspace-width);max-width:none;margin:0 auto}
+.format-workspace{display:flex;flex-direction:column;gap:12px;min-height:0;margin:0;overflow:visible;border:0;background:transparent;box-shadow:none}
+.format-vue-shell{display:contents}
+.format-type-panel{display:block;align-self:flex-start;padding:3px;border:1px solid var(--line);border-radius:16px;background:var(--surface)}
+.format-type-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:4px;margin:0}
+.format-type-tab{display:flex;align-items:center;justify-content:center;gap:8px;min-width:0;min-height:44px;padding:6px 16px;border:1px solid transparent;border-radius:12px;background:transparent;color:var(--muted);font-size:14px;font-weight:700;transition:background-color var(--motion-fast),color var(--motion-fast),border-color var(--motion-fast)}
+.format-type-tab:hover:not(:disabled){background:var(--bg-soft);color:var(--primary)}
+.format-type-tab.active{border-color:var(--focus);background:var(--primary-bg);color:var(--primary)}
+.format-type-tab.active:hover:not(:disabled){border-color:var(--primary)}
+.format-type-tab-icon{display:grid;place-items:center;width:22px;height:22px;border:1px solid currentColor;border-radius:7px;font-size:12px;font-weight:700}
+.format-type-tab:disabled{opacity:.58;cursor:wait}
+.format-upload-section{display:flex;flex-direction:column;container:format-editor / inline-size;padding:16px 20px 14px;border:1px solid var(--line);border-radius:18px;background:var(--surface)}
+.format-input-header{display:flex;align-items:center;justify-content:space-between;gap:8px 14px;padding-bottom:10px;border-bottom:1px solid var(--line)}
+.format-input-tabs{display:flex;align-items:center;gap:8px}
+.format-input-tabs button{min-height:44px;padding:0 20px;border:1px solid transparent;border-radius:999px;background:transparent;color:var(--muted);font-size:14px;font-weight:700;transition:background-color var(--motion-fast),color var(--motion-fast)}
+.format-input-tabs button:hover:not(:disabled){background:var(--bg-soft);color:var(--primary)}
+.format-input-tabs button.active{border-color:var(--focus);background:var(--primary-bg);color:var(--primary)}
+@container format-editor (max-width:620px){
+ .format-input-header{flex-wrap:wrap}
+ .format-input-tabs{flex:1 1 auto}
+ .format-input-tabs button{padding-inline:10px}
+ .format-clear{margin-left:auto}
+}
+.format-clear{min-height:44px;padding:0 13px;border:0;border-radius:999px;background:transparent;color:var(--muted);font-size:13px}
+.format-clear:hover:not(:disabled){background:var(--bg-soft);color:#a13242}
+.format-clear:disabled{opacity:.5;cursor:not-allowed}
+.format-text-editor{display:block;width:100%;min-height:clamp(248px,31dvh,360px);margin:12px 0 0;padding:18px 20px;border:1px solid var(--control-line);border-radius:12px;background:var(--surface);color:var(--text);font-family:"Microsoft YaHei","PingFang SC","Noto Sans SC",sans-serif;font-size:16px;line-height:1.85;resize:vertical;white-space:pre-wrap;transition:border-color var(--motion-fast)}
+.format-text-editor::placeholder{color:var(--muted)}
+.format-text-editor:focus{border-color:var(--primary)}
+.format-input-info{display:flex;justify-content:space-between;gap:2px 12px;flex-wrap:wrap;padding:8px 2px 0;color:var(--muted);font-size:12px;line-height:1.6}
+.format-input-info span:first-child{font-variant-numeric:tabular-nums}
+.format-editor-tip{margin-top:10px;padding:10px 13px;border-radius:10px;background:#fff9ea;color:#805d24;font-size:12px;line-height:1.6}
+.format-editor-error{margin-top:10px;padding:10px 13px;border-radius:10px;background:#fff1f2;color:#b3243e;font-size:13px}
+.format-local-preview{grid-column:1/-1;min-width:0;max-height:270px;overflow:auto;padding:14px 16px;border:1px solid var(--line);border-radius:12px;background:var(--surface);scroll-margin-block:16px;animation:format-preview-in 160ms ease-out}
+.format-local-preview:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.format-preview-heading{display:flex;gap:3px 12px;align-items:baseline;flex-wrap:wrap;margin-bottom:8px;color:var(--text)}
+.format-preview-heading h2{margin:0;font-size:14px;line-height:1.5}
+.format-preview-heading small{font-size:12px;color:var(--muted);font-weight:400}
+.format-preview-line{min-height:20px;white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.8}
+.format-preview-truncated{margin-top:8px;font-size:12px;color:var(--muted)}
+.format-upload-section .dropzone{width:100%;min-height:clamp(266px,33dvh,378px);margin-top:12px;border-color:var(--control-line);border-radius:12px;background:var(--bg);transition:border-color var(--motion-fast),background-color var(--motion-fast)}
+.format-upload-section .dropzone:hover,.format-upload-section .dropzone.drag{border-color:var(--primary);background:var(--primary-bg);transform:none;box-shadow:none}
+.format-upload-section .dropzone .upload-icon{transform:none;box-shadow:none}
+.format-upload-section .upload-icon{width:62px;height:62px;background:var(--primary-bg);color:var(--primary);font-size:32px}
+.format-upload-section .dropzone h3{max-width:95%;overflow-wrap:anywhere}
+.format-template-control{display:flex;align-items:center;gap:10px;min-width:0;max-width:460px}
+.format-template-control .format-rule-panel{min-width:0;flex:1}
+.format-template-control .home-rule-select{height:46px;border-color:var(--control-line);border-radius:12px;background:var(--surface);color:var(--text);font-size:14px}
+.format-template-control .home-rule-select:focus-visible{outline:3px solid var(--focus);outline-offset:2px}
+.format-settings-panel{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:12px 20px;padding:12px 20px;border:1px solid var(--line);border-radius:16px;background:var(--bg-soft)}
+#formatActionsHost{display:contents}
+.format-vue-primary-actions{display:flex;align-items:center;justify-content:flex-end;gap:10px;margin:0}
+.format-vue-primary-actions .btn{width:auto;min-height:44px;padding:0 19px;border-radius:999px;font-size:14px}
+.format-vue-primary-actions .btn-primary{padding:0 26px}
+.format-vue-primary-actions .btn-primary:disabled{border-color:var(--line);background:var(--line);color:var(--muted);opacity:1}
+.format-settings-panel #formatRuleNotice{grid-column:1/-1;margin:0;min-width:0}
+.format-settings-panel #formatStatusApp{grid-column:1/-1;min-width:0}
+.format-settings-panel #formatStatusApp:empty{display:none}
+.format-settings-panel .format-status-stack{width:100%}
+.format-settings-panel .format-status-card{padding:16px;border-color:var(--line);border-radius:14px;background:var(--surface)}
+.format-status-card{scroll-margin-block:16px}
+.format-status-card:focus-visible{outline:2px solid var(--primary);outline-offset:2px}
+.format-settings-panel .format-status-card .format-sidebar-card-head{margin-bottom:0}
+.format-settings-panel .format-completion-inline{margin-top:10px}
+.format-vue-sr-only{position:absolute!important;width:1px!important;height:1px!important;overflow:hidden!important;clip:rect(0 0 0 0)!important;white-space:nowrap!important}
+.format-vue-loading{grid-column:auto;min-height:360px}
+@keyframes format-preview-in{
+ from{opacity:.7;transform:translateY(-4px)}
+ to{opacity:1;transform:translateY(0)}
+}
+@media(max-width:900px){
+ .format-shell{--workspace-width:calc(100% - 32px)}
+}
+@media(max-width:760px){
+ .format-settings-panel{grid-template-columns:minmax(0,1fr);align-items:stretch}
+ .format-template-control{max-width:none}
+ .format-vue-primary-actions{width:100%}
+ .format-vue-primary-actions .btn-primary{flex:1}
+}
+@media(max-width:640px){
+ .format-shell{--workspace-width:calc(100% - 24px)}
+ .format-page{min-height:calc(100dvh - 64px);padding:16px 0 24px}
+ .format-brand-group{gap:10px}
+ .format-brand-group h1{font-size:16px}
+ .format-shell .site-header>.container{min-height:64px}
+ .format-type-panel{align-self:stretch}
+ .format-upload-section{padding:12px;border-radius:16px}
+ .format-input-header{gap:4px;padding-bottom:8px}
+ .format-text-editor{min-height:clamp(200px,30dvh,300px);padding:14px}
+ .format-upload-section .dropzone{min-height:clamp(218px,32dvh,318px)}
+ .format-input-tabs{gap:2px}
+ .format-input-tabs button{padding:0 12px;font-size:13px}
+ .format-clear{padding:0 9px}
+ .format-settings-panel{padding:12px;gap:10px}
+ .format-vue-primary-actions{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;position:static;margin:0;padding:0;border:0;background:transparent;box-shadow:none}
+ .format-vue-primary-actions .btn{min-width:0;padding:0 10px;font-size:12px;white-space:normal}
+ .format-vue-primary-actions .btn-primary{grid-column:1/-1;min-height:48px;font-size:14px}
+}
+@media(prefers-reduced-motion:reduce){
+ .format-local-preview{animation:none}
+ .format-type-tab,.format-text-editor,.format-input-tabs button,.format-upload-section .dropzone,.format-upload-section .upload-icon,.format-vue-primary-actions .btn{transition:none}
+ .format-vue-primary-actions .btn{transform:none}
+}

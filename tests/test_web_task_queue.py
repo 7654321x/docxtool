@@ -26,7 +26,7 @@ def test_enqueue_task_persists_record_then_memory_queue(tmp_path: Path) -> None:
 
     def record_task_queued(task_id: str, _ip: str, _ua: str, _name: str, file_size: int, **kwargs) -> None:
         """传入 queued 任务字段，记录调用顺序并返回 None。"""
-        calls.append(("record", (task_id, file_size, kwargs["preset_id"], kwargs["owner_id"])))
+        calls.append(("record", (task_id, file_size, kwargs["preset_id"], kwargs["owner_id"], kwargs["format_mode"], kwargs["web_device_id"])))
 
     def task_queue_info(task_id: str) -> dict:
         """传入任务 ID，记录队列已经可见并返回队列位置。"""
@@ -40,9 +40,10 @@ def test_enqueue_task_persists_record_then_memory_queue(tmp_path: Path) -> None:
         "127.0.0.1",
         "ua",
         format_config={"styles": [1]},
-        request_meta={"preset_id": "p1", "preset_name": "默认", "processing_mode": "smart"},
+        request_meta={"preset_id": "p1", "preset_name": "默认", "processing_mode": "smart", "format_mode": "paper"},
         compatibility_warnings=[{"code": "compat"}],
         owner_id="owner-1",
+        web_device_id="device_1234567890",
         task_queue=task_queue,
         queue_cond=queue_cond,
         tasks=tasks,
@@ -58,7 +59,7 @@ def test_enqueue_task_persists_record_then_memory_queue(tmp_path: Path) -> None:
 
     assert info == {"queue_position": 1, "task_id": "task-1"}
     assert calls == [
-        ("record", ("task-1", 4, "p1", "owner-1")),
+        ("record", ("task-1", 4, "p1", "owner-1", "paper", "device_1234567890")),
         ("queue_visible", ["task-1"]),
         ("prune", ""),
     ]
@@ -68,11 +69,13 @@ def test_enqueue_task_persists_record_then_memory_queue(tmp_path: Path) -> None:
         "127.0.0.1",
         "ua",
         {"styles": [1]},
-        {"preset_id": "p1", "preset_name": "默认", "processing_mode": "smart"},
+        {"preset_id": "p1", "preset_name": "默认", "processing_mode": "smart", "format_mode": "paper"},
     )
     assert tasks["task-1"]["status"] == "queued"
     assert tasks["task-1"]["queued_at"] == 123.0
     assert tasks["task-1"]["compatibility_warnings"] == [{"code": "compat"}]
+    assert tasks["task-1"]["format_mode"] == "paper"
+    assert tasks["task-1"]["web_device_id"] == "device_1234567890"
 
 
 def test_enqueue_task_full_does_not_persist_record() -> None:

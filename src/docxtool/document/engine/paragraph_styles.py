@@ -1,8 +1,10 @@
 """Paragraph style-id and renderer invariant helpers.
 
-本模块只负责输出 DOCX 段落的样式 ID、keepNext 标记和渲染后正文
-不变量检查。它不决定段落类型，只把已经确定的 type_id 映射到
-Renderer 的 DCT 样式。
+本模块负责把已经确定的 type_id 映射到当前 style profile 的最终 style ID，
+并维护 keepNext 标记和渲染后正文不变量；它不决定段落类型。当前可解析
+`docxtool`、`wps_builtin` 和 `wps_docxtool` profile，其中 builtin profile
+以 `wps_builtin` 输出 WPS 正式排版的 `Normal`、`Heading1`—`Heading4`；
+`wps_docxtool` 仅供历史兼容，不再用于当前 WPS 一键排版。
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 from docx.oxml import OxmlElement
 from docx.oxml.ns import qn
 
+from docxtool.ooxml import replace_first_append
 from docxtool.document.errors import ExportError
 
 
@@ -30,6 +33,7 @@ TYPE_TO_STYLE_ID: dict[str, str] = {
     "dispatch_number": "DCT-DocumentNumber",
     "meeting_meta": "DCT-Body",
     "meeting_title_meta": "DCT-Author",
+    "location_line": "DCT-Author",
     "date_line": "DCT-Date",
     "author_line": "DCT-Author",
     "role_name": "DCT-RoleName",
@@ -40,6 +44,7 @@ TYPE_TO_STYLE_ID: dict[str, str] = {
     "body": "DCT-Body",
     "addressing": "DCT-Recipient",
     "responsibility_line": "DCT-Responsibility",
+    "key_value_line": "DCT-Body",
     "title2": "DCT-Heading2",
     "glossary_item": "DCT-Body",
     "sign_org": "DCT-Signature",
@@ -63,6 +68,9 @@ TYPE_TO_STYLE_ID: dict[str, str] = {
 }
 
 _WPS_BUILTIN_TYPE_TO_STYLE_ID: dict[str, str] = {
+    # Writer may reapply the style's right indent when binding the paragraph.
+    # Keep the front date independent of the signature's DCT-Date defaults.
+    "date_line": "DCT-DateLine",
     "meeting_meta": "Normal",
     "heading1": "Heading1",
     "heading2": "Heading2",
@@ -70,14 +78,20 @@ _WPS_BUILTIN_TYPE_TO_STYLE_ID: dict[str, str] = {
     "heading3": "Heading3",
     "heading4": "Heading4",
     "body": "Normal",
+    # All former DCT-Body aliases must use the same WPS native Normal style.
+    **{kind: "Normal" for kind, style_id in TYPE_TO_STYLE_ID.items()
+       if style_id == "DCT-Body"},
 }
 
 _WPS_REPLACED_DCT_STYLE_IDS = {
-    "DCT-Body",
-    "DCT-Heading1",
-    "DCT-Heading2",
-    "DCT-Heading3",
-    "DCT-Heading4",
+    "DCT-Body", "DCT-Heading1", "DCT-Heading2", "DCT-Heading3", "DCT-Heading4",
+}
+_WPS_LEGACY_MIGRATION = {
+    "DCT-Body": "Normal",
+    "DCT-Heading1": "Heading1",
+    "DCT-Heading2": "Heading2",
+    "DCT-Heading3": "Heading3",
+    "DCT-Heading4": "Heading4",
 }
 
 
@@ -163,6 +177,12 @@ def enforce_body_paragraph_invariants(
         if not paragraph.text.strip():
             continue
         style_id = paragraph_style_id(paragraph)
+        if resolved_profile == STYLE_PROFILE_WPS_BUILTIN and style_id in _WPS_LEGACY_MIGRATION:
+            # The output is generated inside the existing transaction; migrate
+            # only known legacy body/heading IDs, preserving heading levels.
+            set_paragraph_style_id(paragraph, _WPS_LEGACY_MIGRATION[style_id])
+            fallback_count += 1
+            continue
         if _is_managed_style_id(style_id, resolved_profile):
             continue
         set_paragraph_style_id(
@@ -190,7 +210,4 @@ def is_standalone_keep_heading(paragraph_data, next_paragraph_data, rendered_tex
 
 def _set_unique(properties, tag, element) -> None:
     """替换同名子节点；传入父节点、标签和新节点，返回 None。"""
-    old = properties.find(tag)
-    if old is not None:
-        properties.remove(old)
-    properties.append(element)
+    replace_first_append(properties, tag, element)

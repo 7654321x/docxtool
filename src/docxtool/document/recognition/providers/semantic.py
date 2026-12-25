@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+from docxtool.document.text.front_matter import is_meeting_agenda_material_marker
+
 from ..colon import is_standalone_addressing_text
 from ..model import ParagraphType, SectionKind
 from .base import Candidate
@@ -25,21 +27,42 @@ class SemanticCandidateProvider:
             context.previous_type == ParagraphType.DISPATCH_NUMBER
             and str(features.legacy_type_id or "") == "title_cont"
         )
-        if (score >= 0.44 or is_opening_speech) and not follows_dispatch_continuation:
+        title_context_is_supported = bool(
+            is_opening_speech
+            or "first-visible-line" in reasons
+            or any(reason.startswith("following-") for reason in reasons)
+            or "previous-front-metadata-context" in reasons
+        )
+        if (
+            (score >= 0.44 and title_context_is_supported or is_opening_speech)
+            and not follows_dispatch_continuation
+        ):
             score = max(score, 0.98 if is_opening_speech else 0.0)
             result.append(Candidate(ParagraphType.MAIN_TITLE, score, self.name, reasons or ("opening-speech-title",), section_hint=SectionKind.HEADER))
+        line_evidence = global_context.front_line_evidence(context.index)
+        has_strong_front_metadata = (
+            line_evidence is not None
+            and (
+                line_evidence.role_person_score >= 0.55
+                or line_evidence.date_meta_score >= 0.50
+                or "meeting-title-shape" in line_evidence.evidence
+                or "role-person-pair" in line_evidence.evidence
+                or line_evidence.metadata_score >= 0.55
+            )
+        )
         if (
             not context.boundary_before
             and context.previous_type in {ParagraphType.MAIN_TITLE, ParagraphType.TITLE_CONTINUATION}
             and context.index in global_context.front_positions
             and score >= 0.48
+            and not has_strong_front_metadata
         ):
             result.append(Candidate(ParagraphType.TITLE_CONTINUATION, max(0.86, min(0.95, score + 0.20)), self.name, ("front-title-continuation",), section_hint=SectionKind.HEADER))
         return result
 
 
 class FrontMatterMetadataCandidateProvider:
-    """Promote structurally supported metadata lines in the document head."""
+    """Emit competing soft candidates for metadata in the document head."""
 
     name = "front-metadata"
 
@@ -48,31 +71,112 @@ class FrontMatterMetadataCandidateProvider:
         if global_context is None or not global_context.before_body(context.index):
             return []
         kind = global_context.front_metadata_kind(context.index)
+        line_evidence = global_context.front_line_evidence(context.index)
+        if line_evidence is None:
+            return []
+        semantic_evidence = tuple(line_evidence.evidence)
+        front_context_evidence = ("front-metadata", "front-before-body", *semantic_evidence)
+        # ``front_metadata_kind`` is retained as a compatibility/diagnostic
+        # hint.  It can rescue an older structural shape, but it never selects
+        # the only candidate; the independent scores below still compete in
+        # the existing Beam.
+        role_score = line_evidence.role_person_score
+        date_score = line_evidence.date_meta_score
+        organization_score = line_evidence.organization_score
+        location_score = line_evidence.location_score
+        author_compatibility_score = 0.0
+        compatibility_evidence: tuple[str, ...] = ()
         if kind == "role_name":
-            return [Candidate(
+            role_score = max(role_score, 0.56)
+            compatibility_evidence = ("compatibility-role-name-kind",)
+        elif kind == "date_line":
+            date_score = max(date_score, 0.56)
+            compatibility_evidence = ("compatibility-date-kind",)
+        elif kind == "author_line":
+            author_compatibility_score = 0.44
+            compatibility_evidence = ("compatibility-author-kind",)
+
+        result: list[Candidate] = []
+
+        if role_score >= 0.48:
+            result.append(Candidate(
                 ParagraphType.ROLE_NAME,
-                0.97,
+                min(0.94, max(0.52, 0.52 + role_score * 0.50)),
                 self.name,
-                ("front-role-name-shape",),
+                (
+                    "front-role-soft-score",
+                    "front-role-name-shape",
+                    *compatibility_evidence,
+                    *front_context_evidence,
+                ),
                 section_hint=SectionKind.HEADER,
-            )]
-        if kind == "date_line":
-            return [Candidate(
+            ))
+        if date_score >= 0.48:
+            result.append(Candidate(
                 ParagraphType.DATE_LINE,
-                0.97,
+                min(0.92, max(0.52, 0.52 + date_score * 0.50)),
                 self.name,
-                ("front-date-shape",),
+                (
+                    "front-date-soft-score",
+                    "front-date-shape",
+                    *compatibility_evidence,
+                    *front_context_evidence,
+                ),
                 section_hint=SectionKind.HEADER,
-            )]
+            ))
+        # A date/time/location compound remains a date line.  Standalone
+        # high-confidence locations reuse AUTHOR_LINE as the compatible
+        # rendering contract while still retaining LOCATION diagnostics.
+        independent_location_score = location_score if date_score < 0.48 else 0.0
+        meeting_title_shape = "meeting-title-shape" in semantic_evidence
+        author_score = 0.0 if meeting_title_shape else max(
+            organization_score,
+            independent_location_score,
+            author_compatibility_score,
+        )
+        if author_score >= 0.42:
+            author_evidence: list[str] = []
+            if organization_score >= 0.42:
+                author_evidence.extend((
+                    "front-organization-soft-score",
+                    "front-organization-shape",
+                ))
+            if independent_location_score >= 0.52:
+                author_evidence.extend((
+                    "front-location-soft-score",
+                    "front-location-shape",
+                ))
+            result.append(Candidate(
+                ParagraphType.AUTHOR_LINE,
+                min(0.86, max(0.52, 0.52 + author_score * 0.50)),
+                self.name,
+                (
+                    *author_evidence,
+                    *compatibility_evidence,
+                    *front_context_evidence,
+                ),
+                section_hint=SectionKind.HEADER,
+            ))
+        if kind == "location_line" and line_evidence.meeting_occasion_score >= 0.70:
+            result.append(Candidate(
+                ParagraphType.MEETING_OCCASION,
+                0.98,
+                self.name,
+                ("front-meeting-occasion", "meeting-occasion-shape", *front_context_evidence),
+                section_hint=SectionKind.HEADER,
+            ))
         if kind == "meeting_title_meta":
-            return [Candidate(
+            is_agenda_marker = is_meeting_agenda_material_marker(features.raw_text)
+            result.append(Candidate(
                 ParagraphType.MEETING_TITLE_META,
-                0.97,
+                1.0 if is_agenda_marker else 0.97,
                 self.name,
-                ("front-meeting-title-metadata",),
+                ("front-meeting-title-metadata", *front_context_evidence,
+                 *((("agenda-material-marker",) if is_agenda_marker else ()))),
+                hard=is_agenda_marker,
                 section_hint=SectionKind.HEADER,
-            )]
-        return []
+            ))
+        return result
 
 
 class SourceListNumberingCandidateProvider:

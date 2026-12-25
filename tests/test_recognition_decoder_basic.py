@@ -1,6 +1,8 @@
 """Tests split from test_recognition_decoder.py by responsibility."""
 
 
+from types import SimpleNamespace
+
 import pytest
 from docxtool.document.recognition import (
     DocumentMode,
@@ -19,7 +21,103 @@ from docxtool.document.recognition.decoding.pipeline import (
 
 
 
-from tests.support.recognition_helpers import _document, _paragraph
+from tests.support.recognition_helpers import (
+    _assert_lines_and_locators,
+    _document,
+    _paragraph,
+    _recognize_lines,
+)
+
+
+@pytest.mark.parametrize("via_docx", (False, True), ids=("decoder", "docx"))
+@pytest.mark.parametrize(
+    ("content", "expected_type"),
+    (
+        ("基本情况", "attachment_title"),
+        ("请各单位结合实际认真组织实施。", "attachment_body"),
+        ("这是附件正文第一行\n这是附件正文第二行。", "attachment_body"),
+        (
+            "这是附件正文的完整情况说明，涵盖工作进展、存在问题、责任分工和后续安排，"
+            "请各单位结合实际认真组织实施。",
+            "attachment_body",
+        ),
+    ),
+    ids=("single-title", "short-prose", "short-multiline-body", "long-body"),
+)
+def test_attachment_content_respects_visible_line_structure(
+    tmp_path, via_docx, content, expected_type
+) -> None:
+    lines = [
+        "工作情况报告",
+        "各项重点任务稳步推进，服务质量持续提升。",
+        "市教育局",
+        "2026年8月27日",
+        "附件1",
+        content,
+        "附件2",
+        "后续附件标题",
+        "后续附件正文说明工作进展和具体安排。",
+    ]
+
+    data = _recognize_lines(lines, tmp_path, via_docx=via_docx)
+
+    assert [item.type_id for item in data.paragraphs[4:]] == [
+        "attachment_page_mark", expected_type,
+        "attachment_page_mark", "attachment_title", "attachment_body",
+    ]
+    diagnostic = data.recognition_diagnostics["paragraphs"][5]
+    assert diagnostic["needs_review"] is False
+    assert diagnostic["review_reasons"] == (
+        [] if diagnostic["legacy_type"] == expected_type
+        else ["STRUCTURE_CONFIRMED_RECLASSIFICATION"]
+    )
+    expected_evidence = (
+        "after-attachment-page-mark" if expected_type == "attachment_title"
+        else "after-attachment-page-mark-body"
+    )
+    assert expected_evidence in diagnostic["evidence_summary"]
+    _assert_lines_and_locators(data, lines)
+
+
+@pytest.mark.parametrize("via_docx", (False, True), ids=("decoder", "docx"))
+def test_quoted_dispatch_number_remains_body(tmp_path, via_docx):
+    lines = [
+        "工作情况报告",
+        "各项重点任务稳步推进，服务质量持续提升。",
+        "所依据的文件字号如下：",
+        "内政发〔2026〕23号",
+        "下一步继续推进重点工作。",
+    ]
+    data = _recognize_lines(lines, tmp_path, via_docx=via_docx)
+    assert data.paragraphs[3].type_id == "body"
+    assert "dispatch-number-after-body" in data.paragraphs[3].meta["recognition_evidence"]
+    _assert_lines_and_locators(data, lines)
+
+
+@pytest.mark.parametrize("via_docx", (False, True), ids=("decoder", "docx"))
+def test_manual_numbered_prose_list_stays_body(tmp_path, via_docx):
+    lines = [
+        "工作情况报告", "具体安排如下：",
+        "1.完成项目建设任务。",
+        "2.持续完善各项服务措施。",
+        "3.组织开展培训工作。",
+    ]
+    data = _recognize_lines(lines, tmp_path, via_docx=via_docx)
+    assert [item.type_id for item in data.paragraphs[2:]] == ["body"] * 3
+    for item in data.paragraphs[2:]:
+        assert "manual-numbered-body-list" in item.meta["recognition_evidence"]
+    _assert_lines_and_locators(data, lines)
+
+
+@pytest.mark.parametrize("via_docx", (False, True), ids=("decoder", "docx"))
+def test_numbered_short_headings_after_colon_remain_headings(tmp_path, via_docx):
+    lines = [
+        "工作情况报告", "具体安排如下：",
+        "1.项目建设", "2.服务保障", "3.人员培训",
+    ]
+    data = _recognize_lines(lines, tmp_path, via_docx=via_docx)
+    assert [item.type_id for item in data.paragraphs[2:]] == ["heading3"] * 3
+    _assert_lines_and_locators(data, lines)
 
 
 def test_dispatch_number_vetoes_title_continuation():
@@ -103,7 +201,7 @@ def test_meeting_label_competes_with_key_value_in_normal_document() -> None:
     apply_recognition(data)
 
     assert data.doc_mode != "MEETING_MINUTES"
-    assert [time.type_id, place.type_id] == ["responsibility_line", "responsibility_line"]
+    assert [time.type_id, place.type_id] == ["key_value_line", "key_value_line"]
     for index in (1, 2):
         candidate_types = {
             item["type"]
@@ -577,6 +675,27 @@ def test_non_text_blocks_remain_in_original_sequence():
     assert blocks[1].paragraph_index is None
     assert blocks[1].table_index == 0
 
+
+def test_block_extraction_preserves_page_and_section_facts() -> None:
+    paragraph = _paragraph(
+        "正文",
+        "body",
+        0,
+        page_break_before=True,
+        sectPr=object(),
+    )
+    paragraph.inline_tokens = [SimpleNamespace(kind="page_break")]
+
+    block = extract_blocks(_document(paragraph))[0]
+
+    assert block.index == 0
+    assert block.paragraph_index == 0
+    assert block.text == "正文"
+    assert block.raw_reference is paragraph
+    assert block.page_break_before is True
+    assert block.page_break_after is True
+    assert block.section_break is True
+
 def test_mode_and_result_are_deterministic_and_idempotent():
     data = _document(
         _paragraph("2026年第一次党委会会议纪要", "title", 0),
@@ -818,6 +937,47 @@ def test_disabling_legacy_ignores_legacy_context_and_candidates() -> None:
     )
     assert {item["source"] for item in data.recognition_diagnostics["candidate_trace"][0]["candidates"]}.isdisjoint({"legacy"})
 
+
+def test_disabling_legacy_does_not_report_a_false_body_conflict() -> None:
+    paragraph = _paragraph(
+        "这是一段普通正文，说明各项任务的进展和下一步安排。",
+        "body",
+        0,
+    )
+    data = _document(paragraph)
+
+    apply_recognition(data, RecognitionConfig(enable_legacy_candidates=False))
+
+    diagnostic = data.recognition_diagnostics["paragraphs"][0]
+    assert paragraph.type_id == "body"
+    assert "LEGACY_TYPE_CONFLICT" not in diagnostic["review_reasons"]
+    assert diagnostic["review_level"] == "confirmed"
+
+
+def test_disabling_legacy_preserves_weak_evidence_review() -> None:
+    class WeakBodyProvider:
+        name = "weak-body"
+
+        def propose(self, block, features, context):
+            return [Candidate(ParagraphType.BODY, 0.55, self.name)]
+
+    paragraph = _paragraph("补充说明", "title", 0)
+    data = _document(paragraph)
+
+    apply_recognition_with_providers(
+        data,
+        RecognitionConfig(
+            enable_legacy_candidates=False,
+            review_low_score=0.9,
+        ),
+        providers=(WeakBodyProvider(),),
+    )
+
+    diagnostic = data.recognition_diagnostics["paragraphs"][0]
+    assert diagnostic["review_level"] == "review"
+    assert diagnostic["review_reasons"] == ["WEAK_EVIDENCE"]
+    assert "LEGACY_TYPE_CONFLICT" not in diagnostic["review_reasons"]
+
 def test_body_empty_colon_label_is_not_a_recipient_or_key_value() -> None:
     label = _paragraph("某某学院：", "body", 2, no_indent=True)
     data = _document(
@@ -901,6 +1061,40 @@ def test_front_recipient_is_structural_without_legacy_metadata() -> None:
     assert data.recognition_diagnostics["document_context"]["body_start"] == 2
     assert "front-recipient" in recipient.meta["recognition_evidence"]
 
+@pytest.mark.parametrize("colon", ["：", ":"])
+def test_service_station_recipient_overrides_stale_title_formatting(colon):
+    title = _paragraph("关于开展社区公共服务专项核查的通知", "author_line", 0, alignment="CENTER")
+    recipient = _paragraph("各社区服务站" + colon, "title_cont", 1, alignment="CENTER", bold_char_ratio=1.0)
+    title.features.font_size_pt = 16
+    recipient.features.font_size_pt = 22
+    data = _document(
+        title, recipient, _paragraph("一、工作目标", "heading1", 2),
+        _paragraph("请对照登记材料逐项复核，及时补充缺失信息。", "body", 3),
+    )
+
+    apply_recognition(data)
+
+    assert [p.type_id for p in data.paragraphs] == ["title", "addressing", "heading1", "body"]
+    assert "front-recipient" in recipient.meta["recognition_evidence"]
+    assert recipient.meta["recognition_section"] == "recipient"
+
+
+@pytest.mark.parametrize(("lines", "expected"), [
+    (["关于开展社区公共服务专项核查的通知", "各社区服务站："], ["title", "addressing"]),
+    (["关于开展社区公共服务", "专项核查的通知", "各社区服务站：", "一、工作目标", "请认真组织实施。"],
+     ["title", "title_cont", "addressing", "heading1", "body"]),
+    (["关于调整9:30服务时段的通知", "相关便民服务站：", "请认真组织实施。"],
+     ["title", "addressing", "body"]),
+    (["关于开展核查的通知", "现将有关事项通知如下，请结合实际抓好落实。", "各社区服务站：",
+      "各社区服务站：请配合本次核查。", "抄送：各社区服务站。"],
+     ["title", "body", "body", "body", "body"]),
+])
+def test_service_station_recipient_boundaries_in_docx(tmp_path, lines, expected):
+    data = _recognize_lines(lines, tmp_path, via_docx=True)
+    assert [p.type_id for p in data.paragraphs] == expected
+    _assert_lines_and_locators(data, lines)
+
+
 def test_explanatory_colon_sentence_remains_body_not_key_value() -> None:
     paragraph = _paragraph("主要原因如下：第一阶段已经完成。", "body", 2)
     data = _document(
@@ -927,7 +1121,7 @@ def test_structural_key_value_generalizes_after_label_rewording() -> None:
 
     apply_recognition(data)
 
-    assert [first.type_id, second.type_id] == ["responsibility_line", "responsibility_line"]
+    assert [first.type_id, second.type_id] == ["key_value_line", "key_value_line"]
     assert "explicit-label" in first.meta["recognition_evidence"]
     assert "explicit-label" in second.meta["recognition_evidence"]
 
@@ -1000,6 +1194,23 @@ def test_signature_org_uses_generic_tail_context_without_name_list() -> None:
     assert sign_org.text == "星河治理委员会"
     assert "signature-tail-context" in sign_org.meta["recognition_evidence"]
 
+def test_short_body_signature_date_after_organization_has_positive_evidence() -> None:
+    organization = _paragraph("北京市人民政府办公室", "sign_org", 3)
+    date = _paragraph("2026年1月1日", "body", 4)
+    data = _document(
+        _paragraph("关于机关管理工作的通知", "title", 0, alignment="CENTER"),
+        _paragraph("各部门：", "addressing", 1),
+        _paragraph("请遵照执行。", "body", 2),
+        organization,
+        date,
+    )
+
+    apply_recognition(data)
+
+    assert [organization.type_id, date.type_id] == ["sign_org", "sign_date"]
+    assert "after-recognized-signature-org" in date.meta["recognition_evidence"]
+
+
 def test_body_unit_mention_is_not_signature_org_without_tail_context() -> None:
     paragraph = _paragraph("星河治理委员会持续推进相关工作，阶段性成效已经形成。", "body", 1)
     data = _document(
@@ -1011,3 +1222,19 @@ def test_body_unit_mention_is_not_signature_org_without_tail_context() -> None:
     apply_recognition(data)
 
     assert paragraph.type_id == "body"
+
+def test_decimal_prose_and_colon_intro_do_not_become_structural_labels() -> None:
+    data = _document(
+        _paragraph("关于推进重点工作的通知", "title", 0, alignment="CENTER"),
+        _paragraph("现将有关事项通知如下：", "body", 1),
+        _paragraph("15.6米宽幅管廊同步建设。", "body", 2),
+        _paragraph("3.5万元资金已经落实。", "body", 3),
+    )
+
+    apply_recognition(data)
+
+    assert data.paragraphs[1].type_id == "body"
+    assert data.paragraphs[2].type_id == "body"
+    assert data.paragraphs[3].type_id == "body"
+    block = extract_blocks(_document(_paragraph("15.6米宽幅管廊同步建设。", "body", 0)))[0]
+    assert extract_features(block).numbering_prefix is None

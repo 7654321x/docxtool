@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import logging
+import re
 import sqlite3
 import time
 from typing import Callable
 
+from docxtool.document.diagnostics import log_event
+
 from .config import resolve_wps_database_path
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 11
 LOGGER = logging.getLogger("docx_tool.wps")
 
 _CORE_SCHEMA_STATEMENTS = (
@@ -28,6 +31,7 @@ _CORE_SCHEMA_STATEMENTS = (
         id TEXT PRIMARY KEY,
         user_id TEXT NOT NULL,
         fingerprint_hash TEXT NOT NULL,
+        machine_code TEXT NOT NULL DEFAULT '',
         device_name TEXT NOT NULL DEFAULT '',
         platform TEXT NOT NULL DEFAULT '',
         app_version TEXT NOT NULL DEFAULT '',
@@ -36,6 +40,9 @@ _CORE_SCHEMA_STATEMENTS = (
         created_at INTEGER NOT NULL,
         last_seen_at INTEGER NOT NULL DEFAULT 0,
         last_ip TEXT NOT NULL DEFAULT '',
+        last_ip_country TEXT NOT NULL DEFAULT '',
+        last_ip_region TEXT NOT NULL DEFAULT '',
+        last_ip_city TEXT NOT NULL DEFAULT '',
         UNIQUE (user_id, fingerprint_hash),
         FOREIGN KEY (user_id) REFERENCES wps_users(id)
     )""",
@@ -62,6 +69,7 @@ _CORE_SCHEMA_STATEMENTS = (
         requested_at INTEGER NOT NULL,
         finished_at INTEGER NOT NULL DEFAULT 0,
         duration_ms INTEGER NOT NULL DEFAULT 0,
+        paragraph_count INTEGER,
         error_code TEXT NOT NULL DEFAULT '',
         app_version TEXT NOT NULL DEFAULT '',
         FOREIGN KEY (user_id) REFERENCES wps_users(id),
@@ -113,6 +121,24 @@ _V4_SCHEMA_STATEMENTS = (
     "ALTER TABLE wps_format_requests ADD COLUMN document_name TEXT NOT NULL DEFAULT ''",
 )
 
+_V5_DEVICE_COLUMNS = (
+    ("machine_code", "TEXT NOT NULL DEFAULT ''"),
+    ("last_ip_country", "TEXT NOT NULL DEFAULT ''"),
+    ("last_ip_region", "TEXT NOT NULL DEFAULT ''"),
+    ("last_ip_city", "TEXT NOT NULL DEFAULT ''"),
+)
+
+_V5_SCHEMA_STATEMENTS = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_wps_devices_machine_code_unique "
+    "ON wps_devices(machine_code) WHERE machine_code <> ''",
+)
+
+# Additive performance index: no schema-version change or device data rewrite.
+_GROWTH_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_wps_devices_growth_created "
+    "ON wps_devices(created_at) WHERE machine_code<>''"
+)
+
 
 def connect(path=None) -> sqlite3.Connection:
     db_path = resolve_wps_database_path(path)
@@ -150,6 +176,124 @@ def _migrate_v3_to_v4(conn: sqlite3.Connection) -> None:
         _execute_all(conn, _V4_SCHEMA_STATEMENTS)
 
 
+def _migrate_v4_to_v5(conn: sqlite3.Connection) -> None:
+    """Add explicit machine identity and optional trusted IP location fields."""
+    columns = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(wps_devices)").fetchall()
+    }
+    for name, definition in _V5_DEVICE_COLUMNS:
+        if name not in columns:
+            conn.execute(f"ALTER TABLE wps_devices ADD COLUMN {name} {definition}")
+    _execute_all(conn, _V5_SCHEMA_STATEMENTS)
+
+
+def _migrate_v5_to_v6(conn: sqlite3.Connection) -> None:
+    """Store optional paragraph counts without rewriting historical requests."""
+    columns = {str(row[1]) for row in conn.execute("PRAGMA table_info(wps_format_requests)")}
+    if "paragraph_count" not in columns:
+        conn.execute("ALTER TABLE wps_format_requests ADD COLUMN paragraph_count INTEGER")
+
+
+_V7_CREDENTIAL_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS wps_device_credentials (
+       credential_hash TEXT PRIMARY KEY,
+       user_id TEXT NOT NULL,
+       device_id TEXT NOT NULL,
+       machine_code TEXT NOT NULL DEFAULT '',
+       created_at INTEGER NOT NULL,
+       revoked_at INTEGER NOT NULL DEFAULT 0,
+       FOREIGN KEY (user_id) REFERENCES wps_users(id),
+       FOREIGN KEY (device_id) REFERENCES wps_devices(id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_wps_credentials_device ON wps_device_credentials(device_id,revoked_at)",
+    "CREATE INDEX IF NOT EXISTS idx_wps_credentials_machine ON wps_device_credentials(machine_code)",
+)
+
+
+def _migrate_v6_to_v7(conn: sqlite3.Connection) -> None:
+    # Keep all legacy records and identifiers unmodified. New credential-based
+    # identities store machine metadata in the binding table, not in the
+    # legacy UNIQUE machine_code column.
+    _execute_all(conn, _V7_CREDENTIAL_SCHEMA_STATEMENTS)
+
+
+_V8_DEVICE_AUDIT_SCHEMA_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS wps_device_credential_audit (
+        event_id TEXT PRIMARY KEY,
+        user_id TEXT NOT NULL,
+        device_id TEXT NOT NULL,
+        event TEXT NOT NULL CHECK (
+            event IN ('registered','authenticated','bound','rotated','revoked')
+        ),
+        created_at INTEGER NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES wps_users(id),
+        FOREIGN KEY (device_id) REFERENCES wps_devices(id)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_wps_credential_audit_device_time "
+    "ON wps_device_credential_audit(device_id,created_at DESC)",
+)
+
+
+def _migrate_v7_to_v8(conn: sqlite3.Connection) -> None:
+    """Append-only, secret-free lifecycle audit; keep every existing row."""
+    _execute_all(conn, _V8_DEVICE_AUDIT_SCHEMA_STATEMENTS)
+
+
+_V9_ACTIVE_CREDENTIAL_INDEX = (
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_wps_credentials_one_active_per_device "
+    "ON wps_device_credentials(device_id) WHERE revoked_at=0"
+)
+
+
+def _migrate_v8_to_v9(conn: sqlite3.Connection) -> None:
+    """Preserve retired credential rows; never block machine-only upgrades.
+
+    Enforce the old optional index only if historical data is already clean.
+    The v10 client no longer writes or authorizes through this credential table.
+    """
+    collision = conn.execute(
+        """SELECT device_id FROM wps_device_credentials
+           WHERE revoked_at=0 GROUP BY device_id HAVING COUNT(*)>1 LIMIT 1"""
+    ).fetchone()
+    if collision is not None:
+        LOGGER.warning("wps.database.retired_credentials.conflict_preserved")
+        return
+    conn.execute(_V9_ACTIVE_CREDENTIAL_INDEX)
+
+
+_V10_MACHINE_REGISTRY_STATEMENTS = (
+    """CREATE TABLE IF NOT EXISTS wps_machine_registry (
+        machine_code TEXT PRIMARY KEY,
+        device_name TEXT NOT NULL DEFAULT '',
+        platform TEXT NOT NULL DEFAULT '',
+        app_version TEXT NOT NULL DEFAULT '',
+        first_seen_at INTEGER NOT NULL,
+        last_seen_at INTEGER NOT NULL,
+        seen_count INTEGER NOT NULL DEFAULT 1 CHECK (seen_count>=1)
+    )""",
+    "CREATE INDEX IF NOT EXISTS idx_wps_machine_registry_last_seen "
+    "ON wps_machine_registry(last_seen_at DESC)",
+)
+
+
+def _migrate_v9_to_v10(conn: sqlite3.Connection) -> None:
+    """Untrusted machine labels only: no link to historical users or sessions."""
+    _execute_all(conn, _V10_MACHINE_REGISTRY_STATEMENTS)
+
+
+def _migrate_v10_to_v11(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS wps_machine_format_requests (
+        request_id TEXT PRIMARY KEY, machine_code TEXT NOT NULL,
+        command TEXT NOT NULL, status TEXT NOT NULL,
+        requested_at INTEGER NOT NULL, finished_at INTEGER NOT NULL,
+        duration_ms INTEGER NOT NULL, paragraph_count INTEGER,
+        document_name TEXT NOT NULL, app_version TEXT NOT NULL,
+        error_code TEXT NOT NULL
+    )""")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_wps_machine_requests_time ON wps_machine_format_requests(requested_at DESC)")
+
+
 def _upgrade_in_connection(conn: sqlite3.Connection, version: int) -> int:
     """Apply the strictly forward WPS schema chain inside the caller transaction."""
     if version == 0:
@@ -164,6 +308,27 @@ def _upgrade_in_connection(conn: sqlite3.Connection, version: int) -> int:
     if version == 3:
         _migrate_v3_to_v4(conn)
         version = 4
+    if version == 4:
+        _migrate_v4_to_v5(conn)
+        version = 5
+    if version == 5:
+        _migrate_v5_to_v6(conn)
+        version = 6
+    if version == 6:
+        _migrate_v6_to_v7(conn)
+        version = 7
+    if version == 7:
+        _migrate_v7_to_v8(conn)
+        version = 8
+    if version == 8:
+        _migrate_v8_to_v9(conn)
+        version = 9
+    if version == 9:
+        _migrate_v9_to_v10(conn)
+        version = 10
+    if version == 10:
+        _migrate_v10_to_v11(conn)
+        version = 11
     return version
 
 
@@ -178,6 +343,12 @@ def initialize_database(connect_func: Callable, sql_lock) -> None:
             if version > SCHEMA_VERSION:
                 raise RuntimeError("WPS_DATABASE_VERSION_UNSUPPORTED")
             if version == SCHEMA_VERSION:
+                # v10 is machine-only. Never inspect or modify retired credential
+                # rows/indices as part of normal startup or re-initialization.
+                _migrate_v9_to_v10(conn)
+                _migrate_v10_to_v11(conn)
+                conn.execute(_GROWTH_INDEX_SQL)
+                conn.commit()
                 return
             LOGGER.info(
                 "wps.database.migration.start | from_version=%s to_version=%s",
@@ -188,6 +359,7 @@ def initialize_database(connect_func: Callable, sql_lock) -> None:
             final_version = _upgrade_in_connection(conn, version)
             if final_version != SCHEMA_VERSION:
                 raise RuntimeError("WPS_DATABASE_MIGRATION_INCOMPLETE")
+            conn.execute(_GROWTH_INDEX_SQL)
             conn.execute(f"PRAGMA user_version={final_version}")
             conn.commit()
             LOGGER.info(
@@ -201,15 +373,24 @@ def initialize_database(connect_func: Callable, sql_lock) -> None:
                 conn.rollback()
             error_code = (
                 str(exc)
-                if isinstance(exc, RuntimeError) and str(exc).startswith("WPS_DATABASE_")
+                if isinstance(exc, RuntimeError)
+                and re.fullmatch(r"WPS_DATABASE_[A-Z0-9_]+", str(exc))
                 else "WPS_DATABASE_MIGRATION_FAILED"
             )
-            LOGGER.exception(
-                "wps.database.migration.error | from_version=%s to_version=%s error_code=%s duration_ms=%s",
-                version,
-                SCHEMA_VERSION,
-                error_code,
-                int((time.monotonic() - started) * 1000),
+            log_event(
+                LOGGER,
+                logging.ERROR,
+                "wps.database.migration.error",
+                "WPS 数据库迁移失败，事务已回滚",
+                module="wps",
+                component="database",
+                fields={
+                    "from_version": version,
+                    "to_version": SCHEMA_VERSION,
+                    "error_code": error_code,
+                    "duration_ms": int((time.monotonic() - started) * 1000),
+                },
+                error=exc,
             )
             raise
         finally:
@@ -222,11 +403,22 @@ def database_ready(connect_func: Callable, sql_lock) -> bool:
             conn = connect_func()
             try:
                 conn.execute("SELECT 1 FROM wps_users LIMIT 1").fetchone()
-                conn.execute("SELECT document_name FROM wps_format_requests LIMIT 1").fetchone()
+                conn.execute("SELECT document_name,paragraph_count FROM wps_format_requests LIMIT 1").fetchone()
+                conn.execute("SELECT machine_code FROM wps_devices LIMIT 1").fetchone()
                 conn.execute("SELECT 1 FROM wps_admin_audit_logs LIMIT 1").fetchone()
                 conn.execute("SELECT 1 FROM wps_notifications LIMIT 1").fetchone()
             finally:
                 conn.close()
         return True
-    except Exception:
+    except Exception as exc:
+        log_event(
+            LOGGER,
+            logging.WARNING,
+            "wps.database.readiness.failed",
+            "WPS 数据库健康探测失败",
+            module="wps",
+            component="database",
+            fields={"stage": "database_readiness_probe"},
+            error=exc,
+        )
         return False

@@ -19,6 +19,7 @@ def _rules():
 
 class SignatureDetectionTest(unittest.TestCase):
     def setUp(self):
+        self.addCleanup(logger.setLevel, logger.level)
         logger.setLevel(logging.ERROR)
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)

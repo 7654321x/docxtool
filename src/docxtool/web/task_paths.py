@@ -2,10 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 
+from docxtool.document.diagnostics import log_event
 from docxtool.web.file_utils import sanitize_filename
+
+
+_LOGGER = logging.getLogger("docx_tool.web.storage")
 
 
 def startup_cleanup() -> dict:
@@ -43,11 +48,22 @@ def cleanup_incomplete_upload(upload_dir: str, task_id: str, extra_path: str = "
     for path in paths:
         try:
             if os.path.isdir(path):
-                shutil.rmtree(path, ignore_errors=True)
+                shutil.rmtree(path)
             elif os.path.exists(path):
                 os.unlink(path)
-        except Exception:
-            pass
+        except FileNotFoundError:
+            continue
+        except Exception as exc:
+            log_event(
+                _LOGGER,
+                logging.WARNING,
+                "web.upload.incomplete_cleanup.failed",
+                "未完成上传文件清理失败",
+                module="web",
+                component="storage",
+                fields={"stage": "incomplete_upload_cleanup"},
+                error=exc,
+            )
 
 
 def cleanup_expired_tmp(now: float | None = None) -> dict:
@@ -80,11 +96,22 @@ def cleanup_output_path(path: str) -> None:
         return
     try:
         if os.path.isdir(path):
-            shutil.rmtree(path, ignore_errors=True)
+            shutil.rmtree(path)
         elif os.path.exists(path):
             os.unlink(path)
-    except Exception:
-        pass
+    except FileNotFoundError:
+        return
+    except Exception as exc:
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "web.task.output_cleanup.failed",
+            "无效任务输出清理失败",
+            module="web",
+            component="storage",
+            fields={"stage": "invalid_output_cleanup"},
+            error=exc,
+        )
 
 
 def cleanup_expired_outputs(now: float | None = None) -> dict:

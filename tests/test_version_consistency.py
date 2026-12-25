@@ -27,7 +27,12 @@ def _installed_or_source_version() -> str:
 
 
 def test_source_version_matches_pyproject_release_version() -> None:
-    assert docxtool.__version__ == _pyproject_version()
+    from docxtool.version import _SOURCE_VERSION
+
+    # Runtime package_version() intentionally prefers installed wheel metadata.
+    # The checkout's source fallback must match its own pyproject independently
+    # of an older wheel installed in the development virtualenv.
+    assert _SOURCE_VERSION == _pyproject_version()
 
 
 def test_web_version_payload_uses_package_version() -> None:

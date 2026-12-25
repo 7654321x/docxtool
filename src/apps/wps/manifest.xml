@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<JsPlugin>
+  <ApiVersion>1.0.0</ApiVersion>
+  <Name>WPS一键排版工具</Name>
+  <Description>WPS 公文一键排版插件，提供排版、格式设置、预览和版头功能</Description>
+</JsPlugin>

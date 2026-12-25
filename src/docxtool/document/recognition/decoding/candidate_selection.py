@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import re
+from dataclasses import replace
 
+from ..providers.base import CandidateContribution
 from ..candidates import Candidate, DEFAULT_PROVIDERS
 from ..config import RecognitionConfig
 from ..features import DocumentBlock
@@ -155,10 +157,12 @@ def _candidates(
             ]
         result.extend(proposed)
     result.extend(_extra_candidates(block, features, context, previous_features, lookahead))
-    # One provider may emit the same type more than once. Keep its strongest,
-    # deterministic candidate and retain the evidence from the strongest source.
+    # Preserve the existing winner and score. Independent and duplicate
+    # contributions are recorded for diagnostics, not merged into voting.
     strongest: dict[ParagraphType, Candidate] = {}
+    proposals: dict[ParagraphType, list[Candidate]] = {}
     for candidate in result:
+        proposals.setdefault(candidate.paragraph_type, []).append(candidate)
         old = strongest.get(candidate.paragraph_type)
         if old is None or (candidate.hard, candidate.score, candidate.source) > (
             old.hard,
@@ -166,6 +170,26 @@ def _candidates(
             old.source,
         ):
             strongest[candidate.paragraph_type] = candidate
+    for paragraph_type, group in proposals.items():
+        if len(group) < 2:
+            continue
+        contributions = {
+            CandidateContribution(
+                candidate.source, candidate.score, candidate.evidence,
+                candidate.vetoes, candidate.hard,
+            )
+            for candidate in group
+        }
+        strongest[paragraph_type] = replace(
+            strongest[paragraph_type],
+            contributions=tuple(sorted(
+                contributions,
+                key=lambda item: (
+                    item.source, -item.score, item.evidence,
+                    item.hard, tuple(sorted(value.value for value in item.vetoes)),
+                ),
+            )),
+        )
     if not strongest:
         strongest[ParagraphType.BODY] = Candidate(
             ParagraphType.BODY, 0.5, "fallback", ("no-candidate",), section_hint=SectionKind.BODY

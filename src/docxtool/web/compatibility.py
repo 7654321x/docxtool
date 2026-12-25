@@ -4,10 +4,22 @@
 from __future__ import annotations
 
 import functools
+import logging
+import sqlite3
 import time
+from threading import Lock
+from docxtool.application.document_dispatch import select_web_document_type
+from docxtool.document.diagnostics.logging import log_event
 from docxtool.web.hooks import sync_app_namespace
+from docxtool.web.file_utils import is_safe_uuid
+from docxtool.web.task_result import replay_pending_result
+from docxtool.web.ip_geolocation import IPGeolocationWorker
 from docxtool.web.responses import storage_capacity_error as _responses_storage_capacity_error
-from docxtool.web.storage_capacity import StorageCapacityError as _StorageCapacityError
+from docxtool.web.server_metrics import _cached_directory_size
+from docxtool.web.storage_capacity import (
+    StorageCapacityError as _StorageCapacityError,
+    StorageCapacityMeasurementError as _StorageCapacityMeasurementError,
+)
 
 
 def _sync_from_app() -> None:
@@ -21,6 +33,37 @@ def _dynamic_compatibility(function):
         return function(*args, **kwargs)
 
     return wrapped
+
+
+_IP_GEOLOCATION_WORKER = None
+_IP_GEOLOCATION_WORKER_LOCK = Lock()
+_IP_GEOLOCATION_LOGGER = logging.getLogger(__name__)
+
+
+def _schedule_ip_geolocation(ip: str) -> bool:
+    """Queue best-effort IP location enrichment without affecting task admission."""
+    global _IP_GEOLOCATION_WORKER
+    try:
+        with _IP_GEOLOCATION_WORKER_LOCK:
+            if _IP_GEOLOCATION_WORKER is None:
+                _IP_GEOLOCATION_WORKER = IPGeolocationWorker(
+                    connect=_sql,
+                    sql_lock=_SQL_LOCK,
+                    logger=_IP_GEOLOCATION_LOGGER,
+                )
+            worker = _IP_GEOLOCATION_WORKER
+        return worker.schedule(ip)
+    except Exception as error:
+        log_event(
+            _IP_GEOLOCATION_LOGGER,
+            logging.WARNING,
+            "web.ip_geolocation.schedule.failed",
+            "IP 归属地查询未能排队，排版任务继续正常处理",
+            module="web",
+            component="ip_geolocation",
+            fields={"error_type": type(error).__name__},
+        )
+        return False
 
 
 def cors_headers_for_request(origin_header: str, frontend_origin: str = None) -> dict:
@@ -68,7 +111,8 @@ def log_sql(task_id, ip, ua, filename, file_size, doc_type,
     )
 
 def record_task_queued(task_id: str, ip: str, ua: str, filename: str, file_size: int = 0,
-                       processing_options: str = "", preset_id: str = "", owner_id: str = ""):
+                       processing_options: str = "", preset_id: str = "", owner_id: str = "",
+                       format_mode: str = "", web_device_id: str = ""):
     """兼容旧入口：传入任务基础信息，写入或刷新 queued 任务记录。"""
     _task_records_record_queued(
         task_id,
@@ -79,6 +123,8 @@ def record_task_queued(task_id: str, ip: str, ua: str, filename: str, file_size:
         processing_options,
         preset_id,
         owner_id,
+        format_mode,
+        web_device_id=web_device_id,
         connect=_sql,
         sql_lock=_SQL_LOCK,
         now_func=_now_local,
@@ -87,13 +133,29 @@ def record_task_queued(task_id: str, ip: str, ua: str, filename: str, file_size:
 
 def get_sql_stats(query: dict = None):
     """兼容旧入口：传入监控查询参数，返回任务统计和分页数据。"""
-    return _task_statistics_get(
+    stats = _task_statistics_get(
         query,
         connect=_sql,
         sql_lock=_SQL_LOCK,
         normalize_query=_normalize_monitor_query,
         page_count=_page_count,
     )
+    for row in stats.get("recent", []):
+        if isinstance(row, dict) and not row.get("ip_location"):
+            _schedule_ip_geolocation(row.get("client_ip") or row.get("ip"))
+    return stats
+
+
+def get_admin_task_detail(task_id: str) -> dict:
+    """兼容旧入口：返回管理员任务详情，并为缺少归属地的历史任务排队补查。"""
+    detail = _task_statistics_get_admin_detail(
+        task_id,
+        connect=_sql,
+        sql_lock=_SQL_LOCK,
+    )
+    if detail and not detail.get("ip_location"):
+        _schedule_ip_geolocation(detail.get("client_ip") or detail.get("ip"))
+    return detail
 
 def _validate_secrets_or_exit() -> None:
     """兼容旧私有入口，无需传入数据，校验当前 Web 启动密钥。"""
@@ -130,7 +192,11 @@ def _prune_task_cache() -> None:
 
 def _recover_inflight_tasks_on_startup() -> int:
     """兼容旧私有入口，无需传入数据，恢复启动前未完成任务并返回数量。"""
-    return _task_recovery_recover_inflight(connect=_sql, sql_lock=_SQL_LOCK, now_func=_now_local)
+    return _task_recovery_recover_inflight(
+        connect=_sql, sql_lock=_SQL_LOCK, now_func=_now_local,
+        recover_result=lambda task_id: replay_pending_result(_task_output_dir(task_id), task_id, log_sql, logger)
+        if is_safe_uuid(task_id) else None,
+    )
 
 def _read_exact(rfile, length: int, timeout: int = 10) -> bytes:
     """兼容旧入口：从请求流读取指定字节数并返回 bytes。"""
@@ -230,16 +296,45 @@ def _task_queue_info(task_id: str) -> dict:
     """兼容旧入口：传入任务 ID，返回该任务当前队列位置。"""
     return _task_state_queue_info(task_id, TASK_QUEUE, QUEUE_COND)
 
-def _load_public_task_from_db(task_id: str, owner_id: str = "") -> dict:
+def _load_public_task_from_db(task_id: str, owner_id: str = "", *, recover: bool = True) -> dict:
     """传入任务 ID 和所有者 ID，从数据库读取公开状态所需的任务行。"""
     with _SQL_LOCK:
         conn = _sql()
-        row = conn.execute("SELECT * FROM tasks WHERE id=? AND owner_id=?", (task_id, owner_id)).fetchone()
+        row = conn.execute("""SELECT status,CAST(strftime('%s',created_at) AS INTEGER) AS time,done_at,duration_ms,paragraphs,headings,doc_type,format_mode,error_code FROM tasks WHERE id=? AND owner_id=?""", (task_id, owner_id)).fetchone()
         conn.close()
-    return dict(row) if row else {}
+    if not row:
+        return {}
+    task = dict(row)
+    if recover and task["status"] in {"queued", "processing"} and is_safe_uuid(task_id):
+        recovered = replay_pending_result(_task_output_dir(task_id), task_id, log_sql, logger)
+        if recovered is True:
+            return _load_public_task_from_db(task_id, owner_id, recover=False)
+        if recovered is False:
+            task.update(status="processing", phase="exporting", persistence_pending=True,
+                        error_code="TASK_STATISTICS_PERSIST_FAILED")
+    # SQLite persists ISO date strings and milliseconds; the public status
+    # contract uses Unix epoch seconds and fractional duration seconds.
+    task["duration"] = max(0, int(task.get("duration_ms") or 0)) / 1000.0
+    return task
 
-def _public_task_state(task_id: str, owner_id: str = "") -> dict:
+def _public_task_state(task_id: str, owner_id: str = "", version: int = 1) -> dict:
     """兼容旧入口：传入任务 ID 和所有者 ID，返回脱敏后的公开任务状态。"""
+    with TASKS_LOCK:
+        cached = dict(TASKS.get(task_id, {}))
+    if cached.get("persistence_pending") and (not owner_id or cached.get("owner_id", "") == owner_id):
+        try:
+            recovered = _load_public_task_from_db(task_id, cached.get("owner_id", owner_id))
+        except (OSError, sqlite3.Error) as exc:
+            log_event(logger, logging.WARNING, "task.result.recovery.lookup.failed", "结果确认暂不可用，已保留生成文件",
+                      module="web", component="task", fields={"task_id": task_id[:8]}, error=exc)
+        else:
+            if recovered.get("status") == "done":
+                with TASKS_LOCK:
+                    current = TASKS.get(task_id, {})
+                    if current.get("persistence_pending") and current.get("owner_id", "") == cached.get("owner_id", ""):
+                        # The confirmed database row owns the download name,
+                        # output path and terminal metadata after replay.
+                        TASKS.pop(task_id, None)
     return _task_state_public_task_state(
         task_id,
         owner_id,
@@ -248,6 +343,7 @@ def _public_task_state(task_id: str, owner_id: str = "") -> dict:
         task_queue=TASK_QUEUE,
         queue_cond=QUEUE_COND,
         load_task=_load_public_task_from_db,
+        version=version,
     )
 
 def _public_recognition_summary(doc_data) -> dict:
@@ -276,7 +372,12 @@ def _task_processing_options(format_config: dict = None, request_meta: dict = No
 
 def _mark_task_processing(task_id: str) -> None:
     """兼容旧入口：传入任务 ID，将数据库任务状态标记为处理中。"""
-    _task_records_mark_processing(task_id, connect=_sql, sql_lock=_SQL_LOCK, now_func=_now_local)
+    with TASKS_LOCK:
+        started_at = TASKS.get(task_id, {}).get("started_at")
+    now_func = _now_local if started_at is None else lambda: time.strftime(
+        "%Y-%m-%d %H:%M:%S", time.localtime(started_at)
+    )
+    _task_records_mark_processing(task_id, connect=_sql, sql_lock=_SQL_LOCK, now_func=now_func)
 
 def _mark_task_terminal(task_id: str, status: str, error: str = "", output_path: str = "", output_filename: str = "", log_path: str = "", log_filename: str = "") -> None:
     """兼容旧入口：传入任务 ID 和终态字段，将数据库任务状态标记为最终状态。"""
@@ -293,11 +394,14 @@ def _mark_task_terminal(task_id: str, status: str, error: str = "", output_path:
         now_func=_now_local,
     )
 
+TASK_RESERVATIONS = set()
+
 def _enqueue_task(task_id: str, input_path: str, orig_name: str, ip: str, ua: str,
                   format_config: dict = None, request_meta: dict = None,
-                  compatibility_warnings: list[str] = None, owner_id: str = "") -> dict:
+                  compatibility_warnings: list[str] = None, owner_id: str = "",
+                  web_device_id: str = "") -> dict:
     """兼容旧入口：传入已校验任务信息，写入 queued 记录和内存队列。"""
-    return _task_queue_enqueue_task(
+    info = _task_queue_enqueue_task(
         task_id,
         input_path,
         orig_name,
@@ -307,6 +411,7 @@ def _enqueue_task(task_id: str, input_path: str, orig_name: str, ip: str, ua: st
         request_meta=request_meta,
         compatibility_warnings=compatibility_warnings,
         owner_id=owner_id,
+        web_device_id=web_device_id,
         task_queue=TASK_QUEUE,
         queue_cond=QUEUE_COND,
         tasks=TASKS,
@@ -317,11 +422,36 @@ def _enqueue_task(task_id: str, input_path: str, orig_name: str, ip: str, ua: st
         task_queue_info=_task_queue_info,
         task_processing_options=_task_processing_options,
         prune_task_cache=_prune_task_cache,
+        reservations=TASK_RESERVATIONS,
     )
+    _schedule_ip_geolocation(ip)
+    return info
 
 def _task_process_body(task_id: str, input_path: str, orig_name: str, ip: str, ua: str,
                        format_config: dict = None, request_meta: dict = None) -> dict:
     """兼容旧私有入口，传入任务参数并返回应用层 DOCX 处理结果字典。"""
+    _sync_from_app()
+    if select_web_document_type(task_id, format_config, request_meta) == "paper":
+        return _paper_adapter_process_task(
+            task_id,
+            input_path,
+            orig_name,
+            ip,
+            ua,
+            format_config,
+            request_meta,
+            log_dir=LOG_DIR,
+            output_root_dir=OUTPUT_DIR,
+            make_document_log_path=make_document_log_path,
+            set_context_log_path=set_context_log_path,
+            reset_context_log_path=reset_context_log_path,
+            task_output_dir=_task_output_dir,
+            task_output_path=_task_output_path,
+            ensure_path_within=_ensure_path_within,
+            safe_file_identifier=_safe_file_identifier,
+            safe_download_filename=_safe_download_filename,
+            logger=logger,
+        )
     return _application_process_uploaded_docx_task(
         task_id,
         input_path,
@@ -332,12 +462,8 @@ def _task_process_body(task_id: str, input_path: str, orig_name: str, ip: str, u
         request_meta,
         log_dir=LOG_DIR,
         output_root_dir=OUTPUT_DIR,
-        importer_factory=DocxImporter,
-        export_doc_func=export_doc,
-        load_rules_and_settings=load_rules_and_settings,
-        style_rule_cls=StyleRule,
-        page_settings_cls=PageSettings,
-        core_feature_defaults=_core_feature_config_defaults,
+        recognize_official_document_func=recognize_official_document,
+        format_recognized_official_document_func=format_recognized_official_document,
         make_document_log_path=make_document_log_path,
         set_context_log_path=set_context_log_path,
         reset_context_log_path=reset_context_log_path,
@@ -348,8 +474,6 @@ def _task_process_body(task_id: str, input_path: str, orig_name: str, ip: str, u
         safe_download_filename=_safe_download_filename,
         sanitize_error=_sanitize_internal_error_detail,
         public_recognition_summary=_public_recognition_summary,
-        validate_docx_integrity=validate_docx_integrity,
-        integrity_error_cls=DocxIntegrityError,
         logger=logger,
     )
 
@@ -394,9 +518,9 @@ def _task_process_subprocess(task_id: str, input_path: str, orig_name: str, ip: 
         task_output_dir=_task_output_dir,
     )
 
-def _record_task_result(task_id: str, input_path: str, orig_name: str, ip: str, ua: str, result: dict) -> None:
-    """兼容旧私有入口，传入任务结果，统一同步数据库、内存状态和日志。"""
-    _task_result_record(
+def _record_task_result(task_id: str, input_path: str, orig_name: str, ip: str, ua: str, result: dict) -> bool:
+    """兼容旧私有入口，返回任务终态持久化是否确认。"""
+    return _task_result_record(
         task_id,
         input_path,
         orig_name,
@@ -463,7 +587,7 @@ def _log_unexpected_worker_error(exc: Exception) -> None:
             "error_code": "WORKER_UNEXPECTED_FAILURE",
             "error_type": type(exc).__name__,
         },
-        exc_info=True,
+        error=exc,
     )
 
 def _ensure_workers_started():
@@ -520,6 +644,19 @@ def _process_task(task_id: str, input_path: str, orig_name: str = "upload.docx",
             paths=_managed_storage_paths(),
         )
     except _StorageCapacityError as error:
+        log_event(
+            logger,
+            logging.WARNING,
+            "web.storage_capacity.task_reservation.failed",
+            "后台任务存储容量预留失败，任务终止",
+            module="web",
+            component="storage",
+            fields={
+                "stage": "task_reservation",
+                "error_code": str(getattr(error, "code", "")),
+            },
+            error=error,
+        )
         result = _storage_capacity_failure_result(
             {}, str(getattr(error, "code", ""))
         )
@@ -562,8 +699,31 @@ def _validate_task_output_capacity(result: dict, *, reservation_id: str) -> dict
     except _StorageCapacityError as error:
         status = None
         error_code = str(getattr(error, "code", ""))
+        log_event(
+            logger,
+            logging.WARNING,
+            "web.storage_capacity.output_measurement.failed",
+            "任务输出完成后存储容量复测失败",
+            module="web",
+            component="storage",
+            fields={"stage": "output_capacity_measurement", "error_code": error_code},
+            error=error,
+        )
     if status is not None and status["ok"]:
         return result
+    if status is not None:
+        log_event(
+            logger,
+            logging.WARNING,
+            "web.storage_capacity.output_rejected",
+            "任务输出超过存储容量限制，未发布该输出",
+            module="web",
+            component="storage",
+            fields={
+                "stage": "output_capacity_validation",
+                "error_code": "STORAGE_CAPACITY_EXCEEDED",
+            },
+        )
     output_path = str(result.get("output_path", "") or "")
     if output_path:
         _cleanup_output_path(output_path)
@@ -584,7 +744,7 @@ def _session_cookie_settings() -> str:
     """兼容旧入口：根据当前全局配置返回管理员会话 Cookie 模板。"""
     return _request_admin_session_cookie_settings(
         ADMIN_SESSION_COOKIE,
-        DEFAULT_ADMIN_SESSION_TTL_SECONDS,
+        ADMIN_SESSION_TTL_SECONDS,
         secure=ADMIN_COOKIE_SECURE,
     )
 
@@ -749,7 +909,7 @@ def _create_admin_session(user_agent: str = "", remote_ip: str = "") -> dict:
         remote_ip,
         connect=_sql,
         sql_lock=_SQL_LOCK,
-        ttl_seconds=DEFAULT_ADMIN_SESSION_TTL_SECONDS,
+        ttl_seconds=ADMIN_SESSION_TTL_SECONDS,
         now_func=_now_unix,
     )
 
@@ -759,7 +919,7 @@ def _get_admin_session(session_id: str) -> dict:
         session_id,
         connect=_sql,
         sql_lock=_SQL_LOCK,
-        ttl_seconds=DEFAULT_ADMIN_SESSION_TTL_SECONDS,
+        ttl_seconds=ADMIN_SESSION_TTL_SECONDS,
         now_func=_now_unix,
     )
 
@@ -806,11 +966,12 @@ def _file_api_authorized(headers, client_address=None) -> bool:
     )
 
 def _gateway_request_authorized(headers, path: str) -> bool:
-    """兼容旧入口：校验请求是否经公共网关进入生产 Backend。"""
+    """兼容旧入口：校验请求是否经公共网关进入生产或公网监听的 Backend。"""
     return _route_gateway_request_authorized(
         headers,
         path,
         production_mode=PRODUCTION_MODE,
+        bind_host=BIND_HOST,
         proxy_secret=PROXY_SECRET,
         compare_secret=_compare_secret,
     )
@@ -824,8 +985,25 @@ def _decode_format_config(headers) -> dict:
     )
 
 def _validate_requested_processing_mode(format_config: dict | None, request_meta: dict) -> None:
-    """兼容旧入口：校验 header 处理模式与格式配置并写入 request_meta。"""
-    _format_validate_requested_processing_mode(format_config, request_meta)
+    """兼容旧入口：校验排版场景、header 处理模式和格式配置。"""
+    request_meta["paper_format_config"] = None
+    if str(request_meta.get("format_mode", "official") or "official").strip().lower() == "paper":
+        request_meta["paper_format_config"] = _format_decode_paper_format_config(
+            request_meta.get("paper_config_raw"),
+            request_meta.get("paper_config_encoding"),
+            max_header_bytes=MAX_FORMAT_CONFIG_HEADER_BYTES,
+            max_json_bytes=MAX_FORMAT_CONFIG_JSON_BYTES,
+        )
+    _format_validate_requested_processing_mode(
+        format_config,
+        request_meta,
+        paper_template_validator=_paper_adapter_validate_template_id,
+    )
+
+
+def _paper_templates_payload() -> dict:
+    """兼容旧入口：返回公开论文模板目录。"""
+    return _paper_adapter_list_templates()
 
 def _admin_hidden_input(token: str = "") -> str:
     """兼容旧入口：传入 legacy token，返回隐藏 input HTML。"""
@@ -893,10 +1071,11 @@ def _insert_preset(name: str, description: str, config_json: dict, is_system: bo
         json_dumps=_json_dumps,
         now_func=_now_local,
         get_one=_get_preset,
+        row_to_dict=_preset_row_to_dict,
     )
 
 def _update_preset(preset_id: str, name: str, description: str, config_json: dict,
-                   owner_id: str = "", public_only: bool = True) -> dict:
+                   owner_id: str = "", public_only: bool = True, base_version: int | None = None) -> dict:
     """兼容旧入口：传入模板 ID 和更新字段，更新模板并返回详情。"""
     return _preset_store_update(
         preset_id,
@@ -913,9 +1092,11 @@ def _update_preset(preset_id: str, name: str, description: str, config_json: dic
         json_dumps=_json_dumps,
         now_func=_now_local,
         get_one=_get_preset,
+        base_version=base_version,
+        row_to_dict=_preset_row_to_dict,
     )
 
-def _delete_preset(preset_id: str, owner_id: str = "", public_only: bool = True) -> dict:
+def _delete_preset(preset_id: str, owner_id: str = "", public_only: bool = True, base_version: int | None = None) -> dict:
     """兼容旧入口：传入模板 ID 和 owner 限制，删除模板并返回删除结果。"""
     return _preset_store_delete(
         preset_id,
@@ -924,6 +1105,59 @@ def _delete_preset(preset_id: str, owner_id: str = "", public_only: bool = True)
         connect=_sql,
         sql_lock=_SQL_LOCK,
         normalize_id=_normalize_template_id,
+        row_to_dict=_preset_row_to_dict,
+        json_dumps=_json_dumps,
+        now_func=_now_local,
+        base_version=base_version,
+    )
+
+def _sync_presets(owner_id: str = "", cursor: str | int | None = None) -> dict:
+    """兼容旧入口：传入 owner 和游标，返回模板增量同步包。"""
+    return _preset_store_sync(
+        owner_id,
+        cursor,
+        connect=_sql,
+        sql_lock=_SQL_LOCK,
+        row_to_dict=_preset_row_to_dict,
+        json_loads=json.loads,
+    )
+
+def _sync_paper_overlays(owner_id: str = "", cursor: str | int | None = None) -> dict:
+    """兼容旧入口：传入 owner 和游标，返回 Paper overlay 增量同步包。"""
+    return _paper_overlay_store_sync(
+        owner_id,
+        cursor,
+        connect=_sql,
+        sql_lock=_SQL_LOCK,
+        json_loads=json.loads,
+    )
+
+def _upsert_paper_overlay(owner_id: str, template_id: str, overlay: dict, base_version: int | None = None) -> dict:
+    """兼容旧入口：校验并保存一个 owner-scoped Paper overlay。"""
+    return _paper_overlay_store_upsert(
+        owner_id,
+        template_id,
+        overlay,
+        connect=_sql,
+        sql_lock=_SQL_LOCK,
+        validate_overlay=_paper_adapter_config_from_web_overlay,
+        json_dumps=_json_dumps,
+        now_func=_now_local,
+        json_loads=json.loads,
+        base_version=base_version,
+    )
+
+def _delete_paper_overlay(owner_id: str, template_id: str, base_version: int | None = None) -> dict:
+    """兼容旧入口：删除一个 Paper overlay 并保留同步 tombstone。"""
+    return _paper_overlay_store_delete(
+        owner_id,
+        template_id,
+        connect=_sql,
+        sql_lock=_SQL_LOCK,
+        json_dumps=_json_dumps,
+        now_func=_now_local,
+        json_loads=json.loads,
+        base_version=base_version,
     )
 
 def _health_payload() -> dict:
@@ -949,11 +1183,31 @@ def _ready_payload() -> dict:
         ),
     )
     try:
+        paths = _managed_storage_paths()
+        managed_bytes = _cached_directory_size(paths)
+        if managed_bytes is None:
+            raise _StorageCapacityMeasurementError(
+                _StorageCapacityMeasurementError.code
+            )
         storage = _storage_capacity_status(
             _STORAGE_CAPACITY_POLICY,
-            _managed_storage_paths(),
+            paths,
+            managed_bytes=managed_bytes,
         )
     except _StorageCapacityError as error:
+        log_event(
+            logger,
+            logging.WARNING,
+            "web.storage_capacity.readiness.failed",
+            "服务存储容量健康检查失败",
+            module="web",
+            component="storage",
+            fields={
+                "stage": "readiness_capacity_probe",
+                "error_code": str(getattr(error, "code", "")),
+            },
+            error=error,
+        )
         storage = {
             "ok": False,
             "capacity_ok": False,
@@ -1003,52 +1257,6 @@ def _startup_urls() -> dict:
     """兼容旧私有入口，无需传入数据，返回启动日志 URL 集合。"""
     return _build_startup_urls(BIND_HOST, PORT)
 
-def _monitor_url(admin_token: str, query: dict, **overrides) -> str:
-    """兼容旧私有入口，传入当前查询和覆盖项，返回监控页链接。"""
-    return _build_monitor_url(query, **overrides)
-
-def _pager_html(stats: dict, admin_token: str, page_key: str, pages_key: str) -> str:
-    """兼容旧私有入口，传入统计分页字段，返回监控分页 HTML。"""
-    return _pages_render_pager_html(stats, admin_token, page_key, pages_key)
-
-def _status_badge(status: str):
-    """兼容旧私有入口，传入任务状态，返回中文标签和 CSS 类名。"""
-    return _pages_status_badge(status)
-
-def _monitor_html(stats: dict, admin_token: str = "") -> str:
-    """兼容旧私有入口，传入监控统计和 CSRF token，返回管理员仪表盘 HTML。"""
-    return _monitor_dashboard_render_html(
-        stats,
-        admin_token,
-        limit_settings=_limit_settings,
-        csrf_hidden_input=_csrf_hidden_input,
-        normalize_monitor_query=_normalize_monitor_query,
-        pager_html=_pager_html,
-        ready_payload=_ready_payload,
-        version_payload=_version_payload,
-        render_recent_task_rows=_pages_render_recent_task_rows,
-        render_top_ip_rows=_pages_render_top_ip_rows,
-        render_banned_ip_rows=_pages_render_banned_ip_rows,
-        render_trend_bars=_pages_render_trend_bars,
-        render_health_check_items=_pages_render_health_check_items,
-        admin_url=_admin_url,
-        html_escape=_html_escape,
-        now_local=_now_local,
-        max_monitor_page_size=MAX_MONITOR_PAGE_SIZE,
-    )
-
-def _ip_detail_html(ip: str, admin_token: str = "") -> str:
-    """兼容旧私有入口，传入 IP 和 CSRF token，返回 IP 明细 HTML。"""
-    return _pages_render_ip_detail_html(
-        ip,
-        admin_token,
-        csrf_hidden_input=_csrf_hidden_input,
-        ip_activity=_ip_activity,
-        ip_upload_count=_ip_upload_count,
-        is_ip_banned=_is_ip_banned,
-        admin_url=_admin_url,
-    )
-
 def _trusted_proxy_source(client_address) -> bool:
     """兼容旧入口：判断 socket 来源是否允许提供代理 IP 头。"""
     return _client_trusted_proxy_source(
@@ -1070,6 +1278,15 @@ def _client_ip(headers, client_address) -> str:
         trusted_proxy_ips=TRUSTED_PROXY_IPS,
     )
 
+def _client_location(headers, client_address) -> dict[str, str]:
+    """兼容旧入口：读取可信 Worker 注入的 IP 归属地字段。"""
+    return _client_ip_location_from_headers(
+        headers,
+        client_address,
+        trust_proxy_headers=TRUST_PROXY_HEADERS,
+        trusted_proxy_ips=TRUSTED_PROXY_IPS,
+    )
+
 COMPATIBILITY_EXPORTS = (
     "cors_headers_for_request",
     "_sql",
@@ -1081,6 +1298,7 @@ COMPATIBILITY_EXPORTS = (
     "log_sql",
     "record_task_queued",
     "get_sql_stats",
+    "get_admin_task_detail",
     "_validate_secrets_or_exit",
     "_startup_cleanup",
     "_task_tmp_dir",
@@ -1125,6 +1343,7 @@ COMPATIBILITY_EXPORTS = (
     "_task_process_entry",
     "_task_process_direct",
     "_task_process_subprocess",
+    "_paper_templates_payload",
     "_record_task_result",
     "_worker_loop",
     "_ensure_workers_started",
@@ -1181,14 +1400,10 @@ COMPATIBILITY_EXPORTS = (
     "_version_payload",
     "_server_bind_address",
     "_startup_urls",
-    "_monitor_url",
-    "_pager_html",
-    "_status_badge",
-    "_monitor_html",
-    "_ip_detail_html",
     "_trusted_proxy_source",
     "_compare_secret",
     "_client_ip",
+    "_client_location",
 )
 
 for _export_name in COMPATIBILITY_EXPORTS:

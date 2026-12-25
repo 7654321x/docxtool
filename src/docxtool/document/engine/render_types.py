@@ -16,9 +16,11 @@ TYPE_TO_RULE_INDEX: dict[str, int] = {
     "body": 5,
     "attachment": 5,
     "responsibility_line": 5,
+    "key_value_line": 5,
     "dispatch_number": 5,
     "meeting_meta": 5,
     "meeting_title_meta": 12,
+    "location_line": 12,
     "addressing": 10,
     "date_line": 11,
     "author_line": 12,
@@ -37,7 +39,7 @@ TYPE_TO_RULE_INDEX: dict[str, int] = {
     "list_item": 5,
     "quote": 5,
     "annotation": 5,
-    "closing": 5,
+    "closing": 15,
     "sign_org": 22,
     "sign_date": 23,
     "number": 6,
@@ -46,7 +48,7 @@ TYPE_TO_RULE_INDEX: dict[str, int] = {
     "superscript": 9,
 }
 
-HEAD_TYPES_REQUIRING_GAP = ("title", "title_cont", "date_line", "meeting_title_meta", "author_line", "role_name")
+HEAD_TYPES_REQUIRING_GAP = ("title", "title_cont", "date_line", "meeting_title_meta", "location_line", "author_line", "role_name")
 HEAD_GAP_FOLLOW_TYPES = ("body", "attachment_body", "heading1")
 BODY_FLOW_TYPES = frozenset({
     "body",
@@ -56,6 +58,7 @@ BODY_FLOW_TYPES = frozenset({
     "heading4",
     "title2",
     "responsibility_line",
+    "key_value_line",
     "attachment_note",
     "attachment_note_item",
     "attachment_page_mark",
@@ -70,6 +73,11 @@ STRUCTURE_SENSITIVE_TYPES = frozenset({
     "attachment_note", "attachment_note_item", "attachment_page_mark",
     "attachment_title", "attachment_body", "sign_org", "sign_date",
 })
+
+
+def wps_format_role(type_id: str, evidence: list[str] | tuple[str, ...]) -> str:
+    """Project shared recognition evidence identically in WPS preview and render."""
+    return "closing" if type_id == "body" and "standalone-closing" in evidence else type_id
 
 
 def rule_index_for_type(type_id: str) -> int:

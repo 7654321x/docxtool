@@ -576,7 +576,7 @@ def test_soft_broken_front_meeting_metadata_is_not_downgraded_to_body(tmp_path) 
     assert [block.type_id for block in blocks] == [
         "title",
         "meeting_title_meta",
-        "meeting_title_meta",
+        "location_line",
     ]
     assert [block.segment_index for block in blocks] == [0, 1, 2]
     assert {block.segment_count_total for block in blocks} == {3}

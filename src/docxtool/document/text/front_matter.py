@@ -17,11 +17,66 @@ _MEETING_TITLE_DESCRIPTOR_RE = re.compile(
     r"^在[\u4e00-\u9fffA-Za-z0-9（）()、，,.·\-]{3,70}"
     r"(?:会议|大会|全会|座谈会|论坛|仪式|活动)(?:上|期间|时)$"
 )
+# Standalone "在…会上" describes a meeting occasion, not necessarily a
+# geographic place. Only the *whole* short line is valid; never match the
+# opening fragment of "在…会上作报告" or "在…会上提出要求".
+_MEETING_OCCASION_LINE_RE = re.compile(
+    r"^在[一-鿿A-Za-z0-9×Xx（）()·-]{2,70}"
+    r"(?:会议|大会|人代会|党代会|全会|座谈会|常委会|联席会|论坛|仪式|活动|会)上$"
+)
 _HEADER_SENTENCE_TERMINATORS = frozenset("。！？；;：:")
+_ORGANIZATION_LABEL_SUFFIX_RE = re.compile(
+    r"(?:学院|学校|大学|公司|集团|委员会|政府|办公室|中心|协会|学会|医院|"
+    r"研究院|研究所|园区|社区|街道|机关|党委|党组|党支部|团委|工会|商会|"
+    r"局|厅|处|科|院|所|乡|镇)$"
+)
+_RECIPIENT_AUDIENCE_RE = re.compile(
+    r"^(?:各|有关|相关|全体)[\u4e00-\u9fff、，,（）()\s]{0,24}"
+    r"(?:单位|部门|企业|村|社区|服务站)[）)]?$"
+)
+_RECIPIENT_LABEL_RE = re.compile(r"^[\u4e00-\u9fffA-Za-z0-9、，,（）()\s]{2,40}$")
+_MEETING_AGENDA_MATERIAL_RE = re.compile(
+    r"^(?:(?:[〔\[（(](?:19|20)\d{2}年?[〕\]）)])|(?:19|20)\d{2}年)?"
+    r"第[0-9一二三四五六七八九十百]+次"
+    r"[\u4e00-\u9fff]{2,32}(?:议题材料|会议材料)$"
+)
+_MEETING_RECIPIENT_RE = re.compile(
+    r"^(?:[\u4e00-\u9fff]{1,16}务会|"
+    r"[\u4e00-\u9fff]{0,16}(?:党组会|党委会|常委会|办公会|理事会|董事会|委员会|联席会))$"
+)
 
 
 def _compact(text: str) -> str:
     return re.sub(r"\s+", "", text or "")
+
+
+def is_organization_label(text: str) -> bool:
+    """Return whether text has a conservative organization suffix."""
+    value = _compact(text)
+    return bool(value and _ORGANIZATION_LABEL_SUFFIX_RE.search(value))
+
+
+def is_meeting_agenda_material_marker(text: str) -> bool:
+    """Recognize a complete meeting agenda-material label, not its subject title."""
+    return bool(_MEETING_AGENDA_MATERIAL_RE.fullmatch(_compact(text)))
+
+
+def is_recipient_colon_line(text: str) -> bool:
+    """Return whether a colon-terminated line has a real recipient shape."""
+    raw = str(text or "").strip()
+    if not raw.endswith(("：", ":")):
+        return False
+    label_raw = raw[:-1].strip()
+    label = _compact(label_raw)
+    return bool(
+        2 <= len(label) <= 40
+        and _RECIPIENT_LABEL_RE.fullmatch(label_raw)
+        and (
+            is_organization_label(label)
+            or _RECIPIENT_AUDIENCE_RE.fullmatch(label)
+            or _MEETING_RECIPIENT_RE.fullmatch(label)
+        )
+    )
 
 
 def is_parenthesized_header_date_line(text: str) -> bool:
@@ -32,6 +87,11 @@ def is_parenthesized_header_date_line(text: str) -> bool:
 def is_meeting_title_descriptor(text: str) -> bool:
     """Return whether *text* is a short document-head meeting context line."""
     return bool(_MEETING_TITLE_DESCRIPTOR_RE.fullmatch(_compact(text)))
+
+
+def is_meeting_occasion_line(text: str) -> bool:
+    """Return whether a complete line names the occasion "在…会上"."""
+    return bool(_MEETING_OCCASION_LINE_RE.fullmatch(_compact(text)))
 
 
 def is_short_non_prose_title_line(text: str) -> bool:

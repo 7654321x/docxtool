@@ -34,6 +34,7 @@ def prepare_render_effects(
             paragraph.type_id in _HEADING_TYPES
             and stripped.endswith("。")
             and inline_body_start is None
+            and not paragraph.meta.get("numbered_heading2_colon_inline_body")
         )
         if standalone_heading_period:
             normalized_text = stripped[:-1]

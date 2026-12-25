@@ -47,7 +47,9 @@ def _format_table(table, options: Mapping[str, Any]) -> None:
         _set_table_indent(table_properties, _cm_to_twips(float(options["indent_cm"])))
     if options.get("borders"):
         _set_borders(table_properties, options["borders"])
-    margins = options.get("cell_margin_cm") or options.get("cell_margins_cm")
+    margins = options.get("cell_margin_cm")
+    if margins is None:
+        margins = options.get("cell_margins_cm")
     if margins is not None:
         _set_cell_margins(table_properties, margins)
     if options.get("vertical_align"):

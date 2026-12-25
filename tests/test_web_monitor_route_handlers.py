@@ -2,7 +2,10 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 
-from docxtool.web.monitor_route_handlers import handle_monitor, handle_stats
+from docxtool.web.monitor_route_handlers import handle_stats
+from docxtool.web.handler import Handler
+from docxtool.web import app as web_app
+from urllib.parse import urlparse
 
 
 class FakeHeaders(dict):
@@ -62,43 +65,25 @@ def test_handle_stats_sends_query_stats_json() -> None:
     assert handler.responses == [("json", {"recent_page": 2})]
 
 
-def test_handle_monitor_renders_html_with_csrf_token() -> None:
-    """监控页普通 session 路径应查询统计并渲染 HTML。"""
-    handler = FakeHandler()
-
-    handle_monitor(
-        handler,
-        SimpleNamespace(query=""),
-        require_admin=lambda _parsed: True,
-        admin_context_or_default=lambda: {"session": {"id": "s1"}},
-        create_admin_session=lambda _agent, _ip: {"session_id": "new"},
-        admin_cookie_header=lambda session_id: f"admin={session_id}",
-        monitor_query_from=lambda _parsed: {"recent_page": 1},
-        get_sql_stats=lambda query: {"recent_page": query["recent_page"]},
-        monitor_html=lambda stats, csrf: f"{stats['recent_page']}:{csrf}",
-        admin_csrf_token=lambda _parsed: "csrf-token",
-    )
-
-    assert handler.responses == [("text", ("1:csrf-token", "text/html"))]
+def test_legacy_monitor_redirects_to_current_task_center(monkeypatch) -> None:
+    handler = object.__new__(Handler)
+    handler._require_admin = lambda _parsed: True
+    handler._admin_context_or_default = lambda: {"session": {"id": "s1"}}
+    responses = []
+    handler._redirect = lambda target, extra_headers=None: responses.append((target, extra_headers))
+    Handler._handle_monitor(handler, urlparse("/monitor?recent_page=2&recent_size=20"))
+    assert responses == [("/admin/web/tasks?page=2", None)]
 
 
-def test_handle_monitor_refreshes_legacy_admin_session() -> None:
-    """监控页 legacy token 路径应创建 session 并重定向回监控页。"""
-    handler = FakeHandler()
-
-    handle_monitor(
-        handler,
-        SimpleNamespace(query=""),
-        require_admin=lambda _parsed: True,
-        admin_context_or_default=lambda: {"legacy_token": "token"},
-        create_admin_session=lambda agent, ip: {"session_id": f"{agent}:{ip}"},
-        admin_cookie_header=lambda session_id: f"admin={session_id}",
-        monitor_query_from=lambda _parsed: {"recent_page": 1},
-        get_sql_stats=lambda _query: {"unused": True},
-        monitor_html=lambda _stats, _csrf: "unused",
-        admin_csrf_token=lambda _parsed: "csrf-token",
-    )
-
-    assert handler.responses == [
-        ("redirect", ("/monitor", [("Set-Cookie", "admin=pytest-agent:127.0.0.1")]))
-    ]
+def test_legacy_monitor_handoff_creates_session_before_redirect(monkeypatch) -> None:
+    handler = object.__new__(Handler)
+    handler.headers = {"User-Agent": "pytest-agent"}
+    handler.client_address = ("127.0.0.1", 12345)
+    handler._require_admin = lambda _parsed: True
+    handler._admin_context_or_default = lambda: {"legacy_token": True, "session": {}}
+    responses = []
+    handler._redirect = lambda target, extra_headers=None: responses.append((target, extra_headers))
+    monkeypatch.setattr(web_app, "_create_admin_session", lambda agent, ip: {"session_id": f"{agent}:{ip}"})
+    monkeypatch.setattr(web_app, "_admin_cookie_header", lambda sid: f"admin={sid}")
+    Handler._handle_monitor(handler, urlparse("/monitor?recent_page=2&token=legacy"))
+    assert responses == [("/admin/web/tasks?page=2&page_size=50", [("Set-Cookie", "admin=pytest-agent:127.0.0.1")])]

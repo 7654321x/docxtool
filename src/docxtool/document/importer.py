@@ -1,13 +1,16 @@
-"""importer — .docx 导入 + 段落分类 + 结构识别。
+"""DocxImporter compatibility facade.
 
-职责边界：
-  - 按 Word body XML 顺序提取段落/表格/图片段落
-  - 标点规范化（引号/括号/英文标点→中文）
-  - 兼容调用旧 scorer 优先级的段落分类
-  - 兼容转发 Recognition 层旧 Flow 状态约束
-  - 附件/落款/日期固定结构识别（正文→附件说明→落款→日期→附件页）
-  - 编号分配 + 同级合并 + 连续性修复
-  - 不负责排版渲染（由 engine.py 负责）
+保留 ``DocxImporter.load()`` 及历史兼容导入路径；实际文档处理由
+``document.pipeline.document_pipeline`` 统一编排。canonical owners 为：
+
+* ``document.importing``：物理 DOCX 事实读取；
+* ``document.segmentation``：source span 与逻辑边界；
+* ``document.recognition``：最终语义裁决；
+* ``document.normalization``：确认语义后的规范化；
+* ``document.pipeline``：处理顺序编排。
+
+本模块只保留必要的兼容导出、旧 helper 和 monkeypatch hooks，不作为上述业务逻辑
+新的实现位置。
 """
 
 from __future__ import annotations
@@ -50,8 +53,6 @@ from docxtool.document.normalization.pipeline import (
     strip_word_auto_numbering as _normalization_strip_word_auto_numbering,
 )
 from docxtool.document.normalization.dates import (
-    chinese_number_to_int as _normalization_chinese_number_to_int,
-    chinese_year_to_int as _normalization_chinese_year_to_int,
     is_attachment_page_mark as _normalization_is_attachment_page_mark,
     is_sign_date_text as _normalization_is_sign_date_text,
     find_sign_date_suffix_span as _normalization_find_sign_date_suffix_span,
@@ -62,7 +63,6 @@ from docxtool.document.normalization.numbering import (
     assign_heading_numbering as _normalization_assign_heading_numbering,
     fix_heading_numbering_gaps as _normalization_fix_heading_numbering_gaps,
     strip_numbering_prefix as _normalization_strip_numbering_prefix,
-    style_key_to_rule_row as _normalization_style_key_to_rule_row,
 )
 from docxtool.document.normalization.signature import normalize_sign_org as _normalization_normalize_sign_org
 from docxtool.document.normalization.responsibility import (
@@ -130,7 +130,6 @@ from docxtool.document.recognition.numbering import (
 from docxtool.document.recognition.signature import (
     blocks_independent_sign_date as _recognition_blocks_independent_sign_date,
     has_signature_org_shape as _recognition_has_signature_org_shape,
-    is_body_tail_context as _recognition_is_body_tail_context,
     is_signature_org_candidate as _recognition_is_signature_org_candidate,
 )
 from docxtool.document.recognition.state import (
@@ -153,6 +152,9 @@ from docxtool.document.recognition.legacy.classifier import (
 from docxtool.document.recognition.legacy.pipeline import (
     advance_legacy_context as _advance_legacy_context,
 )
+from docxtool.document.text.dates import (
+    find_standalone_date_suffix_span as _find_standalone_date_suffix_span,
+)
 from docxtool.document.text.source_locator import (
     apply_segment_format_features as _apply_segment_format_features,
     inherit_source_locator as _inherit_source_locator,
@@ -169,12 +171,12 @@ from docxtool.document.segmentation.body_tail import (
 )
 from docxtool.document.segmentation.boundaries import (
     heading_has_inline_body as _seg_heading_has_inline_body,
-    has_format_transition as _seg_has_format_transition,
     has_inline_lead_bold_transition as _seg_has_inline_lead_bold_transition,
     is_strong_soft_line_structure as _seg_is_strong_soft_line_structure,
     segment_boundary_candidates as _seg_segment_boundary_candidates,
     source_starts_body_region as _seg_source_starts_body_region,
     split_inline_heading_body_spans as _seg_split_inline_heading_body_spans,
+    split_terminal_signature_spans as _seg_split_terminal_signature_spans,
     split_structural_tail_after_numbered_heading as _seg_split_structural_tail_after_numbered_heading,
     validate_numbered_heading_body_split as _seg_validate_numbered_heading_body_split,
     validate_source_span_partition as _seg_validate_source_span_partition,
@@ -245,16 +247,6 @@ __all__ = [
 ]
 
 
-def _has_format_transition(
-    features: Optional[ParagraphFeatures],
-    start: int,
-    boundary: int,
-    end: int,
-) -> bool:
-    """兼容旧私有入口，传入段落特征和范围，返回是否存在格式切换。"""
-    return _seg_has_format_transition(features, start, boundary, end)
-
-
 def _segment_boundary_candidates(
     source: str,
     start: int,
@@ -294,6 +286,17 @@ def _split_inline_heading_body_spans(
         allow_visual_boundary=allow_visual_boundary,
         analyze_colon_structure_func=analyze_colon_structure,
         detect_numbering_prefix_func=_detect_numbering_prefix,
+    )
+
+
+def _split_terminal_signature_spans(
+    source: str, spans: List[Tuple[int, int]]
+) -> List[Tuple[int, int]]:
+    """Compatibility adapter for source-boundary-only signature splitting."""
+    return _seg_split_terminal_signature_spans(
+        source, spans,
+        is_tail_signature_org_func=_is_tail_signature_org_text,
+        find_date_suffix_span_func=_find_standalone_date_suffix_span,
     )
 
 
@@ -424,18 +427,6 @@ def _detect_numbering_prefix(text: str) -> str:
 # ═══════════════════════════════════════════════════════════════
 
 # ── 附件 / 落款 结构事实 ──
-def _is_body_context(ctx) -> bool:
-    """判断识别上下文是否已经处在正文或正文后结构中。"""
-    return _recognition_is_body_tail_context(ctx.last_structural_type)
-
-def _cn2int(s: str):
-    """兼容旧私有入口，传入数字文本，返回整数或 None。"""
-    return _normalization_chinese_number_to_int(s)
-
-def _cn_year2int(s: str):
-    """兼容旧私有入口，传入年份文本，返回整数年份或 None。"""
-    return _normalization_chinese_year_to_int(s)
-
 def _norm_sign_date(text: str) -> str:
     """兼容旧私有入口，传入成文日期文本，返回规范化日期。"""
     return _normalization_normalize_sign_date(text)
@@ -741,11 +732,6 @@ def strip_numbering(text: str, prefix: Optional[str] = None) -> str:
         prefix,
         numbering_patterns=_NUMBERING_PATTERNS,
     )
-
-
-def _key_to_row(key: str) -> int:
-    """兼容旧私有入口，传入编号层级 key，返回样式规则行号。"""
-    return _normalization_style_key_to_rule_row(key)
 
 
 # ═══════════════════════════════════════════════════════════════

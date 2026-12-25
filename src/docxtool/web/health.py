@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import tempfile
 from collections.abc import Callable
 from typing import Any
 
+from docxtool.document.diagnostics import log_event
 from docxtool.web.config import display_frontend_origin
+
+
+_LOGGER = logging.getLogger("docx_tool.web.health")
 
 
 def health_payload() -> dict[str, object]:
@@ -23,7 +28,17 @@ def dir_writable(path: str) -> bool:
         os.close(fd)
         os.unlink(tmp)
         return True
-    except Exception:
+    except Exception as exc:
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "web.health.directory_probe.failed",
+            "服务目录可写性探测失败",
+            module="web",
+            component="health",
+            fields={"stage": "directory_write_probe"},
+            error=exc,
+        )
         return False
 
 
@@ -37,7 +52,17 @@ def database_ready(*, connect: Callable[[], Any], sql_lock) -> bool:
             finally:
                 conn.close()
         return True
-    except Exception:
+    except Exception as exc:
+        log_event(
+            _LOGGER,
+            logging.WARNING,
+            "web.health.database_probe.failed",
+            "Web 数据库健康探测失败",
+            module="web",
+            component="health",
+            fields={"stage": "database_probe"},
+            error=exc,
+        )
         return False
 
 
@@ -116,6 +141,16 @@ def version_payload(
         "frontend_origin": frontend_origin,
         "queued": queued_count(),
         "processing": active_count(),
+    }
+
+
+def public_version_payload(runtime_payload: dict[str, Any]) -> dict[str, Any]:
+    """Project the internal runtime payload onto the public compatibility contract."""
+
+    return {
+        "version": runtime_payload.get("version"),
+        "package_version": runtime_payload.get("package_version"),
+        "build_version": runtime_payload.get("build_version"),
     }
 
 

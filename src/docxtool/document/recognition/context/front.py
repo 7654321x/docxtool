@@ -12,10 +12,13 @@ from ...role_shape import (
     parse_role_name_shape,
     person_name_shape_strength,
 )
+# Compatibility alias for global_context; shared date shapes belong to text.dates.
+from ...text.dates import HEADER_DATE_PREFIX_RE as _HEAD_DATE_RE, find_front_date_shapes
 from ...text.front_matter import (
     is_meeting_title_descriptor,
 )
 from ..features import ParagraphFeatures
+from .front_semantics import FrontLineEvidence
 
 
 _SPEECH_TITLE_RE = re.compile(
@@ -24,11 +27,6 @@ _SPEECH_TITLE_RE = re.compile(
 # Preserve the private compatibility names re-exported by global_context.py.
 _ROLE_HINT_RE = ROLE_HINT_RE
 _PERSON_NAME_RE = PERSON_NAME_RE
-_HEAD_DATE_RE = re.compile(
-    r"^[（(]?\s*(?:(?:19|20)\d{2}|[零〇○一二两三四五六七八九]{4})\s*年\s*"
-    r"(?:[0-9一二两三四五六七八九十〇○×X]{1,3})\s*月\s*"
-    r"(?:[0-9一二两三四五六七八九十〇○×X]{0,3})\s*(?:日|号)"
-)
 _TITLE_STYLE_NAMES = frozenset({"title", "标题", "subtitle", "副标题"})
 _HEADING_STYLE_NAMES = frozenset({"heading1", "标题1", "heading2", "标题2", "heading3", "标题3", "heading4", "标题4"})
 _FRONT_SCAN_SOFT_THRESHOLD = 12
@@ -74,13 +72,14 @@ def _head_meeting_title_date(
     following: ParagraphFeatures | None,
 ) -> bool:
     """Return whether a front date belongs to a following meeting descriptor."""
-    return bool(
-        previous is not None
-        and following is not None
-        and _front_title_anchor(previous)
-        and _head_date_line(feature)
-        and is_meeting_title_descriptor(following.raw_text)
-    )
+    if previous is None or not _front_title_anchor(previous) or not _head_date_line(feature):
+        return False
+    if following is not None and is_meeting_title_descriptor(following.raw_text):
+        return True
+    date_matches = list(find_front_date_shapes(feature.compact_text))
+    if date_matches and any(is_meeting_title_descriptor(feature.compact_text[m.end():]) for m in date_matches):
+        return True
+    return False
 
 
 def _front_title_anchor(feature: ParagraphFeatures) -> bool:
@@ -115,6 +114,7 @@ def _head_role_name(
     following: ParagraphFeatures | None = None,
     *,
     within_title_opening_window: bool = False,
+    previous_front_metadata_kind: str | None = None,
 ) -> bool:
     """Recognize a front-matter role/name line without using a name list."""
     text = feature.raw_text.strip()
@@ -128,10 +128,19 @@ def _head_role_name(
         return False
     previous_title_anchor = previous is not None and _front_title_anchor(previous)
     previous_front_metadata_anchor = previous_title_anchor or bool(
-        previous is not None
-        and (
-            _head_date_line(previous)
-            or previous.legacy_type_id in {"date_line", "meeting_title_meta", "author_line", "role_name"}
+        previous_front_metadata_kind in {
+            "date_line", "meeting_title_meta", "location_line",
+            "author_line", "role_name",
+        }
+        or (
+            previous is not None
+            and (
+                _head_date_line(previous)
+                or previous.legacy_type_id in {
+                    "date_line", "meeting_title_meta", "location_line",
+                    "author_line", "role_name",
+                }
+            )
         )
     )
     following_metadata = following is not None and (
@@ -140,7 +149,9 @@ def _head_role_name(
     parsed = parse_role_name_shape(text)
     if parsed is not None:
         strength = person_name_shape_strength(parsed[1])
-        if strength == "strong" and (previous_title_anchor or following_metadata):
+        if strength == "strong" and (
+            previous_front_metadata_anchor or following_metadata
+        ):
             return True
         if (
             strength == "weak"
@@ -159,7 +170,22 @@ def _head_role_name(
         else None
     )
     if within_title_opening_window and strength is not None:
-        return True
+        # A strong two/three-character name shape can stand alone in the
+        # opening window.  A weak four-character suffix still needs the
+        # visual/context support handled below; otherwise arbitrary compact
+        # role-hint prose is promoted to role_name.  A bare four-character
+        # name remains supported by the existing title-to-byline window.
+        if (
+            parsed is None
+            and strength == "weak"
+            and not feature.is_centered
+            and following is not None
+            and _head_date_line(following)
+        ):
+            return False
+        return parsed is None or strength == "strong" or (
+            strength == "weak" and feature.is_centered
+        )
     if previous is not None and following is not None:
         if previous_front_metadata_anchor and following_metadata:
             if strength == "strong":
@@ -204,7 +230,10 @@ def _front_semantic_item(feature: ParagraphFeatures) -> bool:
     return feature.legacy_type_id != "__object_caption__"
 
 
-def _front_scan_positions(features: list[ParagraphFeatures]) -> tuple[tuple[int, ...], str, bool]:
+def _front_scan_positions(
+    features: list[ParagraphFeatures],
+    line_evidences: tuple[FrontLineEvidence, ...] | None = None,
+) -> tuple[tuple[int, ...], str, bool]:
     positions: list[int] = []
     semantic_count = 0
     hard_cap = min(len(features), 80)
@@ -215,12 +244,29 @@ def _front_scan_positions(features: list[ParagraphFeatures]) -> tuple[tuple[int,
             continue
         if semantic_count >= _FRONT_SCAN_SOFT_THRESHOLD:
             soft_threshold_exceeded = True
-        if semantic_count > 0 and (
+        line_evidence = (
+            line_evidences[position]
+            if line_evidences is not None and position < len(line_evidences)
+            else None
+        )
+        semantic_body_boundary = bool(
+            line_evidence is not None
+            and line_evidence.body_score >= 0.58
+            and line_evidence.body_score
+            > max(line_evidence.metadata_score, line_evidence.title_score) + 0.10
+        )
+        if (
             (_body_like(item) and not item.recipient_match)
+            or semantic_body_boundary
             or item.attachment_note_match
-            or item.key_value_label
             or item.heading_shape_level
         ):
+            # A short key:value field is not proof that document prose began.
+            # Keep scanning past opening metadata to reach a following role/name.
+            if item.key_value_label and not item.heading_shape_level:
+                positions.append(position)
+                semantic_count += 1
+                continue
             reason = "body-boundary"
             break
         positions.append(position)

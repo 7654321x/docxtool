@@ -6,6 +6,9 @@ from typing import Optional, Tuple
 import docxtool.document.segmentation.pipeline as pipeline_module
 from docxtool.document.models import ParagraphFeatures
 from docxtool.document.segmentation.body_tail import find_last_body_candidate_index
+from docxtool.document.segmentation.continuations import (
+    should_merge_body_continuation,
+)
 from docxtool.document.segmentation.pipeline import build_logical_lines, build_logical_span_plan
 
 
@@ -120,6 +123,44 @@ def test_body_tail_boundary_ignores_signature_and_attachment_lines() -> None:
     )
 
     assert index == 1
+
+
+def test_indented_body_followed_by_unindented_incomplete_sentence_is_continuation() -> None:
+    previous = ParagraphFeatures(
+        source_physical_text=(
+            "八届区政协提案工作坚持党的领导、统一战线、协商民主有机结合，"
+            "着力推进提案工作制度化、规范化、程序化和信息化"
+        ),
+        explicit_first_line_indent_twips=640,
+    )
+    current = ParagraphFeatures(
+        source_physical_text="建设，切实发挥提案办理协商的重要作用。",
+        explicit_first_line_indent_twips=None,
+    )
+
+    assert should_merge_body_continuation(previous, current, boundary_between=False)
+
+
+def test_body_continuation_rejects_structural_or_normally_indented_following_paragraph() -> None:
+    previous = ParagraphFeatures(
+        source_physical_text="正文内容持续说明相关工作安排，没有在当前物理段形成完整句子",
+        explicit_first_line_indent_twips=640,
+    )
+    heading = ParagraphFeatures(
+        source_physical_text="一、下一部分",
+        explicit_first_line_indent_twips=None,
+        numbering_prefix="一、",
+    )
+    normal_body = ParagraphFeatures(
+        source_physical_text="下一段正文另起一段继续说明工作。",
+        explicit_first_line_indent_twips=640,
+    )
+
+    assert not should_merge_body_continuation(previous, heading, boundary_between=False)
+    assert not should_merge_body_continuation(previous, normal_body, boundary_between=False)
+    assert not should_merge_body_continuation(previous, ParagraphFeatures(
+        source_physical_text="建设，继续说明。",
+    ), boundary_between=True)
 
 
 def test_pipeline_span_plan_facade_calls_partition_module(monkeypatch) -> None:

@@ -162,6 +162,9 @@ def test_auth_me_data_handles_anonymous_and_authenticated_principal() -> None:
         "csrf_token": "csrf",
     }
 
+    assert auth_me_data({"authenticated": False, "owner_id": "usr_anon"})["account_namespace"] == "anonymous:usr_anon"
+    assert auth_me_data({"authenticated": True, "owner_id": "usr_1", "user_id": "usr_1"})["account_namespace"] == "user:usr_1"
+
 
 def test_auth_me_extra_headers_preserves_owner_and_invalid_session_cookies() -> None:
     """传入 principal 后，/auth/me 附加头应保留匿名 cookie 并清理无效用户 cookie。"""

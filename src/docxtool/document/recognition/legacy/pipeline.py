@@ -28,7 +28,7 @@ def advance_legacy_context(
         ctx._last_detected_lvl = level
     ctx.prev_type_id = type_id
 
-    if type_id in ("body", "addressing", "responsibility_line"):
+    if type_id in ("body", "addressing", "responsibility_line", "key_value_line"):
         ctx.has_seen_real_body = True
         record_structural_func(ctx, "body", text)
     elif type_id.startswith("heading") or type_id in ("title", "title2"):

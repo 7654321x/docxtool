@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from typing import Any, Callable
 
+from .colon import analyze_colon_structure
+
 
 def enrich_legacy_type_metadata(
     text: str,
@@ -39,10 +41,12 @@ def enrich_legacy_type_metadata(
         metadata["heading_inline_body"] = True
 
     if type_id == "body":
+        if getattr(features, "body_continuation_from_previous", False):
+            metadata["body_continuation_from_previous"] = True
         numbered_bold = find_numbered_bold_pos_func(text) >= 0
         if numbered_bold:
             metadata["numbered_bold"] = True
-        elif getattr(features, "inline_lead_bold", False):
+        if getattr(features, "inline_lead_bold", False):
             metadata["inline_lead_bold"] = True
 
         colon_position = colon_bold_match_func(text)
@@ -50,6 +54,8 @@ def enrich_legacy_type_metadata(
             metadata["colon_bold"] = True
 
     if text.endswith(("：", ":")):
-        metadata["no_indent"] = True
+        colon = analyze_colon_structure(text)
+        if colon.standalone_addressing or colon.recipient_candidate:
+            metadata["no_indent"] = True
 
     return metadata

@@ -5,7 +5,6 @@ from docxtool.web.monitoring import (
     clamp_int,
     first_query_value,
     monitor_query_from,
-    monitor_url,
     normalize_monitor_query,
     page_count,
     where_sql,
@@ -31,17 +30,23 @@ def test_monitoring_query_helpers_normalize_and_clamp_values() -> None:
         "ip_size": 25,
         "task_q": "",
         "task_status": "",
+        "task_format_mode": "",
+        "date_range": "",
+        "start_date": "",
+        "end_date": "",
+        "sort": "created_at",
+        "order": "desc",
+        "ip_q": "",
+        "ip_status": "",
+        "ip_sort": "last",
     }
 
 
-def test_monitoring_url_and_sql_helpers_are_stable() -> None:
-    """监控 URL 和 SQL 辅助函数传入分页数据后，应生成稳定字符串。"""
+def test_statistics_sql_and_pagination_helpers_are_stable() -> None:
+    """现行统计 SQL 和分页计算保持稳定。"""
     assert where_sql(["status=?", "ip=?"]) == " WHERE status=? AND ip=?"
     assert where_sql([]) == ""
     assert page_count(101, 50) == 3
-    assert monitor_url({"recent_page": 1, "recent_size": 50}, recent_page=2) == (
-        "/monitor?recent_page=2&recent_size=50"
-    )
 
 
 def test_monitoring_module_matches_app_facade() -> None:

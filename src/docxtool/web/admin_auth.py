@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import hmac
 import time
 import uuid
@@ -14,6 +15,11 @@ from docxtool.web.request_utils import cookie_value, csrf_header_value
 def now_unix(time_func: Callable[[], float] = time.time) -> int:
     """传入可选时间函数，返回当前 Unix 秒级时间戳。"""
     return int(time_func())
+
+
+def admin_session_hash(session_id: str) -> str:
+    """Return the SHA-256 digest used for administrator session lookup at rest."""
+    return hashlib.sha256(str(session_id or "").encode("utf-8")).hexdigest()
 
 
 def prune_expired_admin_sessions(conn, *, now: int) -> None:
@@ -32,22 +38,27 @@ def create_admin_session(
     token_hex: Callable[[], str] | None = None,
 ) -> dict:
     """传入 UA、远端 IP、数据库连接器和 TTL，创建管理员会话并返回 session 字典。"""
+    ttl = int(ttl_seconds)
+    if ttl <= 0:
+        raise ValueError("ADMIN_SESSION_TTL_SECONDS must be positive")
     token_factory = token_hex or (lambda: uuid.uuid4().hex)
     session_id = token_factory()
     csrf_token = token_factory() + token_factory()
     now = int(now_func())
-    expires_at = now + ttl_seconds
+    expires_at = now + ttl
     with sql_lock:
         conn = connect()
-        prune_expired_admin_sessions(conn, now=now)
-        conn.execute(
-            """INSERT INTO admin_sessions
-               (session_id, csrf_token, user_agent, remote_ip, created_at, last_seen_at, expires_at)
-               VALUES (?,?,?,?,?,?,?)""",
-            (session_id, csrf_token, user_agent or "", remote_ip or "", now, now, expires_at),
-        )
-        conn.commit()
-        conn.close()
+        try:
+            prune_expired_admin_sessions(conn, now=now)
+            conn.execute(
+                """INSERT INTO admin_sessions
+                   (session_id, csrf_token, user_agent, remote_ip, created_at, last_seen_at, expires_at)
+                   VALUES (?,?,?,?,?,?,?)""",
+                (admin_session_hash(session_id), csrf_token, user_agent or "", remote_ip or "", now, now, expires_at),
+            )
+            conn.commit()
+        finally:
+            conn.close()
     return {"session_id": session_id, "csrf_token": csrf_token, "expires_at": expires_at}
 
 
@@ -63,19 +74,32 @@ def get_admin_session(
     cleaned = str(session_id or "").strip()
     if not cleaned:
         return {}
+    ttl = int(ttl_seconds)
+    if ttl <= 0:
+        raise ValueError("ADMIN_SESSION_TTL_SECONDS must be positive")
+    stored_hash = admin_session_hash(cleaned)
     with sql_lock:
         conn = connect()
         now = int(now_func())
-        prune_expired_admin_sessions(conn, now=now)
-        row = conn.execute("SELECT * FROM admin_sessions WHERE session_id=?", (cleaned,)).fetchone()
-        if row:
-            conn.execute(
-                "UPDATE admin_sessions SET last_seen_at=?, expires_at=? WHERE session_id=?",
-                (now, now + ttl_seconds, cleaned),
-            )
+        expires_at = now + ttl
+        try:
+            prune_expired_admin_sessions(conn, now=now)
+            row = conn.execute("SELECT * FROM admin_sessions WHERE session_id=?", (stored_hash,)).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE admin_sessions SET last_seen_at=?, expires_at=? WHERE session_id=?",
+                    (now, expires_at, stored_hash),
+                )
             conn.commit()
-        conn.close()
-    return dict(row) if row else {}
+        finally:
+            conn.close()
+    if not row:
+        return {}
+    result = dict(row)
+    result["session_id"] = cleaned
+    result["last_seen_at"] = now
+    result["expires_at"] = expires_at
+    return result
 
 
 def delete_admin_session(session_id: str, *, connect: Callable[[], Any], sql_lock) -> None:
@@ -85,9 +109,11 @@ def delete_admin_session(session_id: str, *, connect: Callable[[], Any], sql_loc
         return
     with sql_lock:
         conn = connect()
-        conn.execute("DELETE FROM admin_sessions WHERE session_id=?", (cleaned,))
-        conn.commit()
-        conn.close()
+        try:
+            conn.execute("DELETE FROM admin_sessions WHERE session_id=?", (admin_session_hash(cleaned),))
+            conn.commit()
+        finally:
+            conn.close()
 
 
 def legacy_admin_token_from(parsed, headers: Mapping[str, str] | None, cookie_header: str = "") -> str:

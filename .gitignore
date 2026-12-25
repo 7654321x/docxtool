@@ -5,6 +5,7 @@ __pycache__/
 *.pyo
 *.pyd
 .pytest_cache/
+/.pytest-*/
 .ruff_cache/
 .mypy_cache/
 .coverage
@@ -18,6 +19,9 @@ env/
 # Runtime data
 var/data/*
 !var/data/.gitkeep
+# Third-party local IP databases are persistent data, not project source.
+var/ip2region/*.xdb
+var/ip2region/*.xdb.part
 var/logs/*
 !var/logs/.gitkeep
 var/outputs/*
@@ -28,6 +32,8 @@ var/runtime/*
 !var/runtime/.gitkeep
 /logs/
 /outputs/
+# Locally generated image/preview artifacts, never source
+/output/
 /runtime/
 /stats.db
 /stats.db-wal
@@ -45,7 +51,7 @@ build/
 dist/
 *.egg-info/
 *.spec
-!apps/wps/DocxToolWps.spec
+!src/apps/wps/DocxToolWps.spec
 *.zip
 tmp_wheels/
 
@@ -70,8 +76,11 @@ id_ed25519
 # but locally copied SDK wheels must not be published with the plugin source.
 /wps/*.whl
 /apps/wps/node_modules/
+/frontend/format-app/node_modules/
 /apps/wps/logs/
 /apps/wps/runtime/runtime-config.js
+# Legacy generated shared format-settings mirror; WPS UI is host-owned now.
+/apps/wps/shared/
 /apps/wps/__pycache__/
 /apps/wps/control/__pycache__/
 /apps/wps/tests/__pycache__/
@@ -85,6 +94,8 @@ Thumbs.db
 # Local tool/workspace metadata
 .agents/
 .codex/
+.chatcodeplus/test-runs/
+.chatcodeplus/executions/
 .firecrawl/
 .playwright-mcp/
 .reasonix/
@@ -99,3 +110,13 @@ Thumbs.db
 
 # Nested standalone repository and nested Git metadata
 **/.git/
+
+
+# Unified source-tree local frontend/WPS tool artifacts.
+/src/apps/wps/node_modules/
+/src/apps/wps/logs/
+/src/apps/wps/runtime/
+/src/apps/wps/shared/
+/src/frontend/format-app/node_modules/
+# Actual configuration lives only at src/.env; never stage or package it.
+/src/.env

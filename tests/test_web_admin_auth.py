@@ -9,6 +9,7 @@ from urllib.parse import urlparse
 from docxtool.web.admin_auth import (
     admin_authorized,
     admin_request_context,
+    admin_session_hash,
     admin_session_from_headers,
     create_admin_session,
     delete_admin_session,
@@ -63,6 +64,11 @@ def test_admin_session_lifecycle_refreshes_and_deletes() -> None:
             now_func=lambda: 100,
             token_hex=lambda: next(tokens),
         )
+        conn = connect()
+        try:
+            stored_session_id = conn.execute("SELECT session_id FROM admin_sessions").fetchone()[0]
+        finally:
+            conn.close()
         loaded = get_admin_session(
             session["session_id"],
             connect=connect,
@@ -80,9 +86,39 @@ def test_admin_session_lifecycle_refreshes_and_deletes() -> None:
         )
 
     assert session == {"session_id": "session-a", "csrf_token": "csrf-acsrf-b", "expires_at": 160}
+    assert stored_session_id == admin_session_hash("session-a")
+    assert stored_session_id != "session-a"
     assert loaded["session_id"] == "session-a"
-    assert loaded["expires_at"] == 160
+    assert loaded["expires_at"] == 180
     assert missing == {}
+
+
+def test_missing_session_lookup_commits_expired_session_pruning() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        connect = _connect_factory(Path(tmp) / "admin.db")
+        _init_db(connect)
+        conn = connect()
+        try:
+            conn.executemany(
+                "INSERT INTO admin_sessions(session_id,csrf_token,created_at,last_seen_at,expires_at) VALUES(?,?,?,?,?)",
+                [(admin_session_hash("expired"), "csrf-old", 1, 1, 9),
+                 (admin_session_hash("valid"), "csrf-valid", 1, 1, 11)],
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        missing = get_admin_session(
+            "missing", connect=connect, sql_lock=threading.Lock(),
+            ttl_seconds=60, now_func=lambda: 10,
+        )
+        conn = connect()
+        try:
+            rows = conn.execute("SELECT session_id FROM admin_sessions").fetchall()
+        finally:
+            conn.close()
+
+    assert missing == {}
+    assert [row[0] for row in rows] == [admin_session_hash("valid")]
 
 
 def test_prune_expired_admin_sessions_removes_only_expired_rows() -> None:

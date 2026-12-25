@@ -213,20 +213,6 @@ def _schema_issue(exc: JsonSchemaValidationError, code: str) -> ValidationIssue:
     )
 
 
-def _root_unknowns(
-    value: Mapping[str, Any],
-    known: set[str],
-    code: str,
-    *,
-    strict: bool,
-) -> tuple[ValidationIssue, ...]:
-    issues = []
-    severity = "error" if strict else "warning"
-    for field in sorted(set(value) - known):
-        issues.append(_issue(code, "$.{0}".format(field), severity, {"field": field, "reason": "unknown_field"}))
-    return tuple(issues)
-
-
 def _resolve_schema(schema: Mapping[str, Any], root: Mapping[str, Any]) -> Mapping[str, Any]:
     ref = schema.get("$ref")
     if not isinstance(ref, str) or not ref.startswith("#/"):

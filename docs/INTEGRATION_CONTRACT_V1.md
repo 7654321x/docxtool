@@ -1,7 +1,7 @@
-# DocxTool Integration Contract v1
+# 一键排版工具 Integration Contract v1
 
 `integration-contract-v1` is the stable, host-neutral boundary for reusing the
-DocxTool recognition wheel from WPS, Microsoft Word, LibreOffice, or another
+`docxtool.sdk` Python recognition module from WPS, Microsoft Word, LibreOffice, or another
 local editor.
 
 This contract only covers recognition and text binding. It does not fetch the
@@ -17,7 +17,7 @@ files, or control an editor undo stack.
 - `HostSnapshotSummary`: text-free diagnostic summary, not bindable.
 - `RecognitionBinding`: host-neutral paragraph and fragment binding output.
 - `ValidationReport`: schema and semantic validation result.
-- `SdkError`: stable error object for Python and CLI callers.
+- `SdkError`: stable error object for Python module callers.
 
 JSON Schema files are installed with the wheel under
 `docxtool/resources/schemas/`. Python dataclasses are one implementation of the
@@ -38,7 +38,7 @@ schema, not the protocol authority.
 - Host text contract: `host-text-v1`
 - Offset encoding: `utf16_code_unit`
 
-Hosts must call `get_sdk_manifest()` or `docxtool-sdk manifest` before assuming
+Hosts must call `get_sdk_manifest()` before assuming
 a wheel supports a specific schema or capability.
 
 The manifest declares the binding scope. Version 2.0 binds only `main` story
@@ -204,7 +204,7 @@ binding API. It is only for UI diagnostics and logging-safe counts.
 
 ## Errors
 
-Python exceptions and CLI errors share `sdk-error-v1`. Stable codes include:
+Python module exceptions use `sdk-error-v1`. Stable codes include:
 
 - `INVALID_RECOGNITION_REQUEST`
 - `INVALID_RECOGNITION_PLAN`

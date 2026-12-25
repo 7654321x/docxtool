@@ -40,6 +40,17 @@ def _positive_gib_env(name: str, default: int) -> int:
     return value * 1024 * 1024 * 1024
 
 
+def _positive_int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, str(default))
+    try:
+        value = int(raw)
+    except (TypeError, ValueError) as exc:
+        raise SystemExit(f"[配置错误] {name} must be a positive integer") from exc
+    if value <= 0:
+        raise SystemExit(f"[配置错误] {name} must be a positive integer")
+    return value
+
+
 @dataclass(frozen=True)
 class RuntimePaths:
     base_dir: str
@@ -61,10 +72,12 @@ class EnvironmentConfig:
     admin_token: str
     proxy_secret: str
     production_mode: bool
+    dev_mode: bool
     frontend_origin: str
     cookie_secure: bool
     admin_console_origin: str
     admin_cookie_secure: bool
+    admin_session_ttl_seconds: int
     user_session_days: int
     user_session_max_age: int
     max_size: int
@@ -123,7 +136,6 @@ def prepare_initial_runtime_paths(base_dir: str, database_path: str) -> RuntimeP
 
 def load_environment_config(load_secret: Callable[[str, str], str]) -> EnvironmentConfig:
     port = int(os.environ.get("PORT", "9527"))
-    bind_host = os.environ.get("BIND_HOST", "127.0.0.1")
     app_version = package_version()
     build_version = os.environ.get("DOCXTOOL_BUILD_VERSION", "").strip()
     git_revision = os.environ.get("DOCXTOOL_GIT_REVISION", "").strip()
@@ -135,6 +147,19 @@ def load_environment_config(load_secret: Callable[[str, str], str]) -> Environme
             os.environ.get("PRODUCTION_MODE", "false"),
             "PRODUCTION_MODE",
         )
+        default_bind_host = "0.0.0.0" if production_mode else "127.0.0.1"
+        configured_bind_host = os.environ.get("BIND_HOST", "").strip()
+        if configured_bind_host and configured_bind_host != default_bind_host:
+            raise ValueError(
+                f"BIND_HOST must be {default_bind_host} when PRODUCTION_MODE={str(production_mode).lower()}"
+            )
+        bind_host = default_bind_host
+        dev_mode = parse_strict_bool(
+            os.environ.get("DOCXTOOL_DEV_MODE", "false"),
+            "DOCXTOOL_DEV_MODE",
+        )
+        if production_mode and dev_mode:
+            raise ValueError("DOCXTOOL_DEV_MODE cannot be true in production")
         frontend_origin = parse_frontend_origin(
             os.environ.get("FRONTEND_ORIGIN", ""),
             production_mode,
@@ -169,6 +194,9 @@ def load_environment_config(load_secret: Callable[[str, str], str]) -> Environme
         )
     except ValueError as exc:
         raise SystemExit(f"[配置错误] {exc}") from exc
+    admin_session_ttl_seconds = _positive_int_env(
+        "ADMIN_SESSION_TTL_SECONDS", DEFAULT_ADMIN_SESSION_TTL_SECONDS
+    )
     user_session_days = max(1, min(365, parse_int_env("DOCXTOOL_USER_SESSION_DAYS", 30)))
     max_workers = 4
     return EnvironmentConfig(
@@ -181,10 +209,12 @@ def load_environment_config(load_secret: Callable[[str, str], str]) -> Environme
         admin_token=admin_token,
         proxy_secret=proxy_secret,
         production_mode=production_mode,
+        dev_mode=dev_mode,
         frontend_origin=frontend_origin,
         cookie_secure=cookie_secure,
         admin_console_origin=admin_console_origin,
         admin_cookie_secure=admin_cookie_secure,
+        admin_session_ttl_seconds=admin_session_ttl_seconds,
         user_session_days=user_session_days,
         user_session_max_age=user_session_days * 24 * 60 * 60,
         max_size=parse_int_env("MAX_UPLOAD_SIZE_MB", 10) * 1024 * 1024,

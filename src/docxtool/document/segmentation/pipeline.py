@@ -8,6 +8,9 @@ from docxtool.document.text.inline_tokens import inline_tokens_text
 from docxtool.document.models import InlineToken, ParagraphFeatures
 from docxtool.document.models import DocumentMode
 from docxtool.document.segmentation import partition as partition_module
+from docxtool.document.segmentation.continuations import (
+    should_merge_body_continuation,
+)
 from docxtool.document.text.source_locator import (
     assign_segment_ordinals,
     build_segment_features,
@@ -126,6 +129,9 @@ def build_logical_lines(
     split_standalone_addressing_spans_func: Optional[
         Callable[[str, list[Tuple[int, int]]], list[Tuple[int, int]]]
     ] = None,
+    split_terminal_signature_spans_func: Optional[
+        Callable[[str, list[Tuple[int, int]]], list[Tuple[int, int]]]
+    ] = None,
 ) -> List[tuple]:
     """将物理 body 块原样转换为逻辑行元组。
 
@@ -148,9 +154,33 @@ def build_logical_lines(
             for token in inline_tokens
         )
         has_page_break = any(token.kind == "page_break" for token in inline_tokens)
+        body_continuation_from_previous = False
+        if block_index > 0 and raw_blocks[block_index - 1][0] == "paragraph":
+            previous = raw_blocks[block_index - 1]
+            previous_features = previous[2]
+            previous_tokens = previous[3]
+            boundary_between = bool(
+                previous[4] is not None
+                or paragraph_features.page_break_before
+                or any(token.kind == "page_break" for token in previous_tokens)
+                or has_page_break
+            )
+            body_continuation_from_previous = should_merge_body_continuation(
+                previous_features,
+                paragraph_features,
+                boundary_between=boundary_between,
+            )
 
         if strict_preservation:
             raw_text = inline_tokens_text(inline_tokens) if inline_tokens else source
+            # Strict mode skips build_segment_features. Read the same emphasis
+            # from the original run offsets without splitting the paragraph.
+            if (raw_text == source
+                    and paragraph_features.native_numbering is None
+                    and 0 < paragraph_features.bold_char_ratio < 1):
+                paragraph_features.inline_lead_bold = inline_lead_bold_func(
+                    source, 0, len(source), paragraph_features
+                )
             flat_lines.append(("text", raw_text, paragraph_features, list(inline_tokens), sect_pr))
             continue
 
@@ -160,6 +190,9 @@ def build_logical_lines(
                     paragraph_features,
                     paragraph_index=len(flat_lines),
                 )
+                # Structural preview intentionally has no writable token for
+                # this placeholder. Retain the physical page fact separately.
+                sub_features.empty_page_break = has_page_break
                 flat_lines.append(("text", "", sub_features, [], sect_pr))
             continue
 
@@ -203,7 +236,32 @@ def build_logical_lines(
             ),
         )
         spans = span_plan.spans
-        preserve_tokens = list(inline_tokens) if span_plan.preserve_inline_tokens else []
+        # Only a final physical paragraph after an established body sentence
+        # may release an unseparated agency + complete date. This preserves
+        # both original source offsets for subsequent SDK/Host Range binding.
+        previous_text = next(
+            (str(item[1]).strip() for item in reversed(flat_lines)
+             if item[0] == "text" and str(item[1]).strip()),
+            "",
+        )
+        previous_body_sentence = (
+            previous_text.endswith(("。", "！", "？"))
+            and not previous_text.startswith(
+                ("备注：", "备注:", "注：", "说明：", "来源：", "附件：")
+            )
+        )
+        if (
+            split_terminal_signature_spans_func is not None
+            and structural_preservation and not strict_preservation
+            and not has_structural_inline and not following_text
+            and previous_body_sentence
+            and len(spans) == 1
+        ):
+            candidate_spans = split_terminal_signature_spans_func(source, spans)
+            if candidate_spans != spans:
+                validate_source_span_partition_func(source, candidate_spans)
+                spans = candidate_spans
+        preserve_tokens = list(inline_tokens) if span_plan.preserve_inline_tokens and len(spans) == 1 else []
 
         for line_index, (start, end) in enumerate(spans):
             raw_fragment = source[start:end]
@@ -221,6 +279,9 @@ def build_logical_lines(
                 paragraph_index=len(flat_lines),
                 is_new_line=line_index > 0,
                 inline_lead_bold_func=inline_lead_bold_func,
+            )
+            sub_features.body_continuation_from_previous = bool(
+                body_continuation_from_previous and line_index == 0
             )
             sub_features.numbering_prefix = (
                 paragraph_features.numbering_prefix
