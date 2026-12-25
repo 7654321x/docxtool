@@ -1,6 +1,9 @@
 import sys
 
-from apps.wps import windows_startup
+import pytest
+
+pytest.importorskip("winreg", reason="Windows registry startup integration")
+from apps.wps import windows_startup  # noqa: E402
 
 
 class _Key:

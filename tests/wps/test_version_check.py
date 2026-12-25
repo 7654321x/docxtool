@@ -1,10 +1,12 @@
 from __future__ import annotations
 
 import logging
+import sys
+
+import pytest
 
 from apps.wps import version_check
 from apps.wps.public_api import PublicApiError
-from apps.wps.desktop_runtime import _show_startup_notice
 from apps.wps.version_check import UpdateInfo, check_for_update
 
 
@@ -96,7 +98,10 @@ def test_check_for_update_logs_unexpected_api_owner_exceptions(monkeypatch, capl
     assert "private response body" not in caplog.text
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop update dialog")
 def test_update_startup_notice_opens_only_the_download_page(monkeypatch):
+    from apps.wps.desktop_runtime import _show_startup_notice
+
     opened = []
 
     class FakeMessageBox:

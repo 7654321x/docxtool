@@ -6,7 +6,9 @@ on:
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    # Python 3.8 remains a supported compatibility target; the latest runner
+    # moved to Ubuntu 26.04, which has no 3.8 build in setup-python.
+    runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:

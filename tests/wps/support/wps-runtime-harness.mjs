@@ -757,10 +757,14 @@ function makeHostHarness({
       for (let index = 0; index < turns; index += 1) await Promise.resolve();
     },
     async waitForBridgeReady() {
-      for (let index = 0; index < 30; index += 1) {
+      // The Host can yield via a real zero-delay timer. Counting immediate
+      // callbacks races the timer on fast Linux runners; wait for the same
+      // observable condition with a bounded deadline instead.
+      const deadline = Date.now() + 2500;
+      do {
         if (context.DocxToolHostRuntime.getBridgeReady() && bridgeWaiters.length === 1) return;
-        await new Promise((resolve) => setImmediate(resolve));
-      }
+        await new Promise((resolve) => setTimeout(resolve, 1));
+      } while (Date.now() < deadline);
       assert.fail("Host bridge did not become ready");
     },
     deliverBridgeCommand(command) {
