@@ -3582,7 +3582,7 @@ test("source layout guard relies on XML when generic WordWrap is unavailable", a
   const coll = (arr = []) => ({ get Count() { return arr.length; }, Item(i) { return arr[i - 1]; } });
 
   test("long physical capture proves every native ID, range, text and simple XML; uncertainties use native fallback", () => {
-    const build = (mutate) => {
+    const build = (mutate, partial = false) => {
       const texts = Array.from({length: 100}, (_, i) => `Record ${i} \u{1f600}`);
       const nativeRows = []; let offset = 0;
       const paragraphs = texts.map((text, i) => {
@@ -3603,7 +3603,8 @@ test("source layout guard relies on XML when generic WordWrap is unavailable", a
       class Parser { parseFromString() { return {documentElement:root}; } }
       vm.runInNewContext(source, {window,DOMParser:Parser});
       let xmlReads=0;
-      const rows=window.DocxToolNativeFormatter.capturePhysicalRows(doc,()=>{xmlReads++;return "<snapshot/>"});
+      const capture=partial?window.DocxToolNativeFormatter.capturePartialPhysicalRows:window.DocxToolNativeFormatter.capturePhysicalRows;
+      const rows=capture(doc,()=>{xmlReads++;return "<snapshot/>"});
       return {rows,texts,xmlReads};
     };
     const {rows,texts,xmlReads} = build();
@@ -3626,6 +3627,24 @@ test("source layout guard relies on XML when generic WordWrap is unavailable", a
       ({paragraphs})=>paragraphs[0].childNodes.push(new E(W,"bookmarkStart",[],[attr(W,"id","1")])),
       ({paragraphs})=>paragraphs[0].childNodes.unshift(new E(W,"pPr",[new E(W,"sectPr")]))
     ]) assert.equal(build(mutate).rows,null);
+    const partial=build(({doc,body,paragraphs,nativeRows})=>{
+      const table=new E(W,"tbl",[new E(W,"tr",[new E(W,"tc",[paragraphs[10]])])]);
+      body.childNodes[10]=table;
+      doc.Tables=coll([{Range:nativeRows[10].Range}]);
+      paragraphs[20].childNodes.push(new E(W,"r",[new E(W,"drawing")]));
+      doc.InlineShapes=coll([{Range:nativeRows[20].Range}]);
+      paragraphs[30].childNodes.unshift(new E(W,"pPr",[new E(W,"numPr")]));
+      doc.Lists=coll([{ListParagraphs:coll([nativeRows[30]])}]);
+    },true);
+    assert.equal(partial.xmlReads,1);
+    assert.equal(partial.rows.filter(Boolean).length,97);
+    for(const i of [10,20,30])assert.equal(partial.rows[i],null);
+    for(let i=0;i<100;i++)if(partial.rows[i])assert.deepEqual({...partial.rows[i]},{...rows[i]});
+    const changed=build(({doc})=>doc.Content.Text=doc.Content.Text.replace("Record","Alter!"),true);
+    assert.equal(changed.rows[0],null);assert.equal(changed.rows.filter(Boolean).length,99);
+    assert.equal(build(({nativeRows})=>nativeRows[99].ParaID=7,true).rows,null);
+    assert.equal(build(({doc})=>doc.Lists={Count:1},true).rows,null);
+    assert.equal(build(({doc})=>doc.Tables=coll([{Range:{Start:0,End:0}}]),true).rows,null);
   });
 
   function fixture(mode = "whole", graphics = false) {

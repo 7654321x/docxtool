@@ -1012,7 +1012,7 @@
       && identity.initial.length > 0);
   }
 
-  async function buildHostSnapshot(requestContext, requireDocx = true, captureNumbering, physicalRows = null) {
+  async function buildHostSnapshot(requestContext, requireDocx = true, captureNumbering, physicalRows = null, partialRows = null) {
     const document = activeDocument();
     const paragraphsCollection = document.Paragraphs;
     if (!paragraphsCollection || typeof paragraphsCollection.Item !== "function") {
@@ -1029,6 +1029,13 @@
     // WordOpenXML for each Range; older hosts retain exact binding only.
     let canReadParaId = typeof captureNumbering === "function";
     for (let index = 0; index < count; index += 1) {
+      const proved = partialRows?.[index];
+      if (proved) {
+        // Preserve the original optional native-ID getter contract.
+        if (canReadParaId) paragraphs.push(proved);
+        else { const { native_para_id, ...row } = proved; paragraphs.push(row); }
+        continue;
+      }
       let paragraph;
       try {
         paragraph = paragraphsCollection.Item(index + 1);
@@ -4365,18 +4372,23 @@
         scope = requestContext?.format_scope
           ? await resolvePreFormatPageScope(requestContext.format_scope, requestContext, formatter.captureNumbering) : null;
         const savedBeforeCapture = document.Saved === true;
-        let physicalRows = null, physicalXml = null, physicalXmlMs = 0;
+        let physicalRows = null, partialRows = null, physicalXml = null, physicalXmlMs = 0;
         if (!scope && !config.nativeSnapshotTrialIdentity && typeof formatter.capturePhysicalRows === "function") {
-          physicalRows = formatter.capturePhysicalRows(document, () => {
+          const physicalSnapshot = () => {
+            if (physicalXml !== null) return physicalXml;
             const physicalXmlStarted = clock();
             physicalXml = readSnapshot(document);
             physicalXmlMs = elapsed(physicalXmlStarted);
             timings.capture_xml_ms += physicalXmlMs;
             return physicalXml;
-          });
-          if (!physicalRows) physicalXml = null;
+          };
+          physicalRows = formatter.capturePhysicalRows(document, physicalSnapshot);
+          if (!physicalRows && typeof formatter.capturePartialPhysicalRows === "function") {
+            partialRows = formatter.capturePartialPhysicalRows(document, physicalSnapshot);
+          }
+          if (!physicalRows && !partialRows) physicalXml = null;
         }
-        hostSnapshot = scope?.host_snapshot || await buildHostSnapshot(requestContext, false, formatter.captureNumbering, physicalRows);
+        hostSnapshot = scope?.host_snapshot || await buildHostSnapshot(requestContext, false, formatter.captureNumbering, physicalRows, partialRows);
         timings.capture_rows_ms += Math.max(0, elapsed(rowsStarted) - physicalXmlMs);
         assertTarget();
         snapshotTrial = typeof config.nativeSnapshotTrialIdentity === "string" && hostSnapshot.document_identity === config.nativeSnapshotTrialIdentity &&
@@ -4387,16 +4399,19 @@
         assertTarget();
         // The physical proof began from the earlier live XML. Verify both
         // edit events and a fresh snapshot even when events are supported.
-        const observedXml = editGuard && !physicalRows ? null : readSnapshot(activeDocument());
+        const physicalProof = physicalRows || partialRows;
+        const observedXml = editGuard && !physicalProof ? null : readSnapshot(activeDocument());
         const stableCapture = (!editGuard || !editGuard.changed) &&
-          ((editGuard && !physicalRows) || sameSnapshot(candidateXml, observedXml));
+          ((editGuard && !physicalProof) || sameSnapshot(candidateXml, observedXml));
         timings.capture_xml_ms += elapsed(xmlStarted);
         if (stableCapture) {
           initialXml = candidateXml;
           sourceSavedAtCapture = savedBeforeCapture && document.Saved === true;
           documentRef = { source_path: sourcePath, document_identity: hostSnapshot.document_identity, document_revision: revision };
-          if (physicalRows) log("INFO", "format.native.snapshot.physical", "WPS 原生段落范围与当前 XML 已批量核对", {
-            ...contextDetails(requestContext), paragraph_count: physicalRows.length, stage: nativeStage,
+          if (physicalProof) log("INFO", "format.native.snapshot.physical", "WPS 原生段落范围与当前 XML 已批量核对", {
+            ...contextDetails(requestContext), paragraph_count: hostSnapshot.paragraphs.length,
+            eligible_count: physicalRows ? physicalRows.length : partialRows.filter(Boolean).length,
+            skipped_count: physicalRows ? 0 : partialRows.filter(row => !row).length, stage: nativeStage,
             capture_rows_ms: Math.round(timings.capture_rows_ms), capture_xml_ms: Math.round(timings.capture_xml_ms)
           });
           break;

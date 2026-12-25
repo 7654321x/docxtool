@@ -2268,6 +2268,51 @@ test("whole long capture uses proven physical rows only and falls back without w
   }
 });
 
+test("complex physical capture reuses one XML and natively captures only unproven rows", async () => {
+  const specs=Array.from({length:100},(_,i)=>({text:"A",start:i*2,end:i*2+2}));
+  const rows=specs.map((p,i)=>({native_para_id:i+1,host_paragraph_id:`main:${String(i).padStart(6,"0")}`,
+    host_paragraph_index:i,story_id:"main",story_type:"main",story_paragraph_index:i,section_index:null,
+    is_in_table:false,range_start:p.start,range_end:p.end,raw_text:p.text}));
+  rows[25]=null;rows[50]=null;
+  const h=makeNativeOnlyHarness({rawText:"A",paragraphSpecs:specs});
+  let full=0,partial=0,nativeCalls=0,reads=0;
+  Object.defineProperty(h.document,"WordOpenXML",{get(){reads++;return "<snapshot/>"}});
+  h.context.DocxToolNativeFormatter.capturePhysicalRows=(_doc,read)=>{full++;read();return null};
+  h.context.DocxToolNativeFormatter.capturePartialPhysicalRows=(_doc,read)=>{partial++;const n=reads;assert.equal(read(),"<snapshot/>");assert.equal(reads,n);return rows};
+  h.context.DocxToolNativeFormatter.captureNumbering=()=>{nativeCalls++;return undefined};
+  h.runtime.start();await h.runtime.runCommand("apply",requestContext("apply","physical-partial"));
+  const prepare=h.apiCalls.find(x=>x.path==="/v1/format/native/prepare");
+  assert.equal(full,1);assert.equal(partial,1);assert.equal(nativeCalls,2);
+  assert.equal(prepare.body.host_snapshot.paragraphs.length,100);
+  assert.equal(prepare.body.host_snapshot.paragraphs[24].native_para_id,25);
+  assert.equal(prepare.body.host_snapshot.paragraphs[99].native_para_id,undefined);
+  assert.equal(prepare.body.host_snapshot.paragraphs[25].native_para_id,undefined);
+  assert.equal(h.logs.filter(x=>x.event==="format.native.snapshot.physical").length,1);
+});
+
+test("partial Ribbon proof keeps a fresh XML comparison even when edit events register", async () => {
+  const specs=Array.from({length:100},(_,i)=>({text:"A",start:i*2,end:i*2+2}));
+  const rows=specs.map((p,i)=>({native_para_id:i+1,host_paragraph_id:`main:${String(i).padStart(6,"0")}`,
+    host_paragraph_index:i,story_id:"main",story_type:"main",story_paragraph_index:i,section_index:null,
+    is_in_table:false,range_start:p.start,range_end:p.end,raw_text:p.text}));rows[20]=null;
+  const h=makeNativeOnlyHarness({rawText:"A",paragraphSpecs:specs});
+  const first="<snapshot>first</snapshot>", second="<snapshot>second</snapshot>";
+  let reads=0,captures=0;const listeners=new Map();
+  h.application.ApiEvent={AddApiEventListener(name,fn){listeners.set(name,fn);return true},RemoveApiEventListener(name){listeners.delete(name);return true}};
+  h.context.DocxToolNativeFormatter.supportsEditGuard=true;
+  h.context.DocxToolNativeFormatter.captureNumbering=()=>undefined;
+  h.context.DocxToolNativeFormatter.capturePhysicalRows=()=>null;
+  h.context.DocxToolNativeFormatter.capturePartialPhysicalRows=(_doc,read)=>{assert.ok(listeners.has("ContentChange"));assert.ok(listeners.has("SelectionAfterStyleChange"));captures++;read();return rows};
+  Object.defineProperty(h.document,"WordOpenXML",{get(){return ++reads===1?first:second}});
+  h.runtime.start();await h.waitForBridgeReady();const id="partial-guard-drift";
+  h.deliverBridgeCommand({command:"apply",source:"ribbon",request_id:id,pane_instance_id:"",
+    document_path_hash:sha256("c:\\fixtures\\sample.docx"),authorization:{request_id:id,config_version:"active-test"}});
+  await h.waitForBridgeReady();
+  assert.equal(captures,2);
+  assert.equal(h.apiCalls.find(x=>x.path==="/v1/format/native/snapshot-chunk").body.text,second);
+  assert.equal(listeners.size,0);
+});
+
 test("physical capture cannot upload an XML revision changed during its native proof", async () => {
   const specs=Array.from({length:100},(_,i)=>({text:"A",start:i*2,end:i*2+2}));
   const rows=specs.map((p,i)=>({native_para_id:i+1,host_paragraph_id:`main:${String(i).padStart(6,"0")}`,

@@ -5325,6 +5325,14 @@
         "} catch (_) { // No partially inferred row can enter the plan. Full original capture"
       ],
       "reason": "快路径无法证明时不返回任何部分段落数据，完整走现有原生采集与错误日志，未授权写入。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(_){ // This is only optional positive evidence. Any unavailable/ambiguous"
+      ],
+      "reason": "部分XML读取仅作为正向证据；无法证实时完整舍弃快路径，原生采集负责诊断，未授权任何写入。"
     }
   ]
 }

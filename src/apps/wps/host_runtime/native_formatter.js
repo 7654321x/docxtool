@@ -1230,6 +1230,110 @@
     }
   }
 
+  // A complex main story may still have many independently provable ordinary
+  // paragraphs. The native interval witnesses prevent a table/list/picture
+  // range from being mistaken for a plain body paragraph, even if IDs repeat.
+  function capturePartialPhysicalRows(doc, snapshot) {
+    const W=TITLE_BLANK_WORD, W14=TITLE_BLANK_WORD14;
+    const elements=n=>Array.from(n.childNodes).filter(x=>x.nodeType===1);
+    const w=(n,name)=>elements(n).filter(x=>x.namespaceURI===W&&x.localName===name);
+    const val=(n,name)=>n.getAttributeNS(W,name);
+    const require=ok=>{if(!ok)throw new Error('unproven_partial_physical_rows');};
+    function contains(n,name){return n.namespaceURI===W&&n.localName===name||elements(n).some(x=>contains(x,name));}
+    function interval(r){const start=r?.Start,end=r?.End;require(Number.isSafeInteger(start)&&Number.isSafeInteger(end)&&start>=0&&end>start);return [start,end];}
+    function count(c){const n=c?.Count;require(Number.isSafeInteger(n)&&n>=0);return n;}
+    try {
+      const paragraphs=doc.Paragraphs,n=count(paragraphs);if(n<100)return null;
+      const tables=doc.Tables,shapes=doc.InlineShapes,lists=doc.Lists;
+      const tableCount=count(tables),shapeCount=count(shapes),listCount=count(lists);
+      const excluded=[];
+      for(let i=1;i<=tableCount;i++)excluded.push(interval(tables.Item(i).Range));
+      for(let i=1;i<=shapeCount;i++)excluded.push(interval(shapes.Item(i).Range));
+      if(listCount){
+        for(let i=1;i<=listCount;i++){
+          const members=lists.Item(i).ListParagraphs,m=count(members);require(m>0);
+          for(let j=1;j<=m;j++)excluded.push(interval(members.Item(j).Range));
+        }
+      }
+      // Coalesce protected intervals once; checking each ordinary row is
+      // logarithmic even when the document contains many lists or objects.
+      excluded.sort((a,b)=>a[0]-b[0]);
+      const blocked=[];
+      for(const span of excluded){const last=blocked[blocked.length-1];if(last&&span[0]<=last[1])last[1]=Math.max(last[1],span[1]);else blocked.push(span);}
+      function overlaps(start,end){let lo=0,hi=blocked.length;while(lo<hi){const mid=(lo+hi)>>>1;if(blocked[mid][1]<=start)lo=mid+1;else hi=mid;}return lo<blocked.length&&blocked[lo][0]<end;}
+      const {body,styles}=nativeBody(typeof snapshot==='function'?snapshot():snapshot,true);
+      require(styles&&!w(styles,'docDefaults').some(x=>contains(x,'numPr')));
+      const nodes=elements(body),endNode=nodes[nodes.length-1];
+      require(endNode?.namespaceURI===W&&endNode.localName==='sectPr');
+      require(tableCount>=nodes.filter(x=>x.namespaceURI===W&&x.localName==='tbl').length);
+      const styleMap=new Map(),defaults=[],checked=new Set();
+      for(const s of w(styles,'style')){
+        if(val(s,'type')!=='paragraph')continue;
+        const id=val(s,'styleId');require(id&&!styleMap.has(id));styleMap.set(id,s);
+        if(['1','true','on'].includes(val(s,'default')))defaults.push(id);
+      }
+      require(defaults.length===1);
+      function unnumbered(id){
+        const seen=new Set();
+        while(id!==null&&!checked.has(id)){
+          if(!id||seen.has(id)||!styleMap.has(id))return false;
+          seen.add(id);const s=styleMap.get(id),parents=w(s,'basedOn');
+          if(contains(s,'numPr')||parents.length>1)return false;
+          id=parents.length?val(parents[0],'val'):null;if(parents.length&&!id)return false;
+        }
+        for(const id of seen)checked.add(id);return true;
+      }
+      function xmlId(p){const s=p.getAttributeNS(W14,'paraId');if(!/^[0-9a-f]{8}$/i.test(s??''))return null;const id=Number.parseInt(s,16);return id>0&&id<=0x7fffffff?id:null;}
+      const allIds=new Map();
+      function ids(el){if(el.namespaceURI===W&&el.localName==='p'){const id=xmlId(el);if(id!==null)allIds.set(id,(allIds.get(id)||0)+1);}for(const x of elements(el))ids(x);}
+      ids(body);
+      const plain=new Map();
+      for(const p of w(body,'p')){
+        const id=xmlId(p);if(id===null||allIds.get(id)!==1)continue;
+        const props=w(p,'pPr');if(props.length>1)continue;
+        let style=defaults[0],text='',ok=true;
+        if(props.length){if(['numPr','sectPr','pPrChange'].some(k=>contains(props[0],k)))continue;const sid=w(props[0],'pStyle');if(sid.length>1)continue;if(sid.length)style=val(sid[0],'val');}
+        if(!style||!unnumbered(style))continue;
+        for(const r of elements(p)){
+          if(r.namespaceURI!==W){ok=false;break;}if(r.localName==='pPr')continue;
+          if(r.localName!=='r'){ok=false;break;}
+          for(const x of elements(r)){
+            if(x.namespaceURI!==W){ok=false;break;}
+            if(x.localName==='rPr'){if(contains(x,'rPrChange'))ok=false;continue;}
+            if(x.localName==='t'&&Array.from(x.childNodes).every(y=>y.nodeType===3)){text+=Array.from(x.childNodes).map(y=>y.nodeValue).join('');continue;}
+            if(x.localName==='br'&&!elements(x).length&&['textWrapping','page'].includes(val(x,'type')??'textWrapping')){text+=(val(x,'type')==='page'?'\f':'\v');continue;}
+            if(x.localName==='tab'&&!elements(x).length){text+='\t';continue;}
+            ok=false;break;
+          }
+          if(!ok)break;
+        }
+        if(ok)plain.set(id,text);
+      }
+      if(!plain.size)return null;
+      const content=doc.Content,base=content?.Start,limit=content?.End,allText=content?.Text;
+      require(Number.isSafeInteger(base)&&Number.isSafeInteger(limit)&&limit>=base&&typeof allText==='string');
+      const sliceable=allText.length===limit-base;
+      const nativeIds=new Set(),rows=Array(n).fill(null);
+      for(let i=0;i<n;i++){
+        const p=paragraphs.Item(i+1),r=p.Range,start=r.Start,end=r.End;
+        require(Number.isSafeInteger(start)&&Number.isSafeInteger(end)&&start>=base&&end<=limit&&end>start);
+        if(overlaps(start,end))continue;
+        const id=p.ParaID;require(id!==undefined);
+        if(!Number.isSafeInteger(id)||id<=0||id>0x7fffffff)continue;
+        require(!nativeIds.has(id));nativeIds.add(id);
+        const text=plain.get(id);if(text===undefined)continue;
+        const actual=sliceable?allText.slice(start-base,end-base):r.Text;
+        if(actual!==text+'\r'||end-start!==text.length+1)continue;
+        rows[i]={native_para_id:id,host_paragraph_id:`main:${String(i).padStart(6,'0')}`,host_paragraph_index:i,story_id:'main',story_type:'main',story_paragraph_index:i,section_index:null,is_in_table:false,range_start:start,range_end:end,raw_text:text};
+      }
+      return rows.some(Boolean)?rows:null;
+    }catch(_){
+      // This is only optional positive evidence. Any unavailable/ambiguous
+      // native collection or XML means the original capture owns the result.
+      return null;
+    }
+  }
+
   // Holder for a synchronous, phase-owned already parsed Flat OPC main body.
   // Exact direct properties only; this does not resolve a style chain or an effective font family.
   const READBACK_UNKNOWN = Symbol("unproven_native_font");
@@ -3561,8 +3665,8 @@
       }
     }
   }
-  const formatter = Object.freeze({ version: "53", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
-    supportsParagraphYield: true, capturePhysicalRows, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
+  const formatter = Object.freeze({ version: "54", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
+    supportsParagraphYield: true, capturePhysicalRows, capturePartialPhysicalRows, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
   const script = window.document?.currentScript;
   if (typeof script?.docxToolRegisterFormatter === "function") script.docxToolRegisterFormatter(formatter);
   else window.DocxToolNativeFormatter = formatter;
