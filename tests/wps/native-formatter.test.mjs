@@ -2624,6 +2624,36 @@ test("document batching uses one canonical style and rechecks cancellation, edit
   }
 });
 
+test("document-batch font ranges reuse exact SetRange, fall back on unsupported moves, and reject wrong bounds", async () => {
+  for (const mode of ["normal","unsupported","moved"]) {
+    const f=asyncFixture({texts:["AB","CD"]});
+    f.opts.documentBatch=true; f.opts.refreshParagraphs=false;
+    const base=f.doc.Range.bind(f.doc);let moves=0;
+    f.doc.Range=(start,end)=>{
+      let current=base(start,end), corrupt=false;
+      return new Proxy({}, {get(_,key){
+        if(key==="SetRange")return (a,b)=>{
+          moves++;
+          if(mode==="unsupported")throw Error("unsupported positioning");
+          current=base(a,b); if(mode==="moved")corrupt=true;
+        };
+        if(key==="Start"&&corrupt)return current.Start+1;
+        return current[key];
+      }});
+    };
+    const before=f.doc.WordOpenXML;
+    if(mode==="moved") {
+      await assert.rejects(f.run(),e=>e.message==="WPS_NATIVE_RUN_POSITION_CHANGED" && !e.nativeEvidence.write_attempted);
+      assert.equal(f.doc.WordOpenXML,before);
+    } else {
+      assert.ok((await f.run()).applied);
+      assert.deepEqual(f.getSizes(0),[16,16]);assert.deepEqual(f.getSizes(1),[16,16]);
+      assert.ok(f.doc.Undo(1));assert.equal(f.doc.WordOpenXML,before);
+    }
+    assert.ok(moves>0,mode);
+  }
+});
+
 test("document batch does not undo a new record opened during async rollback confirmation", async () => {
   const f = asyncFixture();
   f.opts.documentBatch = true; f.opts.refreshParagraphs = false;

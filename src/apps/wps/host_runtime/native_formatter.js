@@ -456,11 +456,37 @@
         return actual.name === b.NameLocal && actual.builtin === on(b.BuiltIn);
       } });
   }
+  function fontPhysicalRange(cursor, doc, start, text) {
+    const end = start + text.length;
+    if (!cursor || !cursor.reuseRange || !SIMPLE_FONT_TEXT.test(text)) {
+      if (cursor) cursor.range = null;
+      return boundedRange(doc, start, end, text);
+    }
+    // SetRange changes the position of our private range, not the document.
+    // Never retain a previous Font proxy through a movement. Verify the native
+    // start, end and complete actual text exactly as with a freshly bound range.
+    cursor.owner = cursor.font = null;
+    if (cursor.range) {
+      try { cursor.range.SetRange(start, end); }
+      catch (_) {
+        // Some bridges expose the positioning method but do not implement it.
+        // Discard this private range and bind a fresh, fully checked range.
+        cursor.reuseRange = false; cursor.range = null;
+        return boundedRange(doc, start, end, text);
+      }
+      demand(cursor.range.Start === start && cursor.range.End === end && cursor.range.Text === text,
+        "WPS_NATIVE_RUN_POSITION_CHANGED");
+      return cursor.range;
+    }
+    const range = boundedRange(doc, start, end, text);
+    if (typeof range.SetRange === "function") cursor.range = range;
+    return range;
+  }
   function bindFont(cursor, doc, start, text) {
     // Keep only the current physical range. All its fields share one COM lookup.
     return function resolveFont() {
       if (cursor.owner !== resolveFont) {
-        const font = boundedRange(doc, start, start + text.length, text).Font;
+        const font = fontPhysicalRange(cursor, doc, start, text).Font;
         demand(font, "WPS_NATIVE_PROPERTY_UNAVAILABLE");
         cursor.owner = resolveFont;
         cursor.font = font;
@@ -474,7 +500,8 @@
   function fontOpsRange(ops, doc, absolute, text, font, location, cursor, runEnds, proofRow) {
     const wanted = keys("font", font);
     const rangeLocation = { ...location, property_range_start: absolute, property_range_end: absolute + text.length };
-    const r = boundedRange(doc, absolute, absolute + text.length, text);
+    if (cursor) cursor.owner = cursor.font = null;
+    const r = fontPhysicalRange(cursor, doc, absolute, text);
     if (!wanted.length) return;
     const target = r.Font;
     demand(target, "WPS_NATIVE_PROPERTY_UNAVAILABLE");
@@ -1925,7 +1952,7 @@
       fieldOps(ops, item(doc.Sections, sec.section_index).PageSetup, "section", sec.format, location);
       readCheckpoint(location);
     }
-    const fontCursor = animated || documentBatch ? {} : null;
+    const fontCursor = animated || documentBatch ? { reuseRange: documentBatch } : null;
     const bodyRows = new Map(), cleanup = [];
     const cleanupStats = {eligible_count:0, unchanged_count:0, protected_count:0, unavailable_count:0};
     const paragraphs = plan.paragraphs.length ? doc.Paragraphs : null;
@@ -2455,7 +2482,7 @@
     const exactReadbackBuild = trustedReadbackBuild === WPS_READBACK_PROVEN_BUILD;
     const verify = (field, selectedOps = ops, currentXml) => {
       const verificationCursor = { fresh:true };
-      if (fontCursor) fontCursor.owner = fontCursor.font = null;
+      if (fontCursor) fontCursor.owner = fontCursor.font = fontCursor.range = null;
       let prove;
       if (batchProof && field === "value" && currentXml) {
         try {
@@ -2893,7 +2920,7 @@
         // The old document can still be readable, with the same FullName and
         // UndoRecord, after the user has activated a different document.
         const snapshotBeforeStarted = now();
-        if (fontCursor) fontCursor.owner = fontCursor.font = null;
+        if (fontCursor) fontCursor.owner = fontCursor.font = fontCursor.range = null;
         if (editGuard) editGuard.writing = false;
         const baseline = editGuard ? null : snapshotXml();
         const snapshotBeforeMs = editGuard ? 0 : now() - snapshotBeforeStarted;
@@ -3070,7 +3097,7 @@
                   attempted = true;
                   undo.push(op);
                   entry.binding.rebound = true;
-                  fontCursor.owner = fontCursor.font = null;
+                  fontCursor.owner = fontCursor.font = fontCursor.range = null;
                   try { target.Reset(); }
                   catch (_) { fail("WPS_NATIVE_HOST_FAILURE", describe(op, "reset_direct_format")); }
                   if (!didReset) { applied++; unresolved--; didReset = true; }
@@ -3314,7 +3341,7 @@
         writeOps(ops.filter(op => op.key === "Alignment" && Number.isSafeInteger(op.visibleParagraph) &&
           describe(op, "order")?.property_origin === "native_paragraph"), false);
       }
-      if (fontCursor) fontCursor.owner = fontCursor.font = null;
+      if (fontCursor) fontCursor.owner = fontCursor.font = fontCursor.range = null;
       if (editGuard || (documentBatch && !batchProof)) {
         note("write_completed", { change_count: writes, write_mode: writeMode });
       } else {
@@ -3493,7 +3520,7 @@
           }
           timing.property_op_count = selected.length;
           // A failing setter may have left its pre-Undo COM proxy cached.
-          if (rollbackFontCursor) rollbackFontCursor.owner = rollbackFontCursor.font = null;
+          if (rollbackFontCursor) rollbackFontCursor.owner = rollbackFontCursor.font = rollbackFontCursor.range = null;
           const verifyStart = now();
           initialProtected = originalProtected;
           try { verify("original", selected); }
@@ -3534,7 +3561,7 @@
       }
     }
   }
-  const formatter = Object.freeze({ version: "52", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
+  const formatter = Object.freeze({ version: "53", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
     supportsParagraphYield: true, capturePhysicalRows, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
   const script = window.document?.currentScript;
   if (typeof script?.docxToolRegisterFormatter === "function") script.docxToolRegisterFormatter(formatter);
