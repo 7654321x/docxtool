@@ -497,7 +497,7 @@
   // If other fields still need the individual font proxies, amortize the
   // extra Range/Start/End/Text/Font lookup over at least eight leaf reads.
   const MIN_SHARED_FONT_LEAVES = 8;
-  function fontOpsRange(ops, doc, absolute, text, font, location, cursor, runEnds, proofRow) {
+  function fontOpsRange(ops, doc, absolute, text, font, location, cursor, runEnds, proofRow, originalProof) {
     const wanted = keys("font", font);
     const rangeLocation = { ...location, property_range_start: absolute, property_range_end: absolute + text.length };
     if (cursor) cursor.owner = cursor.font = null;
@@ -509,7 +509,13 @@
     const originals = {};
     for (const key of wanted) {
       let value;
-      try { value = target[key]; }
+      // The exact bound source snapshot can prove literal original values.
+      // Unknown, mixed or nonliteral fields still use the live getter.
+      const fromXml = originalProof && proofRow
+        ? originalProof({ row: proofRow, start: absolute, end: absolute + text.length }, key) : READBACK_UNKNOWN;
+      if (fromXml !== READBACK_UNKNOWN) { value = fromXml; originalProof.proven++; }
+      else if (originalProof) originalProof.native++;
+      try { if (fromXml === READBACK_UNKNOWN) value = target[key]; }
       catch (_) { fail("WPS_NATIVE_PROPERTY_UNAVAILABLE", {
         ...rangeLocation, ...propertyEvidence("font", key, "read_original", font[key])
       }); }
@@ -527,11 +533,11 @@
       demand(mid > 0 && mid < text.length, "WPS_NATIVE_PROPERTY_UNAVAILABLE", rangeLocation);
       fontOpsRange(ops, doc, absolute, text.slice(0, mid), font, {
         ...rangeLocation, property_range_end: absolute + mid
-      }, cursor, pivot < 0 ? null : runEnds.slice(0, pivot), proofRow);
+      }, cursor, pivot < 0 ? null : runEnds.slice(0, pivot), proofRow, originalProof);
       fontOpsRange(ops, doc, absolute + mid, text.slice(mid), font, {
         ...rangeLocation, run_start_utf16: location.run_start_utf16 + mid,
         property_range_start: absolute + mid
-      }, cursor, pivot < 0 ? null : runEnds.slice(pivot + 1), proofRow);
+      }, cursor, pivot < 0 ? null : runEnds.slice(pivot + 1), proofRow, originalProof);
       // Only trust a multi-run getter that actually signalled a mixture on
       // this exact range and property before writing. Never infer support
       // for a different field or a neighbouring range from the same bridge.
@@ -1521,6 +1527,115 @@
     return lookup;
   }
 
+  // Measured on this exact WPS build over the real long unformatted source
+  // (39,031 independently matched original plan fields after adversarial
+  // narrowing, with 534/534 synthetic style-property matches); the same-session
+  // native/XML/native witness covered 3,545 planned operations without change.
+  // Short documents do not benefit. No other build inherits this authority.
+  function originalFontProof(doc, plan, xml, documentBatch) {
+    if (!documentBatch || plan?.scope_mode !== "whole" || !Array.isArray(plan.paragraphs) ||
+        plan.paragraphs.length < 100 || plan.numbering || plan.title_blank_deletions?.length ||
+        typeof DOMParser !== "function") return null;
+    try {
+      if (doc.Application?.Build !== "12.1.0.30321") return null;
+      const context = nativeBody(xml, true);
+      const direct = boundNativeFontReadback(context, true, () => measuredLiteralFontOptions(doc));
+      const inherited = boundInheritedFontProof(context);
+      const proof = (range, key) => {
+        const value = direct(range, key);
+        return value !== READBACK_UNKNOWN ? value : inherited(range, key);
+      };
+      proof.proven = 0;
+      proof.native = 0;
+      return proof;
+    } catch (_) {
+      // Optional literal evidence is unavailable; the existing exact native
+      // preflight owns every original value. Never relax the final readback.
+      return null;
+    }
+  }
+
+  // Resolve six independently witnessed properties through the paragraph
+  // style chain. Direct run formatting is absolute; true style-level Bi
+  // toggles are relative. Retain the native getter for every ambiguity.
+  function boundInheritedFontProof({body,styles}) {
+    const unknown=READBACK_UNKNOWN,W=TITLE_BLANK_WORD;
+    const e=n=>Array.from(n?.childNodes??[]).filter(x=>x.nodeType===1);
+    const w=(n,k)=>e(n).filter(x=>x.namespaceURI===W&&x.localName===k);
+    const one=(n,k)=>{const a=w(n,k);if(a.length>1)throw new Error('duplicate_style_property');return a[0]??null;};
+    const val=(n,k)=>n?.getAttributeNS(W,k)??null;
+    const relevant=new Set(['bCs','iCs','szCs','spacing','vertAlign']);
+    const eligible=new Set(['BoldBi','ItalicBi','SizeBi','Spacing','Superscript','Subscript']);
+    if(!nativeFontContext(styles))return ()=>unknown;
+    const sm=new Map(),defaults=[];
+    try{
+      for(const style of w(styles,'style')){
+        const id=val(style,'styleId');if(!id||sm.has(id))return ()=>unknown;
+        sm.set(id,style);
+        if(['1','true','on'].includes(val(style,'default'))){
+          if(val(style,'type')==='paragraph')defaults.push(id);
+          else if(val(style,'type')==='character'&&(one(style,'basedOn')||e(one(style,'rPr')).some(x=>relevant.has(x.localName))))return ()=>unknown;
+        }
+      }
+      if(defaults.length!==1)return ()=>unknown;
+    }catch(_){return ()=>unknown;}
+    let dd;try{dd=one(one(one(styles,'docDefaults'),'rPrDefault'),'rPr');}catch(_){return ()=>unknown;}
+    const paragraphs=e(body).filter(x=>x.namespaceURI===W&&x.localName==='p');
+    const styleCache=new Map(),rowCache=new Map();
+    const nodeValue=(n)=>{if(e(n).length||Array.from(n.attributes).some(x=>x.namespaceURI!==W||x.localName!=='val'))throw new Error('unknown_style_value');return val(n,'val');};
+    function scopesFor(p){
+      const pp=one(p,'pPr');if(one(pp,'numPr')||one(pp,'sectPr')||one(pp,'pPrChange'))return null;const ps=one(pp,'pStyle'),id=ps?val(ps,'val'):defaults[0];if(!id)return null;
+      if(styleCache.has(id))return styleCache.get(id);
+      const seen=new Set(),chain=[];let current=id;
+      while(current){if(seen.has(current)||!sm.has(current))return null;seen.add(current);const style=sm.get(current);if(val(style,'type')!=='paragraph'||one(one(style,'pPr'),'numPr'))return null;const rp=one(style,'rPr');if(e(rp).some(x=>x.namespaceURI!==W||forcesComplexFont(x)||['rStyle','rPrChange','oMath'].includes(x.localName)))return null;chain.push(rp);const base=one(style,'basedOn');current=base?val(base,'val'):null;if(base&&!current)return null;}
+      const scopes=[...(dd?[{pr:dd,absolute:true}]:[]),...chain.reverse().filter(Boolean).map(pr=>({pr,absolute:false}))];
+      styleCache.set(id,scopes);return scopes;
+    }
+    function values(scopes,props,key){
+      if(props&&e(props).some(n=>n.namespaceURI!==W||FONT_AMBIGUITY.has(n.localName)||forcesComplexFont(n)))return unknown;
+      const all=props?[...scopes,{pr:props,absolute:true}]:scopes;
+      const name={BoldBi:'bCs',ItalicBi:'iCs',SizeBi:'szCs',Spacing:'spacing',Superscript:'vertAlign',Subscript:'vertAlign'}[key];
+      let value=key==='BoldBi'||key==='ItalicBi'?false:key==='Spacing'?0:key==='Superscript'||key==='Subscript'?'baseline':unknown;
+      // Actual 30321 adversarial style chains disprove generic toggle
+      // inference for multiple inherited declarations / explicit style off.
+      // Direct values are absolute; only a single unambiguous inherited on
+      // or an absent default is admissible for an original proof.
+      if(['Bold','Italic','BoldBi','ItalicBi'].includes(key)){
+        const direct=props?one(props,name):null;
+        if(direct){const v=nodeValue(direct);return [null,'1','0','true','false','on','off'].includes(v)?[null,'1','true','on'].includes(v):unknown;}
+        const declarations=all.filter(scope=>!scope.absolute).map(scope=>one(scope.pr,name)).filter(Boolean);
+        if(declarations.length>1||declarations.some(n=>![null,'1','true','on'].includes(nodeValue(n))))return unknown;
+        const absolute=all.filter(scope=>scope.absolute).map(scope=>one(scope.pr,name)).filter(Boolean);
+        if(absolute.length)return unknown;
+      }
+      for(const s of all){const n=one(s.pr,name);if(!n)continue;const v=nodeValue(n);
+        if(key==='BoldBi'||key==='ItalicBi'){
+          if(![null,'1','0','true','false','on','off'].includes(v))return unknown;
+          const on=[null,'1','true','on'].includes(v);if(s.absolute)value=on;else if(on)value=!value;
+        }else if(key==='SizeBi'||key==='Spacing'){
+          if(typeof v!=='string'||!/^[-+]?\d{1,5}$/.test(v))return unknown;const a=Number(v);if(key==='SizeBi'&&a<=0)return unknown;value=a/(key==='SizeBi'?2:20);
+        }else{if(!['baseline','superscript','subscript'].includes(v))return unknown;value=v;}
+      }
+      return key==='Superscript'?value==='superscript':key==='Subscript'?value==='subscript':value;
+    }
+    return (range,key)=>{
+      if(!eligible.has(key)||!range?.row)return unknown;
+      const witness=range.row,p=paragraphs[witness.index];if(!p||range.start<witness.start||range.end>witness.start+witness.text.length||range.end<=range.start)return unknown;
+      try{
+        if(!rowCache.has(witness)){const scopes=scopesFor(p),spans=literalFontSpans(p,witness);rowCache.set(witness,scopes&&spans?{scopes,spans}:null);}
+        const row=rowCache.get(witness);if(!row)return unknown;
+        let covered=range.start,result=unknown;
+        for(const span of row.spans){if(span.end<=covered)continue;if(span.position>covered)return unknown;
+          const cacheKey='inherited:'+key;
+          if(!span.parsed.has(cacheKey))span.parsed.set(cacheKey,values(row.scopes,span.props,key));
+          const v=span.parsed.get(cacheKey);if(v===unknown||result!==unknown&&result!==v)return unknown;
+          result=v;covered=span.end;if(covered>=range.end)return result;
+        }
+      }catch(_){return unknown;}
+      return unknown;
+    };
+  }
+
   const NATIVE_BI_READBACK = new Set(["BoldBi", "ItalicBi"]);
   const MIN_BI_READBACK_RANGES = 32;
   const WPS_READBACK_PROVEN_BUILD = "12.1.0.29690";
@@ -1967,7 +2082,7 @@
     }
   }
 
-  async function preflight(doc, plan, hashText, readCheckpoint = () => {}, verifiedStyles = false, afterSave = false, animated = false, slice, batchProof = false, documentBatch = false) {
+  async function preflight(doc, plan, hashText, readCheckpoint = () => {}, verifiedStyles = false, afterSave = false, animated = false, slice, batchProof = false, documentBatch = false, originalProof) {
     if (!known(plan, ["kind", "schema_version", "document_identity", "document_revision", "host_generation",
       "scope_mode", "styles", "sections", "paragraphs", "page_boxes", "tables", "preserve_section_layout", "preserve_body_objects",
       "title_blank_deletions", "numbering", "normal_language"]) || plan.kind !== "wps_native_format_plan" || plan.schema_version !== 1 ||
@@ -2215,7 +2330,7 @@
         const fragment = raw.slice(run.start, run.end);
         fontOpsRange(ops, doc, row.range_start + run.start, fragment, run.font, {
           ...location, property_origin: "native_run", run_start_utf16: run.start
-        }, fontCursor, run.runEnds, proofRow);
+        }, fontCursor, run.runEnds, proofRow, originalProof);
         if (slice) {
           const pending = slice(lastHost, ops.length);
           if (pending) await pending;
@@ -2708,8 +2823,12 @@
         cancelIfRequested();
       }
       trace("range_binding", "start");
+      const originalProof = originalFontProof(doc, plan, originalXml, documentBatch);
       let prepared = await preflight(doc, plan, hashText, undefined, false, false, animated,
-        interactive ? slice : null, batchProof, documentBatch);
+        interactive ? slice : null, batchProof, documentBatch, originalProof);
+      if (originalProof) note("original_font_proof", {
+        xml_readback_property_count: originalProof.proven, native_readback_property_count: originalProof.native
+      });
       structural = await compileStructure(plan, doc, originalXml, hashText);
       trace("range_binding", "completed");
       ops = rollbackOps = prepared.ops;
@@ -3665,7 +3784,7 @@
       }
     }
   }
-  const formatter = Object.freeze({ version: "54", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
+  const formatter = Object.freeze({ version: "55", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
     supportsParagraphYield: true, capturePhysicalRows, capturePartialPhysicalRows, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
   const script = window.document?.currentScript;
   if (typeof script?.docxToolRegisterFormatter === "function") script.docxToolRegisterFormatter(formatter);

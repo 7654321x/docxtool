@@ -5333,6 +5333,38 @@
         "}catch(_){ // This is only optional positive evidence. Any unavailable/ambiguous"
       ],
       "reason": "部分XML读取仅作为正向证据；无法证实时完整舍弃快路径，原生采集负责诊断，未授权任何写入。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "} catch (_) { // Optional literal evidence is unavailable; the existing exact native"
+      ],
+      "reason": "仅原值直接XML正向证据优化；无法证明或宿主不支持时完全回退原生预读，最终原生核验和事务不变。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(_){return unknown;} return unknown;"
+      ],
+      "reason": "单项继承证明遇到重复/未知样式立即返回未确认并原生补读，保持最终完整核验。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "let dd;try{dd=one(one(one(styles,'docDefaults'),'rPrDefault'),'rPr');}catch(_){return ()=>unknown;} const paragraphs=e(body).filter(x=>x.namespaceURI===W&&x.localName==='p');"
+      ],
+      "reason": "文档默认样式结构无法证明时取消全部继承XML证据，原生读取完成后仍做最终核验。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(_){return ()=>unknown;} let dd;try{dd=one(one(one(styles,'docDefaults'),'rPrDefault'),'rPr');}catch(_){return ()=>unknown;}"
+      ],
+      "reason": "文档默认样式结构无法证明时取消全部继承XML证据，原生读取完成后仍做最终核验。"
     }
   ]
 }

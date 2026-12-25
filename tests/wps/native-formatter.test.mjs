@@ -3647,6 +3647,47 @@ test("source layout guard relies on XML when generic WordWrap is unavailable", a
     assert.equal(build(({doc})=>doc.Tables=coll([{Range:{Start:0,End:0}}]),true).rows,null);
   });
 
+  test("original XML proof only admits exact measured WPS build and literal fields", () => {
+    const text="Plain source";
+    const rp=new E(W,"rPr",[new E(W,"sz",[],[attr(W,"val","28")]),new E(W,"b",[],[attr(W,"val","0")]),
+      new E(W,"rFonts",[],[attr(W,"ascii","Example"),attr(W,"hAnsi","Example"),attr(W,"eastAsia","Example")])]);
+    const para=new E(W,"p",[new E(W,"r",[rp,new E(W,"t",[{nodeType:3,nodeValue:text}])])]);
+    const normal=new E(W,"style",[new E(W,"rPr",[new E(W,"bCs"),new E(W,"szCs",[],[attr(W,"val","22")]),new E(W,"spacing",[],[attr(W,"val","20")])])],[attr(W,"type","paragraph"),attr(W,"styleId","Normal"),attr(W,"default","1")]);
+    const styles=new E(W,"styles",[normal]);
+    const body=new E(W,"body",[para,new E(W,"sectPr")]);
+    const part=(name,root)=>new E(P,"part",[new E(P,"xmlData",[root])],[attr(P,"name",name)]);
+    const root=new E(P,"package",[part("/word/document.xml",new E(W,"document",[body])),part("/word/styles.xml",styles)]);
+    const testWindow={};class Parser{parseFromString(){return {documentElement:root}}}
+    const injected=source.replace("supportsParagraphYield: true, capturePhysicalRows,","supportsParagraphYield: true, originalFontProof, READBACK_UNKNOWN, capturePhysicalRows,");
+    vm.runInNewContext(injected,{window:testWindow,DOMParser:Parser});
+    const {originalFontProof,READBACK_UNKNOWN}=testWindow.DocxToolNativeFormatter;
+    const doc={Application:{Build:"12.1.0.30321",Options:{ApplyFarEastFontsToAscii:true,ConvertHighAnsiToFarEast:true}}};
+    const plan={scope_mode:"whole",paragraphs:Array(100).fill({})};
+    const witness={row:{index:0,start:0,text},start:0,end:text.length};
+    const proof=originalFontProof(doc,plan,"<snapshot/>",true);
+    assert.equal(proof(witness,"Size"),14);
+    assert.equal(proof(witness,"Bold"),false);
+    assert.equal(proof(witness,"NameFarEast"),"Example");
+    assert.equal(proof(witness,"BoldBi"),true);
+    assert.equal(proof(witness,"SizeBi"),11);
+    assert.equal(proof(witness,"Spacing"),1);
+    assert.equal(proof(witness,"Superscript"),false);
+    assert.equal(proof(witness,"NameBi"),READBACK_UNKNOWN);
+    assert.equal(proof({...witness,row:{...witness.row,text:"Wrong"}},"Size"),READBACK_UNKNOWN);
+    assert.equal(originalFontProof({...doc,Application:{...doc.Application,Build:"12.1.0.1"}},plan,"<snapshot/>",true),null);
+    assert.equal(originalFontProof(doc,{...plan,paragraphs:[{}]},"<snapshot/>",true),null);
+    assert.equal(originalFontProof(doc,{...plan,numbering:{groups:[]}},"<snapshot/>",true),null);
+    assert.equal(originalFontProof(doc,plan,"<snapshot/>",false),null);
+    const child=new E(W,"style",[new E(W,"basedOn",[],[attr(W,"val","Normal")]),new E(W,"rPr",[new E(W,"bCs")])],[attr(W,"type","paragraph"),attr(W,"styleId","Child")]);
+    styles.childNodes.push(child);para.childNodes.unshift(new E(W,"pPr",[new E(W,"pStyle",[],[attr(W,"val","Child")])]));
+    assert.equal(originalFontProof(doc,plan,"<snapshot/>",true)(witness,"BoldBi"),READBACK_UNKNOWN);
+    rp.childNodes.push(new E(W,"bCs",[],[attr(W,"val","0")]));
+    assert.equal(originalFontProof(doc,plan,"<snapshot/>",true)(witness,"BoldBi"),false);
+    rp.childNodes.pop();
+    child.childNodes.push(new E(W,"basedOn",[],[attr(W,"val","Child")]));
+    assert.equal(originalFontProof(doc,plan,"<snapshot/>",true)(witness,"BoldBi"),READBACK_UNKNOWN);
+  });
+
   function fixture(mode = "whole", graphics = false) {
     const original = ["Lead 📚", "", "Short title 2", "", "Follow e\u0301", "", "End"];
     const list = original.map((text, i) => ({
