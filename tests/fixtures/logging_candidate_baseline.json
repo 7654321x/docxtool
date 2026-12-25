@@ -5445,6 +5445,374 @@
         "}catch(_){safeStyles.set(id,false);} return safeStyles.get(id);"
       ],
       "reason": "Unbound, cyclic or complex paragraph style inheritance is deliberately not claimed; cache denial and retain original native checks."
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_font_packets.py",
+        "handled_without_local_log",
+        "except PacketUnsupported: pass"
+      ],
+      "reason": "编译预检已核对段落索引和唯一原生标识；paragraph_text 对复杂run抛出PacketUnsupported时仅标记该段暂不可编译，后续compile_row重新核验并返回unsupported；真正文本/身份不符的PacketInputError仍向Control传播。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_font_packets.py",
+        "handled_without_local_log",
+        "except PacketUnsupported: result[\"unsupported\"] = True"
+      ],
+      "reason": "单段样式、内容或原生片段模板超出已证明边界，返回该段unsupported而非XML；Writer统计compiler回退并逐项写入和独立终验，不吞异常写操作。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_font_packets.py",
+        "handled_without_local_log",
+        "except PacketUnsupported: template = marker = None"
+      ],
+      "reason": "文档结构保护门或无段尾标记模板不能证明安全时禁用本批模板；逐段编译明确返回unsupported，Writer记录native_packet_fallback并保留逐项原生写入。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_font_packets.py",
+        "propagated_without_local_log",
+        "except E.XMLSyntaxError as exc: raise PacketInputError(\"WPS_NATIVE_PACKET_INVALID\") from exc"
+      ],
+      "reason": "XML语法错误属于被拒绝的片段输入，保留XMLSyntaxError原因链并统一PacketInputError；Control packet路由转换并由HTTP请求owner输出关联错误。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_font_packets.py",
+        "propagated_without_local_log",
+        "except UnicodeEncodeError as exc: raise PacketInputError(\"WPS_NATIVE_PACKET_INVALID\") from exc"
+      ],
+      "reason": "无法编码UTF-8的片段输入被拒绝，保留UnicodeEncodeError原因链，不执行解析或写入；Control packet/verify请求owner记录分类后的错误与请求。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_format_routes.py",
+        "handled_without_local_log",
+        "except PacketInputError: pass"
+      ],
+      "reason": "段落ID可选批量加速证据无法解析，仅停用packet_source_ids；正式flat_opc_to_docx仍完整检查原始包并由prepare诊断owner报告真实导入错误，成功时走原生计划。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_format_routes.py",
+        "propagated_without_local_log",
+        "except (PacketInputError, UnicodeError, RecursionError) as exc: raise DocumentTransactionError(\"WPS_NATIVE_PACKET_INVALID\") from exc"
+      ],
+      "reason": "终态片段字段证明请求的输入、编码或深度不合法，保留原因链并转换事务错误；同函数native.verify.failed记录失败阶段、请求、耗时及错误，拒绝终验。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_packet_effective.py",
+        "handled_without_local_log",
+        "except (PacketUnsupported, ValueError): value = UNKNOWN"
+      ],
+      "reason": "某一属性的继承值在安全规则下不支持或数值非法，仅该属性返回UNKNOWN，不把缺值当作匹配；未返回证明ID必须执行原生读回。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_packet_effective.py",
+        "handled_without_local_log",
+        "except E.C14NError: return {}"
+      ],
+      "reason": "rPr规范序列化无法构建确定缓存键，返回空属性证明，不复用其他段落/样式缓存；该请求仍需原生读回。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_packet_effective.py",
+        "handled_without_local_log",
+        "except PacketUnsupported: self.values_cache[stamp] = {}"
+      ],
+      "reason": "直接run属性层存在不支持语义，缓存的是空证明而非错误属性值，literal verifier仅返回独立证明的字段，未返回字段使用原生读回。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_packet_literal.py",
+        "handled_without_local_log",
+        "except PacketUnsupported: cache[i, key] = UNKNOWN"
+      ],
+      "reason": "指定run和属性的字面值无法可靠解释，缓存UNKNOWN；继承证明仅在已有原始保留区间权限时尝试，仍无证明则交回原生读回。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_packet_literal.py",
+        "handled_without_local_log",
+        "except PacketUnsupported: pass"
+      ],
+      "reason": "终态的全局样式继承上下文无法建立时不启用effective witness；直接字面证明及所有缺证属性的原生终验保留。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_packet_literal.py",
+        "handled_without_local_log",
+        "except PacketUnsupported: pass"
+      ],
+      "reason": "该段终态run连续性、字面内容或属性结构不支持时spans为空，不能生成本段任何匹配证明；本段仍走原生终验。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_packet_literal.py",
+        "handled_without_local_log",
+        "except PacketUnsupported: pass"
+      ],
+      "reason": "该段样式/段落属性继承链不满足有效证明时effective_paragraph保持None；仍仅使用实际直接值证据，剩余属性必须独立原生读回。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_packet_routes.py",
+        "propagated_without_local_log",
+        "except (PacketInputError, UnicodeError, RecursionError) as exc: raise DocumentTransactionError(\"WPS_NATIVE_PACKET_INVALID\") from exc"
+      ],
+      "reason": "已授权的片段编译输入不合法，转换为事务错误并保留原始原因链；packet_request外层清理所属spool后重抛，Control HTTP owner记录本请求的编译失败。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_packet_routes.py",
+        "propagated_without_local_log",
+        "except (UnicodeError, ValueError, RecursionError) as exc: raise DocumentTransactionError(\"WPS_NATIVE_PACKET_INVALID\") from exc"
+      ],
+      "reason": "解码、严格JSON结构或深度不合法的packet envelope被拒绝，保留原始异常原因链；外层清理已绑定spool并传播给Control HTTP请求失败owner。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_packet_routes.py",
+        "propagated_without_local_log",
+        "except BaseException: # Authorized owner and correct stream token were established above. # Never leave a failed packet spool blocking a later native verify. if snapshot is not None: discard_native_snapshot(application, request_id) raise"
+      ],
+      "reason": "任何已绑定流内部的失败（含中断）均释放本请求的spool后原样重抛，不是忽略异常；HTTP owner记录普通请求失败，未触碰其他事务或文档。"
+    },
+    {
+      "candidate": [
+        "apps/wps/control/native_packet_routes.py",
+        "propagated_without_local_log",
+        "except UnicodeError as exc: raise DocumentTransactionError(\"WPS_NATIVE_PACKET_INVALID\") from exc"
+      ],
+      "reason": "片段快照不能计算UTF-8摘要时拒绝该请求，保留编码原因链，既不生成片段也不批准错误revision；外层清理spool并由Control HTTP owner报告。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host-runtime.js",
+        "catch",
+        "catch(_){log(\"WARNING\",\"format.native.packet.abort_unconfirmed\",\"WPS 批量编译缓存清理尚未确认\",{...contextDetails(requestContext),stage:\"packet\"});} throw error;"
+      ],
+      "reason": "packet-abort清理请求未获确认时本地已发WARNING，包含请求及packet阶段；原编译异常仍从外层传播。JS审计为词法清单，不代表该分支无日志。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host-runtime.js",
+        "catch",
+        "try { observedWpsBuild = String(app?.Build || \"\"); } catch (_) { /* Optional diagnostic. */ } log(\"INFO\", \"format.native.completed\", \"当前文档原位排版已应用并通过回读，未调用保存\", {"
+      ],
+      "reason": "成功收尾的可选WPS Build诊断字段不可读时保留空字符串，不假称版本；正式写入和终验先已通过，仍记录format.native.completed的实际阶段与耗时。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host-runtime.js",
+        "catch",
+        "} catch(error) { // The packet route only compiles data; never apply an unbound or"
+      ],
+      "reason": "片段编译/收据失败的外层catch仅尝试撤销该流，清理无法确认已告警并重抛原异常；Writer重新检查当前目标、Undo及快照后统计compiler回退，未经验证的片段永不应用。独立owner诊断增强建议补精确收据/传输失败分类。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "catch (_) { /* Continue collecting both independent grid groups. */ } if (!matches&&!textFailure) textFailure=key;"
+      ],
+      "reason": "撤销后正文网格属性读取异常不能当作恢复成功，保持matches=false并登记具体textFailure；继续收集独立绘图网格证据，rollback_unconfirmed记录失败属性并要求恢复。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "catch (_) { result={drawingFailure:\"unavailable\",textFailure:\"unavailable\"}; } const drawOK=result.drawingFailure===null, textOK=result.textFailure===null;"
+      ],
+      "reason": "撤销网格证据函数整体无法返回时将两组均标记unavailable；两个恢复标志为false并输出rollback_*_failed_property，随后强制失败而非宣称撤销成功。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "catch(error){compileError=error;} await check(\"between_batches\",false);"
+      ],
+      "reason": "暂存异步packet compiler异常直到真实目标、Undo、恢复快照重新核验；所有权/快照不符立即传播，只有安全恢复且编译未完成时统计compiler回退并继续普通原生路径。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "catch(error){if(error instanceof NativeIssue)throw error;return;} const sourceId=originalProof.localMixedSourceId(row.source_index);"
+      ],
+      "reason": "采集混合下划线原始证据所需ParaID/StoryType/范围文本不可获得时放弃该段可选证明；NativeIssue原样抛出，finally复核原文/未写入所有权，原生字段检查保留。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "catch(error){if(error instanceof NativeIssue){if(phase==='write')ownershipLost=true;throw error;}return undefined;} try{return r.Font.Underline;}catch(_){return undefined;}"
+      ],
+      "reason": "精确下划线小范围绑定中NativeIssue代表真实边界错误，写阶段标ownershipLost后重抛；可选COM getter不可用返回undefined，不给局部证明任何权限，普通原生检查保留。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "catch(error){if(error instanceof NativeIssue){ownershipLost=true;throw error;}return null;} if(story==null||!uint(id)||!id)return null;"
+      ],
+      "reason": "片段段落绑定NativeIssue代表真实文档范围错误，标ownershipLost后重抛；其他API缺证返回null，调用方记录source_underline_boundary回退，后续必须核对实际ParaID/范围。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "catch(error){if(error instanceof NativeIssue||ownershipLost)throw error;packetByRow.clear();packetReject(\"compiler\");} }"
+      ],
+      "reason": "片段准备阶段NativeIssue或所有权丢失立即传播，其他可选编译异常清空所有待用片段并汇总compiler回退；继续原生逐项写入与终验，绝不吞实际写入错误。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "try { setup=page(); } catch (_) { /* Every active source count remains unconfirmed. */ } for (const [key,prior] of sourceText) {"
+      ],
+      "reason": "撤销后原始PageSetup无法读取时所有活动正文网格属性均未确认；继续分别检查两组，首个失配属性进入rollback_unconfirmed。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "try{const ctx=nativeBody(currentXml,true);let literal;const options=()=>literal??=measuredLiteralFontOptions(doc);const direct=boundNativeFontReadback(ctx,true,options,PACKET_TEXT),inherited=boundInheritedFontProof(ctx,options,true,PACKET_TEXT);packetFinalProof=(w,k)=>{const v=direct(w,k);return v!==READBACK_UNKNOWN?v:inherited(w,k);};}catch(_){packetFinalProof=null;} }"
+      ],
+      "reason": "无法构建终态已保留字段的可选XML证明时packetFinalProof置空；终态verify继续真实原生读回，不将解析失败当作格式一致。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "try{const saved=doc.Saved;ok=phase==='write'&&activeStage===role&&doc.FullName===path&&(!editGuard||!editGuard.changed)&&ownsRecord()&&(on(saved)||off(saved))&&(!localStage||on(saved)===localStage.saved);}catch(_){} if(!ok){ownershipLost=true;fail(\"WPS_NATIVE_DOCUMENT_CHANGED\",{property_action:\"local_mixed_underline_owner\"});}"
+      ],
+      "reason": "写阶段任何活动文档/UndoRecord/保存状态读值无法确认均使所有权校验失败；立即标ownershipLost并以local_mixed_underline_owner上下文抛出，不继续写入或冒险撤销。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "try{duplicate=source.Duplicate;}catch(_){fail(\"WPS_NATIVE_PROPERTY_UNAVAILABLE\",loc);} demand(duplicate&&typeof duplicate===\"object\",\"WPS_NATIVE_PROPERTY_UNAVAILABLE\",loc);"
+      ],
+      "reason": "样式零间距专用Duplicate getter失败属于真实能力错误，抛出PROPERTY_UNAVAILABLE和style_index/ParagraphFormat/操作动作；Writer事务owner记录该失败并核对撤销。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "try{exactBuild=doc.Application?.Build===\"12.1.0.30321\";}catch(_){exactBuild=false;} }"
+      ],
+      "reason": "可选精确WPS Build无法读取时exactBuild=false，禁用仅30321证实的样式Duplicate修复；普通原生写入和终态回读仍须通过。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "try{let font=fontByRange.get(rangeKey);if(!font){const text=raw.slice(a.start-row.range_start,a.end-row.range_start);font=(a.start===row.range_start&&a.end===row.range_start+raw.length?nativeRange:boundedRange(doc,a.start,a.end,text)).Font;fontByRange.set(rangeKey,font);}value=font[a.key];packetStats.aggregates++;const keyStats=(packetStats.aggregateByKey ||= {})[a.key] ||= {getter:0,covered:0};keyStats.getter++;keyStats.covered+=a.entries.length;packetStats.aggregateCovered=(packetStats.aggregateCovered||0)+a.entries.length;}catch(_){rejected=true;break;} if(!validValue(a.key,value)){rejected=true;break;}"
+      ],
+      "reason": "可选成组原生字体getter无法取得确定值时整候选段rejected，随后累计aggregate_mixed原因并逐项写入；不是将混合/未读值作为已证明目标。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "try{r.InsertXML(xml);}catch(_){fail(\"WPS_NATIVE_HOST_FAILURE\",{property_action:'mark_free_font_insert',host_paragraph_index:index});} demand(collectionCount(doc.Paragraphs)===count&&doc.Content.End===limit&&item(doc.Paragraphs,index).ParaID===id&&boundedRange(doc,row.range_start,row.range_start+raw.length,raw).Text===raw,\"WPS_NATIVE_PARAGRAPH_CHANGED\");"
+      ],
+      "reason": "实际InsertXML调用失败必须停止；抛出HOST_FAILURE并提供mark_free_font_insert及原生段索引，事务记录已在调用前标attempted并保存Undo义务，owner记录并核对恢复。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "try{resolve().ParagraphFormat=duplicate;}catch(_){fail(\"WPS_NATIVE_HOST_FAILURE\",loc);} writes++;"
+      ],
+      "reason": "样式ParagraphFormat整体写回抛错即HOST_FAILURE并带style_index和style_zero_spacing_duplicate定位，零间距义务已入Undo；不会尝试其他setter绕过，事务owner诊断和恢复。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "try{return r.Font.Underline;}catch(_){return undefined;} };"
+      ],
+      "reason": "局部混合下划线字形getter缺证时返回undefined；不假造Underline值，取消相关快路径证据，保留原生逐项验证。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "try{sourceContextOkay=localMixedSourceScope.normal.LanguageIDFarEast===1033&&measuredLiteralFontOptions(doc);}catch(_){} if(!sourceContextOkay)localMixedRows.clear();"
+      ],
+      "reason": "原始XML已重新核对一致后，若东亚默认语言或字体选项无法确认，仅清空局部混合下划线证明；不改变配置或授权，继续原生读写。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "} catch (_) { /* An unavailable native getter is not restoration evidence. */ } if (!matches&&!drawingFailure) drawingFailure=key;"
+      ],
+      "reason": "撤销后某绘图网格getter异常保持matches=false并记录准确失败属性，不跳过正文组；最终rollback_unconfirmed包含绘图和正文恢复证据。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "} catch (_) { /* Collect the final snapshot; the failed proof stays false. */ } demand(doc.FullName===path&&(!editGuard||!editGuard.changed), \"WPS_NATIVE_DOCUMENT_CHANGED\");"
+      ],
+      "reason": "原生标准属性撤销回读失败保持rollback_standard_property_readback_matches=false；仍采集最终XML/Saved/网格证据，并强制ROLLBACK_FAILED和rollback_unconfirmed，绝不宣布恢复。独立诊断增强建议保留原回读失败属性位置。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "} catch (_) { /* No optional boundary witness. */ } return strict?null:[];"
+      ],
+      "reason": "可选XML下划线边界无法证明时strict分支返回null、普通分支返回无边界提示；原生字段检查及混合值分割仍必需，未推断任何值。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "} catch (_) {packetByRow.clear();} };"
+      ],
+      "reason": "每次恢复UI批次后重新解析的样式/段落绑定不可证明时清空待应用片段，不消费旧XML；既有普通原生路径恢复且独立终验，非真实写入异常。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(_){fail(\"WPS_NATIVE_HOST_FAILURE\",loc);} const afterDetached=snapshotXml(), fresh=resolve().ParagraphFormat;"
+      ],
+      "reason": "离线Duplicate对象设置零间距失败即HOST_FAILURE并带精确样式位置；因可能别名映射实际对象，已在修改前登记Undo且不重试，事务恢复owner记录失败。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(_){packetReject(\"object_gate_unknown\");return;} const context=nativeBody(xml,true),direct=boundNativeFontReadback(context,true,true,PACKET_TEXT),inherited=boundInheritedFontProof(context,true,true,PACKET_TEXT);"
+      ],
+      "reason": "片段全局对象保护门的原生计数或书签信息不可读时累计object_gate_unknown并立即放弃该批加速；普通原生流程仍保留对象保护和独立终验。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(error){if(error instanceof NativeIssue)throw error;localMixedSourceScope=null;} };"
+      ],
+      "reason": "初始化可选原始混合下划线上下文时UndoRecord或Saved等获取失败仅禁用该证据；真实NativeIssue（原文或宿主身份变动）原样传播。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(error){if(error instanceof NativeIssue)throw error;return null;} };"
+      ],
+      "reason": "启用局部混合下划线片段所需原生语言/所有权能力无法证实时返回null，不额外授予片段写权限；已确认的外来UndoRecord/宿主变动由NativeIssue和ownershipLost阻止。"
     }
   ]
 }
