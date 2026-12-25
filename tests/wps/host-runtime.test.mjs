@@ -867,6 +867,22 @@ test("snapshot upload fills the existing UTF-8 chunk budget with mixed CJK and s
   assert.equal(h.document.Saved, false);
 });
 
+test("native snapshot chunk JSON escaping remains below the separate 16 MiB HTTP cap",()=>{
+  const limit=2*1024*1024, httpLimit=16*1024*1024;
+  // Worst case for JSON.stringify: every source byte becomes six ASCII bytes.
+  const text="\u0001".repeat(limit);
+  const ref={source_path:"C:\\"+"a".repeat(4090)+".docx",
+    document_identity:"a".repeat(64),document_revision:"b".repeat(64),
+    proposed_revision:"c".repeat(64),operation_id:"d".repeat(64),
+    host_context_id:"e".repeat(64),host_generation:1};
+  assert.equal(Buffer.byteLength(text,"utf8"),limit);
+  for(const body of [{...ref,first_chunk:text},{...ref,snapshot_id:"f".repeat(32),index:0,text}]){
+    const json=JSON.stringify(body);
+    assert.ok(Buffer.byteLength(json,"utf8")>6*limit);
+    assert.ok(Buffer.byteLength(json,"utf8")<httpLimit);
+  }
+});
+
 for (const name of ["", "文档1", "C:\\fixtures\\draft.doc", "C:\\fixtures\\draft.wps"]) {
   test("Ribbon preview reads live content without requiring a file or converting " + (name || "a new document"), async () => {
     const h = makeLivePreviewHarness();

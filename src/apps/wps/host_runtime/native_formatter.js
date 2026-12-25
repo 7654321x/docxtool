@@ -360,13 +360,13 @@
         read: (cursor) => {
           if (!cursor || !bind || group !== "paragraph") return (bind ? bind() : target)[key];
           // Share only adjacent read-only lookups. A setter can invalidate the proxy.
-          if (cursor.bind !== bind) { cursor.format = bind(cursor.fresh); cursor.bind = bind; }
+          if (cursor.bind !== bind || !cursor.format) { cursor.format = bind(cursor.fresh); cursor.bind = bind; }
           return cursor.format[key];
         },
         set: (v, cursor) => {
           // A paired before-set read already resolved this exact live bag.
           // Reuse only for this setter, never across a mutating dispatch.
-          const paired = group === "paragraph" && bind && cursor?.bind === bind;
+          const paired = group === "paragraph" && bind && cursor?.bind === bind && cursor.format;
           (paired ? cursor.format : bind ? bind() : target)[key] = v;
         },
         same: (a, b) => same(key, a, b), value: values[key], original, describe });
@@ -502,29 +502,52 @@
   // If other fields still need the individual font proxies, amortize the
   // extra Range/Start/End/Text/Font lookup over at least eight leaf reads.
   const MIN_SHARED_FONT_LEAVES = 8;
-  function fontOpsRange(ops, doc, absolute, text, font, location, cursor, runEnds, proofRow, originalProof) {
+  function fontOpsRange(ops, doc, absolute, text, font, location, cursor, runEnds, proofRow, originalProof, inheritedXml) {
     const wanted = keys("font", font);
     const rangeLocation = { ...location, property_range_start: absolute, property_range_end: absolute + text.length };
-    if (cursor) cursor.owner = cursor.font = null;
-    const r = fontPhysicalRange(cursor, doc, absolute, text);
-    if (!wanted.length) return;
-    const target = r.Font;
-    demand(target, "WPS_NATIVE_PROPERTY_UNAVAILABLE");
-    let mixed;
+    const underlineBoundaries = wanted.includes("Underline") && proofRow && originalProof?.underlineBoundaries
+      ? originalProof.underlineBoundaries({row:proofRow,start:absolute,end:absolute+text.length}) : [];
+    // A known markup transition defeats the host's false-uniform underline
+    // getter even when all other native properties happen to be uniform.
+    const underlineSplit = underlineBoundaries.length
+      ? underlineBoundaries[Math.floor(underlineBoundaries.length/2)] - absolute : null;
+    let mixed = underlineSplit === null ? undefined : "Underline";
+    let knownSplit = underlineSplit, nativeMixed = false;
+    const xmlOriginals = Object.create(null);
+    if (originalProof && proofRow) {
+      const witness = {row:proofRow,start:absolute,end:absolute+text.length};
+      for (const key of wanted) {
+        const value = inheritedXml && own(inheritedXml,key) ? inheritedXml[key] : originalProof(witness,key);
+        if (value !== READBACK_UNKNOWN) xmlOriginals[key] = value;
+        else if (!mixed && originalProof.mixedBoundary) {
+          const boundary = originalProof.mixedBoundary(witness,key);
+          if (boundary !== null) { mixed = key; knownSplit = boundary-absolute; }
+        }
+      }
+    }
+    // A proven split binds every exact child; do not first resolve a parent
+    // Range/Font that will immediately be discarded. Empty plans still bind.
+    let target;
+    if (!mixed) {
+      if (cursor) cursor.owner = cursor.font = null;
+      const r = fontPhysicalRange(cursor, doc, absolute, text);
+      if (!wanted.length) return;
+      target = r.Font;
+      demand(target, "WPS_NATIVE_PROPERTY_UNAVAILABLE");
+    }
     const originals = {};
-    for (const key of wanted) {
+    for (const key of mixed ? [] : wanted) {
       let value;
       // The exact bound source snapshot can prove literal original values.
       // Unknown, mixed or nonliteral fields still use the live getter.
-      const fromXml = originalProof && proofRow
-        ? originalProof({ row: proofRow, start: absolute, end: absolute + text.length }, key) : READBACK_UNKNOWN;
+      const fromXml = own(xmlOriginals,key) ? xmlOriginals[key] : READBACK_UNKNOWN;
       if (fromXml !== READBACK_UNKNOWN) { value = fromXml; originalProof.proven++; }
       else if (originalProof) originalProof.native++;
       try { if (fromXml === READBACK_UNKNOWN) value = target[key]; }
       catch (_) { fail("WPS_NATIVE_PROPERTY_UNAVAILABLE", {
         ...rangeLocation, ...propertyEvidence("font", key, "read_original", font[key])
       }); }
-      if (Math.abs(value) === 9999999 || (NAMES.has(key) && value === "")) { mixed = key; break; }
+      if (Math.abs(value) === 9999999 || (NAMES.has(key) && value === "")) { mixed = key; nativeMixed = true; break; }
       originals[key] = value;
     }
     if (mixed) {
@@ -533,20 +556,22 @@
       // before subdividing a single mixed Run. Keep all original values for Undo.
       const firstChild = ops.length;
       const pivot = runEnds?.length ? Math.floor(runEnds.length / 2) : -1;
-      let mid = pivot < 0 ? Math.floor(text.length / 2) : runEnds[pivot] - location.run_start_utf16;
+      let mid = knownSplit ?? (pivot < 0 ? Math.floor(text.length / 2) : runEnds[pivot] - location.run_start_utf16);
       if (!utf16Boundary(text, mid)) mid++;
       demand(mid > 0 && mid < text.length, "WPS_NATIVE_PROPERTY_UNAVAILABLE", rangeLocation);
+      const split = location.run_start_utf16 + mid;
       fontOpsRange(ops, doc, absolute, text.slice(0, mid), font, {
         ...rangeLocation, property_range_end: absolute + mid
-      }, cursor, pivot < 0 ? null : runEnds.slice(0, pivot), proofRow, originalProof);
+      }, cursor, runEnds?.filter(end => end < split), proofRow, originalProof, xmlOriginals);
       fontOpsRange(ops, doc, absolute + mid, text.slice(mid), font, {
-        ...rangeLocation, run_start_utf16: location.run_start_utf16 + mid,
+        ...rangeLocation, run_start_utf16: split,
         property_range_start: absolute + mid
-      }, cursor, pivot < 0 ? null : runEnds.slice(pivot + 1), proofRow, originalProof);
+      }, cursor, runEnds?.filter(end => end > split), proofRow, originalProof, xmlOriginals);
       // Only trust a multi-run getter that actually signalled a mixture on
       // this exact range and property before writing. Never infer support
       // for a different field or a neighbouring range from the same bridge.
-      if (proofRow?.groupMixed && ["Size", "Bold", "Italic", "Underline", "Color"].includes(mixed) &&
+      // Underline is not a reliable uniform aggregate on the measured host.
+      if (nativeMixed && proofRow?.groupMixed && ["Size", "Bold", "Italic", "Color"].includes(mixed) &&
           (wanted.length === 1 || ops.length - firstChild >= MIN_SHARED_FONT_LEAVES * wanted.length)) {
         const group = { start: absolute, text, key: mixed };
         for (let i = firstChild; i < ops.length; i++) if (ops[i].key === mixed) ops[i].mixedGroup = group;
@@ -1425,6 +1450,14 @@
   function literalFontSpans(paragraph, witness) {
     const groups = [];
     let position = witness.start, text = "", paragraphPr = 0, seenRun = false;
+    const append = (run, props, unproven = false) => {
+      if (!run) return true;
+      if (!unproven && !SIMPLE_FONT_TEXT.test(run)) return false;
+      const end = position + run.length;
+      groups.push({ position, end, props, parsed: new Map(), unproven });
+      position = end; text += run;
+      return true;
+    };
     for (const child of Array.from(paragraph.childNodes)) {
       if (readbackWhitespace(child)) continue;
       if (readbackChild(child, "pPr") && ++paragraphPr === 1 && !seenRun) {
@@ -1438,22 +1471,22 @@
         if (readbackWhitespace(node)) continue;
         if (readbackChild(node, "rPr") && !props && !seenText) props = node;
         else if (readbackChild(node, "t") && Array.from(node.childNodes).every(n => n.nodeType === 3)) {
+          seenText = true; run += Array.from(node.childNodes).map(n => n.nodeValue).join("");
+        } else if (readbackChild(node,"br") && Array.from(node.attributes).length===1 &&
+                   node.getAttributeNS(TITLE_BLANK_WORD,"type")==="textWrapping" &&
+                   Array.from(node.childNodes).every(readbackWhitespace)) {
           seenText = true;
-          run += Array.from(node.childNodes).map(n => n.nodeValue).join("");
-        } else {
-          return null;
-        }
+          if (!append(run,props)) return null;
+          run = "";
+          // The break gets its own opaque one-unit interval. Native proof
+          // remains mandatory for the marker and any range spanning it.
+          append("\v",null,true);
+        } else return null; // page/column breaks, fields, drawings, tabs etc.
       }
-      if (!run) continue;
-      if (!SIMPLE_FONT_TEXT.test(run)) return null;
-      const end = position + run.length;
-      groups.push({ position, end, props, parsed: new Map() });
-      position = end;
-      text += run;
+      if (!append(run,props)) return null;
     }
     return text === witness.text && position === witness.start + witness.text.length ? groups : null;
   }
-
   function measuredLiteralFontOptions(doc) {
     // These WPS language options were both on during the independent slot
     // witness. Other or unavailable host settings use the original live getters.
@@ -1511,6 +1544,7 @@
       }
       return READBACK_UNKNOWN;
     };
+    lookup.sourceSpans = witness => paragraphs[witness.index] ? groupsFor(witness) : null;
     lookup.allowsNativeBi = (witness, start, end) => {
       if (!paragraphs[witness.index]) return false;
       const groups = groupsFor(witness);
@@ -1518,7 +1552,7 @@
       let reviewed = start, firstFonts;
       for (const group of groups) {
         if (group.end <= reviewed) continue;
-        if (group.position > reviewed) return false;
+        if (group.position > reviewed || group.unproven) return false;
         const props = group.props ? Array.from(group.props.childNodes) : [];
         if (props.some(node => node.nodeType === 1 &&
             (node.namespaceURI !== TITLE_BLANK_WORD || forcesComplexFont(node) ||
@@ -1537,6 +1571,122 @@
     return lookup;
   }
 
+  // WPS 30321 can return Underline=0 for a range containing explicit
+  // none/single runs (real long-source witness). XML supplies boundaries,
+  // never the native values of a mixed range. Keep the check on simple,
+  // exactly bound text and compare direct underline / character-style markup.
+  function underlineBoundaryProof({body}) {
+    const paragraphs = Array.from(body.childNodes).filter(el => readbackChild(el, "p"));
+    const cache = new Map();
+    return ({row, start, end}) => {
+      if (!row || !paragraphs[row.index] || start < row.start || end > row.start+row.text.length ||
+          end <= start || !utf16Boundary(row.text,start-row.start) || !utf16Boundary(row.text,end-row.start)) return [];
+      try {
+        if (!cache.has(row)) {
+          const spans = literalFontSpans(paragraphs[row.index], row);
+          const transitions = [];
+          let prior;
+          for (const span of spans ?? []) {
+            const signature=span.unproven?"<unproven-break>":JSON.stringify(Array.from(span.props?.childNodes ?? [])
+              .filter(n => readbackChild(n,"u") || readbackChild(n,"rStyle")).map(exactBodyShape));
+            if (prior !== undefined && prior !== signature) transitions.push(span.position);
+            prior=signature;
+          }
+          cache.set(row,transitions);
+        }
+        const transitions=cache.get(row);
+        let first=0,last=transitions.length;
+        while(first<last){
+          const pivot=(first+last)>>>1;
+          if(transitions[pivot]<=start)first=pivot+1;else last=pivot;
+        }
+        const boundaries=[];
+        for(;first<transitions.length&&transitions[first]<end;first++)boundaries.push(transitions[first]);
+        return boundaries;
+      } catch (_) { /* No optional boundary witness. */ }
+      return [];
+    };
+  }
+
+  // Exact-build final direct paragraph evidence: 92 simple live paragraphs,
+  // 552 matching native checks (alignment, two keep flags, widow off, exact
+  // line rule/value). SpaceBefore/After disagree on this host: never infer
+  // them, character-unit indents, style binding, or implicit defaults here.
+  function boundDirectParagraphReadback({body,styles}) {
+    const W=TITLE_BLANK_WORD,unknown=READBACK_UNKNOWN;
+    const elements=n=>Array.from(n?.childNodes??[]).filter(x=>x.nodeType===1);
+    const children=(n,key)=>elements(n).filter(x=>readbackChild(x,key));
+    const one=(n,key)=>{
+      const nodes=children(n,key);
+      if(nodes.length>1)throw Error("duplicate_paragraph_property");
+      return nodes[0]??null;
+    };
+    const val=(n,key)=>n?.getAttributeNS(W,key)??null;
+    const literal=n=>n && !elements(n).length &&
+      Array.from(n.attributes).every(a=>a.namespaceURI===W&&a.localName==="val");
+    const prohibited=new Set(["numPr","sectPr","pPrChange","bidi","framePr","textDirection"]);
+    const simple=pp=>!elements(pp).some(n=>n.namespaceURI!==W||prohibited.has(n.localName));
+    const rows=children(body,"p"), byId=new Map(), defaults=[], safeStyles=new Map(), cache=new Map();
+    try {
+      for(const s of children(styles,"style")){
+        if(val(s,"type")!=="paragraph")continue;
+        const id=val(s,"styleId");
+        if(!id||byId.has(id))return ()=>unknown;
+        byId.set(id,s);
+        if(["1","true","on"].includes(val(s,"default")))defaults.push(id);
+      }
+      if(defaults.length!==1 || !simple(one(one(one(styles,"docDefaults"),"pPrDefault"),"pPr")))return ()=>unknown;
+    }catch(_){return ()=>unknown;}
+    const styleSafe=id=>{
+      if(!id)return false;
+      if(safeStyles.has(id))return safeStyles.get(id);
+      let current=id,seen=new Set();
+      try{
+        while(current){
+          if(seen.has(current)||!byId.has(current))throw Error("unbound_paragraph_style");
+          seen.add(current);
+          const s=byId.get(current);
+          if(!simple(one(s,"pPr")))throw Error("complex_paragraph_style");
+          const base=one(s,"basedOn");
+          current=base?val(base,"val"):null;
+          if(base&&(!literal(base)||!current))throw Error("unbound_paragraph_style");
+        }
+        safeStyles.set(id,true);
+      }catch(_){safeStyles.set(id,false);}
+      return safeStyles.get(id);
+    };
+    const keys={KeepWithNext:"keepNext",KeepTogether:"keepLines",WidowControl:"widowControl"};
+    const alignment={left:0,center:1,right:2,both:3};
+    return (witness,key)=>{
+      if(!witness||typeof witness.text!=="string"||witness.text.includes("\v")||(!own(keys,key)&&!["Alignment","LineSpacingRule","LineSpacing"].includes(key)))return unknown;
+      try{
+        if(!cache.has(witness)){
+          const p=rows[witness.index],pp=p&&one(p,"pPr"),ps=one(pp,"pStyle");
+          cache.set(witness,pp&&simple(pp)&&(!ps||literal(ps))&&styleSafe(ps?val(ps,"val"):defaults[0])&&
+            literalFontSpans(p,witness)?pp:null);
+        }
+        const pp=cache.get(witness);
+        if(!pp)return unknown;
+        if(own(keys,key)){
+          const n=one(pp,keys[key]);if(!literal(n))return unknown;
+          const v=val(n,"val");
+          if(![null,"1","true","on","0","false","off"].includes(v))return unknown;
+          const enabled=[null,"1","true","on"].includes(v);
+          return key==="WidowControl"&&enabled?unknown:enabled;
+        }
+        if(key==="Alignment"){
+          const n=one(pp,"jc"),v=val(n,"val");
+          return literal(n)&&own(alignment,v)?alignment[v]:unknown;
+        }
+        const n=one(pp,"spacing"),v=val(n,"line");
+        if(!n||elements(n).length||Array.from(n.attributes).some(a=>a.namespaceURI!==W||
+          !["before","after","beforeLines","afterLines","beforeAutospacing","afterAutospacing","line","lineRule"].includes(a.localName))||
+          val(n,"lineRule")!=="exact"||typeof v!=="string"||!/^\d{1,6}$/.test(v)||Number(v)<=0)return unknown;
+        return key==="LineSpacingRule"?4:Number(v)/20;
+      }catch(_){return unknown;}
+    };
+  }
+
   // Measured on this exact WPS build over the real long unformatted source
   // (39,031 independently matched original plan fields after adversarial
   // narrowing, with 534/534 synthetic style-property matches); the same-session
@@ -1547,13 +1697,45 @@
         plan.paragraphs.length < 100 || plan.numbering || plan.title_blank_deletions?.length ||
         typeof DOMParser !== "function") return null;
     try {
-      if (doc.Application?.Build !== "12.1.0.30321") return null;
+      if (!WPS_STYLE_PROVEN_BUILDS.has(doc.Application?.Build)) return null;
       const context = nativeBody(xml, true);
       const direct = boundNativeFontReadback(context, true, () => measuredLiteralFontOptions(doc));
       const inherited = boundInheritedFontProof(context);
       const proof = (range, key) => {
         const value = direct(range, key);
         return value !== READBACK_UNKNOWN ? value : inherited(range, key);
+      };
+      proof.underlineBoundaries = underlineBoundaryProof(context);
+      // Per-property source transitions: only a pair of independently proven
+      // unequal adjacent values can avoid a discarded native parent probe.
+      // Cache uniform source evidence separately from mixed fields; no native
+      // parent value is inherited, and every child binds its exact live text.
+      const transitionsByRow = new Map();
+      proof.mixedBoundary = ({row,start,end},key) => {
+        if (!["Size","Bold","Italic","Color"].includes(key)) return null;
+        try {
+          let byKey = transitionsByRow.get(row);
+          if (!byKey) transitionsByRow.set(row,byKey=new Map());
+          if (!byKey.has(key)) {
+            const transitions=[];
+            let prior=READBACK_UNKNOWN;
+            for (const span of direct.sourceSpans(row)??[]) {
+              const value=proof({row,start:span.position,end:span.end},key);
+              if (prior!==READBACK_UNKNOWN && value!==READBACK_UNKNOWN && !same(key,prior,value))
+                transitions.push(span.position);
+              prior=value;
+            }
+            byKey.set(key,transitions);
+          }
+          const transitions=byKey.get(key);
+          let first=0,last=transitions.length;
+          while(first<last){const pivot=(first+last)>>>1;if(transitions[pivot]<=start)first=pivot+1;else last=pivot;}
+          if(first===transitions.length||transitions[first]>=end)return null;
+          const low=first;
+          last=transitions.length;
+          while(first<last){const pivot=(first+last)>>>1;if(transitions[pivot]<end)first=pivot+1;else last=pivot;}
+          return transitions[(low+first-1)>>>1];
+        }catch(_){return null;}
       };
       proof.proven = 0;
       proof.native = 0;
@@ -1606,13 +1788,13 @@
       const names={NameAscii:'ascii',NameFarEast:'eastAsia',NameOther:'hAnsi',NameBi:'cs'};
       if(own(names,key)){
         if(!(typeof literalFontOptions === "function" ? literalFontOptions() : literalFontOptions))return unknown;const slot=names[key],themes={ascii:'asciiTheme',hAnsi:'hAnsiTheme',eastAsia:'eastAsiaTheme',cs:'cstheme'};let font=unknown;
-        for(const scope of all){const n=one(scope.pr,'rFonts');if(!n)continue;if(e(n).length||forcesComplexFont(n)||Array.from(n.attributes).some(x=>x.namespaceURI!==W||!['ascii','hAnsi','eastAsia','cs','asciiTheme','hAnsiTheme','eastAsiaTheme','cstheme','csTheme','hint'].includes(x.localName)))return unknown;if(val(n,themes[slot])||slot==='cs'&&val(n,'csTheme'))font=unknown;else{const v=val(n,slot);if(v!==null)font=typeof v==='string'&&v.length&&v.length<=128&&v.trim()===v?v:unknown;}}
+        for(const scope of all){const n=one(scope.pr,'rFonts');if(!n)continue;if(e(n).length||forcesComplexFont(n)||Array.from(n.attributes).some(x=>x.namespaceURI!==W||!['ascii','hAnsi','eastAsia','cs','asciiTheme','hAnsiTheme','eastAsiaTheme','cstheme','csTheme','hint'].includes(x.localName)))return unknown;if(val(n,themes[slot])!==null||slot==='cs'&&val(n,'csTheme')!==null)font=unknown;else{const v=val(n,slot);if(v!==null)font=typeof v==='string'&&v.length&&v.length<=128&&v.trim()===v?v:unknown;}}
         return font;
       }
       const name={Bold:'b',Italic:'i',Size:'sz',Color:'color',Underline:'u',BoldBi:'bCs',ItalicBi:'iCs',SizeBi:'szCs',Spacing:'spacing',Superscript:'vertAlign',Subscript:'vertAlign'}[key];
       const boolean=['Bold','Italic','BoldBi','ItalicBi'].includes(key),isSize=['Size','SizeBi'].includes(key);
       let value=boolean?false:key==='Spacing'||key==='Underline'?0:key==='Superscript'||key==='Subscript'?'baseline':unknown;
-      if(key==='Size'&&all.some(s=>{const v=one(s.pr,'vertAlign');return v&&nodeValue(v)!=='baseline';}))return unknown;
+      if(isSize&&all.some(s=>{const v=one(s.pr,'vertAlign');return v&&nodeValue(v)!=='baseline';}))return unknown;
       // Actual 30321 adversarial style chains disprove generic toggle
       // inference for multiple inherited declarations / explicit style off.
       // Direct values are absolute; only a single unambiguous inherited on
@@ -1645,8 +1827,10 @@
       try{
         if(!rowCache.has(witness)){const scopes=scopesFor(p),spans=literalFontSpans(p,witness);rowCache.set(witness,scopes&&spans?{scopes,spans}:null);}
         const row=rowCache.get(witness);if(!row)return unknown;
+        let first=0,last=row.spans.length;
+        while(first<last){const pivot=(first+last)>>>1;if(row.spans[pivot].end<=range.start)first=pivot+1;else last=pivot;}
         let covered=range.start,result=unknown;
-        for(const span of row.spans){if(span.end<=covered)continue;if(span.position>covered)return unknown;
+        for(;first<row.spans.length;first++){const span=row.spans[first];if(span.end<=covered)continue;if(span.position>covered||span.unproven)return unknown;
           const cacheKey='inherited:'+key;
           if(!span.parsed.has(cacheKey))span.parsed.set(cacheKey,values(row.scopes,span.props,key));
           const v=span.parsed.get(cacheKey);if(v===unknown||result!==unknown&&result!==v)return unknown;
@@ -1660,6 +1844,9 @@
   const NATIVE_BI_READBACK = new Set(["BoldBi", "ItalicBi"]);
   const MIN_BI_READBACK_RANGES = 32;
   const WPS_READBACK_PROVEN_BUILD = "12.1.0.29690";
+  // Only add builds after native/XML, write, and ownership witnesses. A version
+  // prefix or API presence alone does not prove COM formatting semantics.
+  const WPS_STYLE_PROVEN_BUILDS = new Set(["12.1.0.30321"]);
   const NATIVE_BI_PROVEN_TEXT = /^[\u3400-\u9fff]+$/u;
 
   // Only unify consecutive, same-row ranges with the same requested Bi value.
@@ -2345,7 +2532,7 @@
       if ((animated || documentBatch) && ranges.length > 1) validateFontBoundaries(raw, ranges, location);
       // Preflight already bound this physical main-story row to the exact live
       // UTF-16 text. Keep it on the closure, not in descriptions or telemetry.
-      const proofRow = (batchProof || documentBatch) && !row.terminal_section_break && SIMPLE_FONT_TEXT.test(raw)
+      const proofRow = (batchProof || documentBatch) && !row.terminal_section_break && SIMPLE_FONT_TEXT.test(raw.replace(/\v/g,""))
         ? { index: lastSource, start: row.range_start, text: raw, groupMixed: documentBatch && !batchProof } : null;
       for (const run of ranges) {
         const fragment = raw.slice(run.start, run.end);
@@ -2366,7 +2553,11 @@
           ops[ops.length - 1].indentProof = proof;
         }
       }
-      for (let i = paragraphStart; i < ops.length; i++) ops[i].visibleParagraph = lastHost;
+      for (let i = paragraphStart; i < ops.length; i++) {
+        ops[i].visibleParagraph = lastHost;
+        if (proofRow && ops[i].group === "paragraph" && !row.verify_source_layout)
+          ops[i].paragraphReadback = proofRow;
+      }
       if (row.direct_cleanup) {
         cleanupStats.eligible_count++;
         // The plan only authorizes categories. Resolve exact ranges here and
@@ -2661,7 +2852,7 @@
       try { currentReadbackBuild = doc.Application?.Build; }
       catch (_) { /* Unavailable build keeps the original all-native final check. */ }
     }
-    const currentStyleReadback = currentReadbackBuild === "12.1.0.30321";
+    const currentStyleReadback = WPS_STYLE_PROVEN_BUILDS.has(currentReadbackBuild);
     const batchProof = eligibleBatchProof && (batchFontReadback === true ||
       (batchFontReadback === undefined && currentStyleReadback));
     const readbackBuild = currentStyleReadback ? currentReadbackBuild : trustedReadbackBuild;
@@ -2685,6 +2876,9 @@
     };
     let animationRefreshFailed = false;
     const undo = [];
+    // A skipped setter must not be certified by the same XML interpreter.
+    // Record operation identities (not document content) for this transaction.
+    const skippedWriteProof = new Set();
     const now = typeof window.performance?.now === "function" ? () => window.performance.now() : Date.now;
     const scheduler = interactive && typeof window.scheduler?.yield === "function" ? window.scheduler : null;
     // One outstanding task per transaction. A port task avoids nested timer
@@ -2733,31 +2927,36 @@
         }
       }
     };
-    const exactReadbackBuild = readbackBuild === WPS_READBACK_PROVEN_BUILD || readbackBuild === "12.1.0.30321";
+    const exactReadbackBuild = readbackBuild === WPS_READBACK_PROVEN_BUILD || WPS_STYLE_PROVEN_BUILDS.has(readbackBuild);
     const verify = (field, selectedOps = ops, currentXml) => {
       const verificationCursor = { fresh:true };
       if (fontCursor) fontCursor.owner = fontCursor.font = fontCursor.range = null;
-      let prove;
-      if (batchProof && field === "value" && currentXml) {
+      let prove, proveParagraph, underlineBoundaries;
+      const needsUnderlineBoundary = currentStyleReadback && selectedOps.some(op => op.key === "Underline" && op.writeFontReadback);
+      if ((batchProof || needsUnderlineBoundary) && field === "value" && currentXml) {
         try {
           const context = nativeBody(currentXml, true);
-          let literalOptions;
-          const options = exactReadbackBuild && (() => literalOptions ??= measuredLiteralFontOptions(doc));
-          const direct = boundNativeFontReadback(context, exactReadbackBuild, options);
-          if (readbackBuild === "12.1.0.30321") {
-            const inherited = boundInheritedFontProof(context, options, true);
-            prove = (range, key) => {
-              const observed = direct(range, key);
-              return observed !== READBACK_UNKNOWN ? observed : inherited(range, key);
-            };
-            // Preserve the direct parser's exact text/font-slot admission.
-            prove.allowsNativeBi = direct.allowsNativeBi;
-          } else prove = direct;
+          if (needsUnderlineBoundary) underlineBoundaries = underlineBoundaryProof(context);
+          if (batchProof) {
+            let literalOptions;
+            const options = exactReadbackBuild && (() => literalOptions ??= measuredLiteralFontOptions(doc));
+            const direct = boundNativeFontReadback(context, exactReadbackBuild, options);
+            if (WPS_STYLE_PROVEN_BUILDS.has(readbackBuild)) {
+              if (currentStyleReadback) proveParagraph = boundDirectParagraphReadback(context);
+              const inherited = boundInheritedFontProof(context, options, true);
+              prove = (range, key) => {
+                const observed = direct(range, key);
+                return observed !== READBACK_UNKNOWN ? observed : inherited(range, key);
+              };
+              // Preserve the direct parser's exact text/font-slot admission.
+              prove.allowsNativeBi = direct.allowsNativeBi;
+            } else prove = direct;
+          }
         }
         catch (error) {
           // Flat OPC availability is not format evidence. Native checks still
           // apply when the known unsupported markup cannot be proven.
-          if (!(error instanceof NativeIssue) || error.message !== "WPS_NATIVE_PLAN_STRUCTURE_UNSUPPORTED") throw error;
+          if (batchProof && (!(error instanceof NativeIssue) || error.message !== "WPS_NATIVE_PLAN_STRUCTURE_UNSUPPORTED")) throw error;
         }
       }
       const merged = documentBatch && !batchProof && field === "value" && phase === "applied"
@@ -2767,18 +2966,57 @@
       // use an aggregate to overrule a concrete XML disagreement; consider
       // only unknown Bi fields. Preserve the older build's measured route.
       const oldBiBuild = readbackBuild === WPS_READBACK_PROVEN_BUILD;
+      // Cache only the Bi leaves examined twice, including UNKNOWN, for this
+      // immutable verification snapshot. Never carry evidence across phases.
+      const biEvidence = new Map();
       const biOps = oldBiBuild ? selectedOps : currentStyleReadback && prove?.allowsNativeBi
-        ? selectedOps.filter(op => op.fontReadback && NATIVE_BI_READBACK.has(op.key) &&
-          prove(op.fontReadback, op.key) === READBACK_UNKNOWN) : [];
+        ? selectedOps.filter(op => {
+          if (skippedWriteProof.has(op) || !op.fontReadback || !NATIVE_BI_READBACK.has(op.key)) return false;
+          const observed = prove(op.fontReadback, op.key);
+          biEvidence.set(op, observed);
+          return observed === READBACK_UNKNOWN;
+        }) : [];
       const nativeBatch = (oldBiBuild || currentStyleReadback) && prove?.allowsNativeBi
         ? batchNativeBiReadback(doc, biOps, prove.allowsNativeBi) : null;
       let xmlCount = 0, xmlDisagreement = 0, xmlColorCount = 0, xmlUnderlineCount = 0, xmlFontSlotCount = 0;
+      let splitUnderlineCount = 0, xmlParagraphCount = 0;
       for (const op of selectedOps) {
+        if (op.key === "Underline" && op.writeFontReadback && underlineBoundaries) {
+          const witness = op.writeFontReadback;
+          const boundaries = underlineBoundaries(witness);
+          if (boundaries.length) {
+            // The final snapshot can expose a NEW mixed run after preflight.
+            // Verify each physical span with COM instead of its false-uniform hull.
+            let start = witness.start;
+            for (const end of [...boundaries,witness.end]) {
+              const text = witness.row.text.slice(start-witness.row.start,end-witness.row.start);
+              let actual;
+              try { actual = boundedRange(doc,start,end,text).Font.Underline; }
+              catch (error) {
+                if (error instanceof NativeIssue) throw error;
+                fail("WPS_NATIVE_HOST_FAILURE",describe(op,"verify_"+field));
+              }
+              if (!op.same(actual,op[field])) fail("WPS_NATIVE_READBACK_MISMATCH",describe(op,"verify_"+field,actual,op[field]));
+              start=end;
+            }
+            splitUnderlineCount++;
+            continue;
+          }
+        }
+        if (field === "value" && skippedWriteProof.has(op)) {
+          // Independent leaf-level native verification, even if a fresh XML
+          // snapshot repeats the stage witness or a group could cover it.
+          verifyField(op, field, verificationCursor);
+          continue;
+        }
         if (merged?.covers(op) || nativeBatch?.accepted.has(op)) continue;
-        const observed = prove && op.fontReadback ? prove(op.fontReadback, op.key) : READBACK_UNKNOWN;
+        const observed = biEvidence.has(op) ? biEvidence.get(op) :
+          prove && op.fontReadback ? prove(op.fontReadback, op.key) :
+          proveParagraph && op.paragraphReadback ? proveParagraph(op.paragraphReadback, op.key) : READBACK_UNKNOWN;
         if (observed !== READBACK_UNKNOWN) {
           if (op.same(observed, op[field])) {
             xmlCount++;
+            if (op.paragraphReadback) xmlParagraphCount++;
             if (op.key === "Color") xmlColorCount++;
             if (op.key === "Underline") xmlUnderlineCount++;
             if (own(EXPLICIT_FONT_SLOTS, op.key)) xmlFontSlotCount++;
@@ -2793,7 +3031,7 @@
       if (field === "value") structural?.verifyRows();
       if (field === "value" && pageBoxes) pageBoxes.verifyFresh();
       if (field === "value" && textGrid) textGrid.verify();
-      if (xmlCount || nativeBatch?.accepted.size) {
+      if (xmlCount || nativeBatch?.accepted.size || splitUnderlineCount) {
         const same = doc.FullName === path && sameLive(snapshotXml(), currentXml);
         if (!same) {
           // A revision that moved during consumption is not our rollback target.
@@ -2812,6 +3050,7 @@
         xml_color_readback_property_count: xmlColorCount,
         xml_underline_readback_property_count: xmlUnderlineCount,
         xml_font_slot_readback_property_count: xmlFontSlotCount,
+        xml_paragraph_readback_property_count: xmlParagraphCount,
         native_batch_proven_property_count: nativeBatch?.accepted.size ?? 0,
         native_batch_getter_count: nativeBatch?.aggregateGetters ?? 0,
         native_batch_range_count: nativeBatch?.aggregateRanges ?? 0 } : {};
@@ -3154,18 +3393,23 @@
       // Any local mutation invalidates the whole row; shared mutations revoke
       // the complete proof. A proof can only suppress a matching no-op.
       // The paired proxy optimization does not depend on an XML no-op proof.
-      // Keep the latter explicitly experimental, with a full native final pass.
+      // The optional stage candidate also works with hybrid final verification:
+      // skipped ops bypass all XML/aggregate proofs and read COM independently.
+      // Keep opt-in until a same-route net performance benefit is measured.
       const usePairedSetter = writeFastPath !== false && currentStyleReadback;
-      const useWriteFastPath = writeFastPath === true && currentStyleReadback && batchFontReadback === false;
+      const useWriteFastPath = writeFastPath === true && currentStyleReadback;
       // Exact-build long whole documents use the measured wider paragraph
       // budget. Explicit false keeps a real all-native A/B control.
       const useWideBodyGroups = wideBodyGroups !== false && currentStyleReadback;
       let writeProof = null, writeProofRows = new Set(), writeProofSkipped = 0, writeProofNative = 0;
       const beforeSet = (op, cursor) => {
         if (writeProof && op.writeFontReadback && !op.pinLocal && !writeProofRows.has(op.visibleParagraph)) {
-          const observed = writeProof(op.writeFontReadback, op.key);
+          let observed = READBACK_UNKNOWN;
+          try { observed = writeProof(op.writeFontReadback, op.key); }
+          catch (_) { writeProof = null; } // Optional proof must fail closed to COM.
           if (observed !== READBACK_UNKNOWN && op.same(observed, op.value)) {
             writeProofSkipped++;
+            skippedWriteProof.add(op);
             return observed;
           }
           writeProofNative++;
@@ -3226,6 +3470,8 @@
         // The old document can still be readable, with the same FullName and
         // UndoRecord, after the user has activated a different document.
         const snapshotBeforeStarted = now();
+        // A stage witness must not survive a turn that may admit a foreign edit.
+        writeProof = null;
         if (fontCursor) fontCursor.owner = fontCursor.font = fontCursor.range = null;
         if (editGuard) editGuard.writing = false;
         const baseline = editGuard ? null : snapshotXml();
@@ -3500,78 +3746,83 @@
                 batches.some(batch => batch.ops.some(op => op.writeFontReadback))) {
               // This proof is never based on original preflight values after
               // Reset or style mutation. The live stage snapshot is immutable.
-              writeProof = originalFontProof(doc, plan, snapshotXml(), documentBatch);
+              try { writeProof = originalFontProof(doc, plan, snapshotXml(), documentBatch); }
+              catch (_) { writeProof = null; } // Optional evidence; keep native before-set.
               writeProofRows = new Set();
               writeProofSkipped = writeProofNative = 0;
             }
-            let nextGroup = 0;
-            for (let i = 0; i < batches.length; i++) {
-              const batch = batches[i];
-              activeLevel=batch.level;
-              if (documentBatch) {
-                // Without a planned mutation no UndoRecord is opened. Skip
-                // the setter pass only; all final properties are still read.
-                if (!knownMutation) continue;
-                const group = stage === "body_base" && i >= nextGroup && bodyGroup(doc, batches, i, prepared.bodyRows, useWideBodyGroups);
-                // A failed broad probe falls back once for the whole candidate.
-                // Do not retry every overlapping suffix on a limited bridge.
-                if (group) nextGroup = i + group.items.length;
-                if (group?.span) {
-                  writeGroup(group);
-                  if (useWideBodyGroups) {
-                    // No grouped paragraph proxy survives a yield. Preserve
-                    // exact per-run font boundaries and check the work budget
-                    // independently of the larger paragraph aggregation.
-                    const afterGroup = batchBoundary(group.items[0].batch.index);
-                    if (afterGroup) await afterGroup;
-                    for (const {batch: member} of group.items) {
-                      const fontOps = member.ops.filter(op => op.group === "font");
-                      for (let j = 0; j < fontOps.length; j += 128) {
-                        writeBatch(fontOps, j, Math.min(j + 128, fontOps.length), false);
-                        const within = batchBoundary(member.index);
+            try {
+              let nextGroup = 0;
+              for (let i = 0; i < batches.length; i++) {
+                const batch = batches[i];
+                activeLevel=batch.level;
+                if (documentBatch) {
+                  // Without a planned mutation no UndoRecord is opened. Skip
+                  // the setter pass only; all final properties are still read.
+                  if (!knownMutation) continue;
+                  const group = stage === "body_base" && i >= nextGroup && bodyGroup(doc, batches, i, prepared.bodyRows, useWideBodyGroups);
+                  // A failed broad probe falls back once for the whole candidate.
+                  // Do not retry every overlapping suffix on a limited bridge.
+                  if (group) nextGroup = i + group.items.length;
+                  if (group?.span) {
+                    writeGroup(group);
+                    if (useWideBodyGroups) {
+                      // No grouped paragraph proxy survives a yield. Preserve
+                      // exact per-run font boundaries and check the work budget
+                      // independently of the larger paragraph aggregation.
+                      const afterGroup = batchBoundary(group.items[0].batch.index);
+                      if (afterGroup) await afterGroup;
+                      for (const {batch: member} of group.items) {
+                        const fontOps = member.ops.filter(op => op.group === "font");
+                        for (let j = 0; j < fontOps.length; j += 128) {
+                          writeBatch(fontOps, j, Math.min(j + 128, fontOps.length), false);
+                          const within = batchBoundary(member.index);
+                          if (within) await within;
+                        }
+                      }
+                    }
+                    i += group.items.length - 1;
+                  } else {
+                    // Bound a long paragraph as well as a long sequence of short ones.
+                    for (let j = 0; j < batch.ops.length; j += 128) {
+                      writeBatch(batch.ops, j, Math.min(j + 128, batch.ops.length), false);
+                      if (j + 128 < batch.ops.length) {
+                        const within = batchBoundary(batch.index);
                         if (within) await within;
                       }
                     }
                   }
-                  i += group.items.length - 1;
-                } else {
-                  // Bound a long paragraph as well as a long sequence of short ones.
-                  for (let j = 0; j < batch.ops.length; j += 128) {
-                    writeBatch(batch.ops, j, Math.min(j + 128, batch.ops.length), false);
-                    if (j + 128 < batch.ops.length) {
-                      const within = batchBoundary(batch.index);
-                      if (within) await within;
+                  const pending = batchBoundary(batches[i].index);
+                  if (pending) await pending;
+                  continue;
+                }
+                const sequence=stageBindings ? batch.ops.map((op)=>op.binding ? stageBindings.get(batch.index) || op : op) : batch.ops;
+                if (animated) {
+                  const summary = paragraphMetrics.get(batch.index) || newStats();
+                  await writeParagraph(sequence, summary);
+                  paragraphMetrics.set(batch.index, summary);
+                  if (execution.last(batch.index) === stage) {
+                    reportProgress(batch.index, summary.change_count, summary.last_refresh_state);
+                    note("paragraph_refresh_completed", { stage: "paragraph_summary",
+                      host_paragraph_index: batch.index, write_mode: "paragraph_batch", ...summary });
+                    animationTotals.paragraph_count++;
+                    for (const [key, value] of Object.entries(summary)) {
+                      if (typeof value === "number") animationTotals[key] += value;
                     }
+                    paragraphMetrics.delete(batch.index);
                   }
+                } else {
+                  writeBatch(sequence,0,sequence.length,false);
                 }
-                const pending = batchBoundary(batches[i].index);
-                if (pending) await pending;
-                continue;
               }
-              const sequence=stageBindings ? batch.ops.map((op)=>op.binding ? stageBindings.get(batch.index) || op : op) : batch.ops;
-              if (animated) {
-                const summary = paragraphMetrics.get(batch.index) || newStats();
-                await writeParagraph(sequence, summary);
-                paragraphMetrics.set(batch.index, summary);
-                if (execution.last(batch.index) === stage) {
-                  reportProgress(batch.index, summary.change_count, summary.last_refresh_state);
-                  note("paragraph_refresh_completed", { stage: "paragraph_summary",
-                    host_paragraph_index: batch.index, write_mode: "paragraph_batch", ...summary });
-                  animationTotals.paragraph_count++;
-                  for (const [key, value] of Object.entries(summary)) {
-                    if (typeof value === "number") animationTotals[key] += value;
-                  }
-                  paragraphMetrics.delete(batch.index);
-                }
-              } else {
-                writeBatch(sequence,0,sequence.length,false);
+              activeLevel=null;
+              if (stage === "body_detail" && useWriteFastPath) {
+                note("write_before_set_proof", {stage, property_action:"snapshot_noop",
+                  xml_readback_property_count:writeProofSkipped, native_readback_property_count:writeProofNative});
               }
-            }
-            activeLevel=null;
-            if (stage === "body_detail" && useWriteFastPath) {
-              note("write_before_set_proof", {stage, property_action:"snapshot_noop",
-                xml_readback_property_count:writeProofSkipped, native_readback_property_count:writeProofNative});
+            } finally {
               writeProof = null;
+              writeProofRows.clear();
             }
             completeStage(stage,before,stages[stage].length,stageStarted,
               stageFonts.rangeCount,stageFonts.propertyOps);
@@ -3699,7 +3950,8 @@
       // WPS may finalize objects or font metadata at EndCustomRecord or its
       // first serialization. Bind the finalized snapshot before yielding.
       if (editGuard) editGuard.writing = false;
-      if (!editGuard || needsStructureCheck || batchProof) ownedXml = snapshotXml();
+      if (!editGuard || needsStructureCheck || batchProof ||
+          (currentStyleReadback && ops.some(op => op.key === "Underline" && op.writeFontReadback))) ownedXml = snapshotXml();
       if (!editGuard && recordWasOpened) {
         const next = snapshotXml();
         if (!sameLive(next, ownedXml)) {
@@ -3732,7 +3984,7 @@
         phase = "applied";
         if (batchProof) note("native_format_readback_started", { stage: "final_native_readback" });
         const readbackStart = now();
-        const readback = verifyValue(batchProof ? ownedXml : undefined);
+        const readback = verifyValue(batchProof || currentStyleReadback ? ownedXml : undefined);
         // A title proof is only a successful live readback after every
         // property, protected range and page structure passed verification.
         const elapsed = now() - readbackStart;
@@ -3898,7 +4150,7 @@
       }
     }
   }
-  const formatter = Object.freeze({ version: "56", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
+  const formatter = Object.freeze({ version: "57", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
     supportsParagraphYield: true, capturePhysicalRows, capturePartialPhysicalRows, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
   const script = window.document?.currentScript;
   if (typeof script?.docxToolRegisterFormatter === "function") script.docxToolRegisterFormatter(formatter);

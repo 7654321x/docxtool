@@ -5381,6 +5381,70 @@
         "catch (_) { /* Unavailable build keeps the original all-native final check. */ } }"
       ],
       "reason": "An unavailable optional WPS Build property is not a formatting failure; leave build unproven and use the original all-native final verification. Native verification errors remain fatal and logged."
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "catch (_) { writeProof = null; } // Optional evidence; keep native before-set. writeProofRows = new Set();"
+      ],
+      "reason": "Optional write-stage XML witness failed to build; discard it and retain live before-set plus independent final verification. No transaction error is suppressed."
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "catch (_) { writeProof = null; } // Optional proof must fail closed to COM. if (observed !== READBACK_UNKNOWN && op.same(observed, op.value)) {"
+      ],
+      "reason": "Optional cached write witness failed; fall back to native getter before writing. Previously skipped fields retain independent native final verification."
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "catch (error) { if (error instanceof NativeIssue) throw error;"
+      ],
+      "reason": "Known native boundary errors propagate unchanged; other underline getter failures become a structured WPS_NATIVE_HOST_FAILURE handled by the transaction owner."
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "} catch (_) { /* No optional boundary witness. */ } return [];"
+      ],
+      "reason": "No trustworthy optional XML underline boundary can be established; no positive XML claim is made by this catch; original native checks remain required."
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(_){return ()=>unknown;} const styleSafe=id=>{"
+      ],
+      "reason": "Ambiguous or malformed style/default paragraph context disables all optional direct paragraph proof and retains native final checks."
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(_){return null;} };"
+      ],
+      "reason": "Cannot prove a per-property source transition; keep the original native parent/child range acquisition path."
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(_){return unknown;} };"
+      ],
+      "reason": "A malformed or unsupported paragraph property is not accepted as evidence; native final verification remains required."
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(_){safeStyles.set(id,false);} return safeStyles.get(id);"
+      ],
+      "reason": "Unbound, cyclic or complex paragraph style inheritance is deliberately not claimed; cache denial and retain original native checks."
     }
   ]
 }

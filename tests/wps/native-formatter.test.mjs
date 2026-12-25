@@ -3685,6 +3685,20 @@ test("source layout guard relies on XML when generic WordWrap is unavailable", a
     assert.equal(finalProof(witness,"NameFarEast"),"Example");
     assert.equal(finalProof(witness,"NameBi"),READBACK_UNKNOWN);
     assert.equal(finalProof({...witness,row:{...witness.row,text:"Wrong"}},"Size"),READBACK_UNKNOWN);
+    for(const alignment of ["superscript","subscript","baseline"]){
+      rp.childNodes.push(new E(W,"vertAlign",[],[attr(W,"val",alignment)]));
+      const current=boundInheritedFontProof({body,styles},true,true);
+      assert.equal(current(witness,"SizeBi"),alignment==="baseline"?11:READBACK_UNKNOWN);
+      assert.equal(current(witness,"Size"),alignment==="baseline"?14:READBACK_UNKNOWN);
+      assert.equal(originalFontProof(doc,plan,"<snapshot/>",true)(witness,"SizeBi"),alignment==="baseline"?11:READBACK_UNKNOWN);
+      rp.childNodes.pop();
+    }
+    for(const [key,slot,theme] of [["NameAscii","ascii","asciiTheme"],["NameFarEast","eastAsia","eastAsiaTheme"],["NameOther","hAnsi","hAnsiTheme"],["NameBi","cs","cstheme"],["NameBi","cs","csTheme"]]){
+      const fonts=rp.childNodes.pop();
+      rp.childNodes.push(new E(W,"rFonts",[],[attr(W,slot,"Example"),attr(W,theme,"")]));
+      assert.equal(boundInheritedFontProof({body,styles},true,true)(witness,key),READBACK_UNKNOWN,key+theme);
+      rp.childNodes.pop();rp.childNodes.push(fonts);
+    }
     const child=new E(W,"style",[new E(W,"basedOn",[],[attr(W,"val","Normal")]),new E(W,"rPr",[new E(W,"bCs")])],[attr(W,"type","paragraph"),attr(W,"styleId","Child")]);
     styles.childNodes.push(child);para.childNodes.unshift(new E(W,"pPr",[new E(W,"pStyle",[],[attr(W,"val","Child")])]));
     assert.equal(originalFontProof(doc,plan,"<snapshot/>",true)(witness,"BoldBi"),READBACK_UNKNOWN);
@@ -3693,6 +3707,33 @@ test("source layout guard relies on XML when generic WordWrap is unavailable", a
     rp.childNodes.pop();
     child.childNodes.push(new E(W,"basedOn",[],[attr(W,"val","Child")]));
     assert.equal(originalFontProof(doc,plan,"<snapshot/>",true)(witness,"BoldBi"),READBACK_UNKNOWN);
+  });
+
+  test("fresh XML proof admits only exactly bound ordinary glyphs around an explicit soft break",()=>{
+    const txt=x=>new E(W,"t",[{nodeType:3,nodeValue:x}]);
+    const sz=new E(W,"sz",[],[attr(W,"val","28")]);
+    const bold=new E(W,"b",[],[attr(W,"val","1")]);
+    const rp=new E(W,"rPr",[sz,bold]);
+    const breakNode=new E(W,"br",[],[attr(W,"type","textWrapping")]);
+    const run=new E(W,"r",[rp,txt("AB"),breakNode,txt("CD")]);
+    const para=new E(W,"p",[new E(W,"pPr",[new E(W,"jc",[],[attr(W,"val","left")])]),run]);
+    const normal=new E(W,"style",[new E(W,"rPr",[new E(W,"szCs",[],[attr(W,"val","22")])])],[attr(W,"type","paragraph"),attr(W,"styleId","Normal"),attr(W,"default","1")]);
+    const styles=new E(W,"styles",[normal]), body=new E(W,"body",[para,new E(W,"sectPr")]);
+    const win={};const injected=source.replace("supportsParagraphYield: true, capturePhysicalRows,","supportsParagraphYield: true, boundNativeFontReadback, boundInheritedFontProof, boundDirectParagraphReadback, underlineBoundaryProof, READBACK_UNKNOWN, capturePhysicalRows,");
+    vm.runInNewContext(injected,{window:win});
+    const f=win.DocxToolNativeFormatter,u=f.READBACK_UNKNOWN,witness={index:0,start:100,text:"AB\vCD"};
+    const range=(a,b,row=witness)=>({row,start:100+a,end:100+b});
+    const direct=f.boundNativeFontReadback({body,styles},true,true),inherited=f.boundInheritedFontProof({body,styles},true,true);
+    for(const [a,b] of [[0,2],[3,5]]){assert.equal(direct(range(a,b),"Size"),14);assert.equal(inherited(range(a,b),"SizeBi"),11);}
+    for(const [a,b] of [[2,3],[0,5],[1,4]]){assert.equal(direct(range(a,b),"Size"),u);assert.equal(inherited(range(a,b),"SizeBi"),u);assert.equal(direct.allowsNativeBi(witness,100+a,100+b),false);}
+    assert.equal(f.boundDirectParagraphReadback({body,styles})(witness,"Alignment"),u);
+    assert.deepEqual(Array.from(f.underlineBoundaryProof({body})(range(0,5))),[102,103]);
+    assert.equal(direct(range(0,2,{...witness,text:"AB\vXY"}),"Size"),u);
+    for(const invalid of [new E(W,"br",[],[attr(W,"type","page")]),new E(W,"br",[],[attr(W,"type","column")]),new E(W,"br",[],[attr(W,"type","textWrapping"),attr(W,"clear","all")]),new E(W,"fldChar")]){
+      run.childNodes[2]=invalid;
+      assert.equal(f.boundNativeFontReadback({body,styles},true,true)(range(0,2),"Size"),u);
+      assert.equal(f.boundInheritedFontProof({body,styles},true,true)(range(3,5),"SizeBi"),u);
+    }
   });
 
   function fixture(mode = "whole", graphics = false) {
@@ -4065,18 +4106,97 @@ function directFixtureDom() {
   const w=(...args)=>element(wp,...args), p=(...args)=>element(pkg,...args);
   return class {
     parseFromString(xml) {
-      const {rows}=JSON.parse(xml);
-      const paragraphs=rows.map((row)=>
-        w("p",row.map(([letter,size,rgb,underline,slots])=>
+      const {rows,paragraphProps,styleProps}=JSON.parse(xml);
+      const props=spec=>w("pPr",(spec??[]).map(([name,attrs])=>w(name,[],attrs??{})));
+      const paragraphs=rows.map((row,i)=>
+        w("p",[...(paragraphProps?.[i]?[props(paragraphProps[i])]:[]),...row.map(([letter,size,rgb,underline,slots])=>
           w("r",[w("rPr",[w("sz",[],"val",String(size*2)), ...(rgb ? [w("color",[],rgb)] : []),
             ...(underline ? [w("u",[],underline)] : []), ...(slots ? [w("rFonts",[],slots)] : [])]),
-            {...w("t",[{nodeType:3,nodeValue:letter}]),textContent:letter}]))));
+            {...w("t",[{nodeType:3,nodeValue:letter}]),textContent:letter}]))]));
       return {documentElement:p("package",[
         p("part",[p("xmlData",[w("document",[w("body",paragraphs)])])],"name","/word/document.xml"),
-        p("part",[p("xmlData",[w("styles",[])])],"name","/word/styles.xml")])};
+        p("part",[p("xmlData",[w("styles",styleProps?[w("style",[props(styleProps)],{type:"paragraph",styleId:"Normal",default:"1"})]:[])])],"name","/word/styles.xml")])};
     }
   };
 }
+
+test("proven source property transitions skip discarded parent Font bindings without merging write scopes",async()=>{
+  for(const mode of ["exact","unknown-build"]){
+    const f=fixture(Array(100).fill("甲乙")),h=phaseHarness(f,true,undefined,directFixtureDom());
+    f.opts.documentBatch=true;f.opts.animation=undefined;f.opts.writeFastPath=false;
+    f.opts.batchFontReadback=false;
+    f.doc.Application.Build=mode==="exact"?"12.1.0.30321":"12.1.0.1";
+    f.opts.plan.sections=[];
+    for(const row of f.opts.plan.paragraphs){
+      Object.assign(row,{style_id:"Normal",style_name:"Normal",format:{}});
+      row.runs[0].font={Size:16,Color:0x332211};
+    }
+    for(const font of f.fonts.values())font.Color=0x332211;
+    f.fonts.get(1).Size=14;
+    const xml=()=>JSON.stringify({rows:f.model.texts.map((s,i)=>Array.from(s,(c,j)=>{
+      const font=f.fonts.get(i*3+j);return [c,font.Size,{val:"112233"}];
+    }))});
+    Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+    const before=xml();f.opts.plan.document_revision=hash(before);
+    const originals=[...f.fonts].map(([pos,font])=>[pos,{...font}]);
+    f.doc.Undo=count=>{assert.equal(count,1);for(const [pos,font] of originals)Object.assign(f.fonts.get(pos),font);return true;};
+    let preflight=true,parentFonts=0;
+    const note=f.opts.onCheckpoint;
+    f.opts.onCheckpoint=e=>{note?.(e);if(e.checkpoint==="native_stage_planned")preflight=false;};
+    const range=f.doc.Range;
+    f.doc.Range=(start,end)=>{
+      const r=range(start,end);
+      return {...r,get Font(){if(preflight&&start===0&&end===2)parentFonts++;return r.Font;}};
+    };
+    assert.equal((await h.run()).applied,true,mode);
+    assert.equal(parentFonts,mode==="exact"?0:1,mode);
+    for(const font of f.fonts.values()){assert.equal(font.Size,16);assert.equal(font.Color,0x332211);}
+    assert.equal(f.doc.Undo(1),true);assert.equal(xml(),before);
+  }
+});
+
+test("direct paragraph semantic readback uses only measured explicit fields with independent native fallback", async()=>{
+  for(const mode of ["hybrid","native","unknown-build","duplicate","bidi","mismatch"]){
+    const f=fixture(Array(100).fill("甲乙")),h=phaseHarness(f,true,undefined,directFixtureDom());
+    f.opts.documentBatch=true;f.opts.animation=undefined;f.opts.writeFastPath=false;
+    if(mode==="native")f.opts.batchFontReadback=false;
+    f.doc.Application.Build=mode==="unknown-build"?"12.1.0.1":"12.1.0.30321";
+    f.opts.plan.sections=[];
+    const formats=[],wanted={Alignment:1,LineSpacingRule:4,LineSpacing:28.05,KeepWithNext:true,KeepTogether:false,WidowControl:false};
+    const originals=[];let final=false,reads=0;
+    for(let i=0;i<100;i++){
+      const p=f.doc.Paragraphs.Item(i+1),get=Object.getOwnPropertyDescriptor(p,"Range").get;
+      const fmt=get.call(p).ParagraphFormat;
+      fmt.KeepTogether=0;fmt.WidowControl=0;
+      originals.push({...fmt});formats.push(fmt);
+      Object.assign(f.opts.plan.paragraphs[i],{style_id:"Normal",style_name:"Normal",format:{...wanted}});
+      f.opts.plan.paragraphs[i].runs[0].font={};
+      Object.defineProperty(p,"Range",{get(){
+        const r=get.call(this);
+        return {...r,ParagraphFormat:new Proxy(fmt,{get(t,k){if(final&&Object.hasOwn(wanted,k))reads++;return t[k];},set(t,k,v){t[k]=v;return true;}})};
+      }});
+    }
+    const xml=()=>JSON.stringify({rows:f.model.texts.map(s=>Array.from(s,c=>[c,12])),
+      styleProps:mode==="bidi"?[["bidi",{}]]:[],
+      paragraphProps:formats.map((v,i)=>[
+        ["jc",{val:["left","center","right","both"][mode==="mismatch"&&i===0&&final?0:v.Alignment]}],
+        ["keepNext",{val:v.KeepWithNext?"1":"0"}],["keepLines",{val:v.KeepTogether?"1":"0"}],["widowControl",{val:v.WidowControl?"1":"0"}],
+        ["spacing",{line:String(Math.round(v.LineSpacing*20)),lineRule:v.LineSpacingRule===4?"exact":"auto"}],
+        ...(mode==="duplicate"&&i===0?[["jc",{val:"left"}]]:[])
+      ])});
+    Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+    const before=xml();f.opts.plan.document_revision=hash(before);
+    const record=f.doc.Application.UndoRecord,close=record.EndCustomRecord;
+    record.EndCustomRecord=()=>{close();final=true;};
+    f.doc.Undo=count=>{assert.equal(count,1);final=false;for(let i=0;i<100;i++)Object.assign(formats[i],originals[i]);return true;};
+    assert.equal((await h.run()).applied,true,mode);
+    const proof=h.notes.find(e=>e.checkpoint==="live_readback_passed");
+    const expected=["native","unknown-build","bidi"].includes(mode)?0:mode==="duplicate"||mode==="mismatch"?599:600;
+    assert.equal(proof.xml_paragraph_readback_property_count??0,expected,mode);
+    assert.equal(reads,600-expected,mode);
+    assert.equal(f.doc.Undo(1),true);assert.equal(xml(),before);
+  }
+});
 
 test("long exact-build hybrid readback has a genuine explicit native A/B control and guarded write budget", async () => {
   for (const mode of ["auto", "native", "unknown-build", "no-guard", "cancel", "edit", "switch", "record"]) {
@@ -4150,34 +4270,50 @@ test("long exact-build hybrid readback has a genuine explicit native A/B control
 });
 
 test("write-stage snapshot candidate skips only matching unchanged rows and invalidates after a setter", async () => {
-  for (const mode of ["candidate", "baseline", "unknown-build"]) {
+  for (const mode of ["candidate", "hybrid", "correlated-error", "baseline", "unknown-build", "snapshot-failure", "yield"]) {
     const texts = Array(100).fill("甲乙"), f = fixture(texts);
     phaseHarness(f, true);
     f.opts.documentBatch = true;
     f.opts.writeFastPath = mode !== "baseline";
-    f.opts.batchFontReadback = false; // Independent native final verification.
+    f.opts.batchFontReadback = ["hybrid","correlated-error"].includes(mode) ? undefined : false;
     f.doc.Application.Build = mode === "unknown-build" ? "12.1.0.1" : "12.1.0.30321";
     f.opts.plan.sections = [];
     f.opts.plan.paragraphs.forEach((row, i) => {
       Object.assign(row, {style_id:"Normal", style_name:"Normal", format:{}});
       row.runs[0].font = {Color:0x332211, Underline:0};
-      for (let j=0;j<2;j++) Object.assign(f.fonts.get(i*3+j), {Color:i===0?0x665544:0x332211, Underline:0});
+      for (let j=0;j<2;j++) Object.assign(f.fonts.get(i*3+j), {Color:i===0 || (mode==="correlated-error" && i===1)?0x665544:0x332211, Underline:0});
     });
     f.afterSet((tag,key,values) => {
       if (key === "Color" && /^f[01]$/.test(tag)) values.Underline = 1;
     });
+    let poison=false;
     const xml = () => JSON.stringify({rows:texts.map((str,i)=>Array.from(str,(ch,j)=>{
-      const font=f.fonts.get(i*3+j), color=font.Color;
+      const font=f.fonts.get(i*3+j), color=poison && i===1?0x332211:font.Color;
       const rgb=[color&255,(color>>8)&255,(color>>16)&255].map(n=>n.toString(16).padStart(2,"0")).join("");
       return [ch,font.Size,{val:rgb},{val:font.Underline===0?"none":"single"}];
     }))});
-    Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
-    f.opts.plan.document_revision=hash(xml());
+    let writingDetail=false, failedSnapshot=false;
+    Object.defineProperty(f.doc,"WordOpenXML",{get(){
+      if(mode==="snapshot-failure" && writingDetail && !failedSnapshot){
+        failedSnapshot=true;throw Error("transient optional snapshot failure");
+      }
+      return xml();
+    }});
+    const originalSnapshot=xml();
+    f.opts.plan.document_revision=hash(originalSnapshot);
     const reads={Color:0,Underline:0}, notes=[];
-    let writingDetail=false;
+    const originalFonts=[...f.fonts].map(([pos,font])=>[pos,{...font}]);
+    f.doc.Undo=count=>{
+      assert.equal(count,1);f.events.push("undo-ours");poison=false;
+      for(const [pos,font] of originalFonts)Object.assign(f.fonts.get(pos),font);
+      return true;
+    };
     f.opts.onCheckpoint=e=>{
       notes.push(e);
-      if (e.checkpoint==="native_stage_started") writingDetail=e.stage==="body_detail";
+      if (e.checkpoint==="native_stage_started") {
+        writingDetail=e.stage==="body_detail";
+        if(writingDetail && mode==="correlated-error")poison=true;
+      }
       if (e.checkpoint==="native_stage_completed") writingDetail=false;
     };
     const range=f.doc.Range;
@@ -4187,22 +4323,96 @@ test("write-stage snapshot candidate skips only matching unchanged rows and inva
         get(target,key){if(writingDetail && Object.hasOwn(reads,key))reads[key]++; return target[key];}
       })};
     };
+    let ticks=0;
     const win={setTimeout};
+    if(mode==="yield")win.performance={now:()=>writingDetail?(ticks+=300):0};
     vm.runInNewContext(source,{window:win,DOMParser:directFixtureDom()});
+    if(mode==="correlated-error"){
+      await assert.rejects(win.DocxToolNativeFormatter.apply(f.opts),e=>e.rolledBack && e.message==="WPS_NATIVE_READBACK_MISMATCH" && e.nativeEvidence.property_name==="Color");
+      assert.equal(notes.find(e=>e.checkpoint==="write_before_set_proof").xml_readback_property_count,198);
+      assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+      assert.equal(f.doc.WordOpenXML,originalSnapshot);
+      assert.equal(f.fonts.get(3).Color,0x665544);
+      assert.equal(f.model.callCount,0);
+      continue;
+    }
     assert.equal((await win.DocxToolNativeFormatter.apply(f.opts)).applied,true,mode);
     for (const font of f.fonts.values()) {
       assert.equal(font.Color,0x332211);
       assert.equal(font.Underline,0);
     }
     const proof=notes.find(e=>e.checkpoint==="write_before_set_proof");
-    if(mode==="candidate"){
+    if(mode==="candidate" || mode==="hybrid"){
       assert.equal(proof.xml_readback_property_count,198);
       assert.deepEqual(reads,{Color:1,Underline:1});
     } else {
-      assert.equal(proof,undefined);
+      if(mode==="snapshot-failure"){
+        assert.equal(failedSnapshot,true);
+        assert.equal(proof.xml_readback_property_count,0);
+      }else if(mode==="yield"){
+        assert.ok(notes.some(e=>e.checkpoint==="paragraph_batch_yielded"));
+        assert.equal(proof.xml_readback_property_count,0);
+      }else assert.equal(proof,undefined);
       assert.deepEqual(reads,{Color:100,Underline:100});
     }
     assert.equal(notes.find(e=>e.checkpoint==="live_readback_passed").native_readback_property_count>0,true);
+    assert.equal(f.model.callCount,0);
+  }
+});
+
+test("30321 false-uniform Underline is split at source and newly materialized final boundaries", async()=>{
+  for(const mode of ["source-mixed","late-hybrid","late-native"]){
+    const f=fixture(Array(100).fill("甲乙")), h=phaseHarness(f,true,undefined,directFixtureDom());
+    f.opts.documentBatch=true;f.opts.animation=undefined;
+    f.opts.batchFontReadback=mode==="late-native"?false:undefined;
+    f.opts.writeFastPath=false;f.doc.Application.Build="12.1.0.30321";
+    f.opts.plan.sections=[];
+    for(const row of f.opts.plan.paragraphs){
+      Object.assign(row,{style_id:"Normal",style_name:"Normal",format:{}});
+      row.runs[0].font={Underline:0};
+    }
+    for(const font of f.fonts.values())font.Underline=0;
+    if(mode==="source-mixed")f.fonts.get(1).Underline=1;
+    else {f.fonts.get(3).Underline=1;f.fonts.get(4).Underline=1;}
+    const xml=()=>JSON.stringify({rows:f.model.texts.map((str,i)=>Array.from(str,(ch,j)=>{
+      const font=f.fonts.get(i*3+j);return [ch,font.Size,null,{val:font.Underline===0?"none":"single"}];
+    }))});
+    Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+    const before=xml(), original=[...f.fonts].map(([pos,font])=>[pos,font.Underline]);
+    f.opts.plan.document_revision=hash(before);
+    f.doc.Undo=count=>{
+      assert.equal(count,1);f.events.push("undo-ours");
+      for(const [pos,value] of original)f.fonts.get(pos).Underline=value;
+      return true;
+    };
+    const range=f.doc.Range;
+    let final=false, falseUniform=0;
+    f.doc.Range=(start,end)=>{
+      const r=range(start,end);
+      return {...r,Font:new Proxy(r.Font,{
+        get(target,key){
+          const value=target[key];
+          if(key==="Underline"&&value===9999999){falseUniform++;return 0;}
+          return value;
+        },
+        set(target,key,value){target[key]=value;return true;}
+      })};
+    };
+    const record=f.doc.Application.UndoRecord,close=record.EndCustomRecord;
+    record.EndCustomRecord=()=>{
+      close();if(!final&&mode!=="source-mixed")f.fonts.get(1).Underline=1;final=true;
+    };
+    if(mode==="source-mixed"){
+      assert.equal((await h.run()).applied,true);
+      assert.equal(f.fonts.get(0).Underline,0);
+      assert.equal(f.fonts.get(1).Underline,0);
+      assert.equal(falseUniform,0,"must not trust the broad original underline getter");
+      assert.equal(f.doc.Undo(1),true);
+    }else{
+      await assert.rejects(h.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_READBACK_MISMATCH"&&e.nativeEvidence.property_name==="Underline");
+      assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+    }
+    assert.equal(xml(),before,mode);
     assert.equal(f.model.callCount,0);
   }
 });
@@ -4296,6 +4506,30 @@ test("wide paragraph group rolls back partial setters and checks cancellation be
     assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
     if(mode==="cancel")assert.equal(f.fontWrites.length,0);
     assert.equal(f.model.callCount,0);
+  }
+});
+
+test("external edit or host switch after wide paragraph setters stops before font writes without foreign Undo",async()=>{
+  for(const mode of ["external-edit","host-switch"]){
+    const f=documentFixture(Array(130).fill("甲乙"),"plain",directFixtureDom());
+    f.opts.batchFontReadback=false;f.opts.writeFastPath=false;
+    f.doc.Application.Build="12.1.0.30321";
+    for(const row of f.body)row.format={Alignment:1};
+    f.win.performance={now:()=>f.batches.length?300:0};
+    f.opts.assertCurrent=({phase})=>{
+      if(phase==="between_batches"){
+        assert.ok(f.batches.length>0);
+        assert.equal(f.fontWrites.length,0);
+        if(mode==="host-switch")return false;
+        f.model.userEdit="external edit";
+      }
+      return true;
+    };
+    await assert.rejects(f.run(),e=>e.recoveryRequired&&e.nativeEvidence.ownership_lost,mode);
+    assert.equal(f.fontWrites.length,0);
+    assert.equal(f.events.filter(e=>e==="undo-ours").length,0);
+    assert.equal(f.model.callCount,0);
+    if(mode==="external-edit")assert.equal(f.model.userEdit,"external edit");
   }
 });
 

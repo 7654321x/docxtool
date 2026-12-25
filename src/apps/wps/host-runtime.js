@@ -4054,9 +4054,10 @@
     return error;
   }
 
-  // Keep the existing Control transport's 2 MiB UTF-8 payload contract.
-  // Filling by bytes rather than a conservative UTF-16 unit count avoids
-  // extra loopback requests without changing ordered chunks or authorization.
+  // Control caps the decoded chunk at 2 MiB and the whole HTTP JSON body
+  // at 16 MiB (server.py MAX_BODY_BYTES). Even worst-case JSON escaping
+  // (6 bytes per ASCII control) leaves room for the bounded reference.
+  // Keep ordered chunks and authorization without reducing the payload cap.
   const NATIVE_SNAPSHOT_CHUNK_BYTES = 2 * 1024 * 1024;
   const NATIVE_SNAPSHOT_MAX_UNITS = 64 * 1024 * 1024;
 

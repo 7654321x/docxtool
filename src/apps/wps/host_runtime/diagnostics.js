@@ -64,6 +64,7 @@
     "snapshot_read_count", "snapshot_mode", "readback_duration_ms",
     "xml_readback_property_count", "native_readback_property_count", "xml_readback_disagreement_count",
     "xml_color_readback_property_count", "xml_underline_readback_property_count", "xml_font_slot_readback_property_count",
+    "xml_paragraph_readback_property_count",
     "native_batch_proven_property_count", "native_batch_getter_count", "native_batch_range_count",
     "merged_write_count", "merged_target_count",
     "eligible_count", "unchanged_count", "protected_count", "unavailable_count",
