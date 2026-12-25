@@ -11,11 +11,11 @@
     "properties": [
       {
         "name": "docxtool:lock-sha256:requirements.lock",
-        "value": "7698f0d9d7b683b333870c0dbe32289b18a7721ae35c181ffde60e3fc97f8ea7"
+        "value": "06d25dfce868ea72c2d2fe812aca3f437f334e8e3656156272dd72a52198c9f2"
       },
       {
         "name": "docxtool:lock-sha256:requirements-dev.lock",
-        "value": "b99c202990592d6c76b4454790c00bcc809fad7172183f5380ca93880f1d011b"
+        "value": "b8213f916bfb0a5678141181a53612355b4a5157bbf2846fbe923ea55a7ca877"
       },
       {
         "name": "docxtool:verification",

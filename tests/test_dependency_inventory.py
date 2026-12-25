@@ -45,6 +45,18 @@ def test_offline_dependency_inventory_matches_current_python38_locks() -> None:
     }
     for name in ("requirements.lock", "requirements-dev.lock"):
         assert properties["docxtool:lock-sha256:" + name] == hashlib.sha256(
-            (ROOT / name).read_bytes()
+            (ROOT / name).read_bytes().replace(b"\r\n", b"\n")
         ).hexdigest()
     assert "NOT_RUN" in properties["docxtool:verification"]
+
+
+def test_lock_digest_is_checkout_line_ending_independent(tmp_path):
+    from scripts.export_dependency_inventory import lock_digest
+
+    lock = tmp_path / "test.lock"
+    lock.write_bytes(b"example==1.0\n")
+    expected = lock_digest(lock)
+    lock.write_bytes(b"example==1.0\r\n")
+    assert lock_digest(lock) == expected
+    lock.write_bytes(b"example==1.1\n")
+    assert lock_digest(lock) != expected

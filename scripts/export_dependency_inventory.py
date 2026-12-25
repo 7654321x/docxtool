@@ -17,6 +17,11 @@ OUTPUT_DIR = ROOT / "docs/design"
 PINS = re.compile(r"(?m)^([A-Za-z0-9_.-]+)==([^\s;\\]+)")
 
 
+def lock_digest(path: Path) -> str:
+    """Hash canonical LF lock text independently of Git checkout line endings."""
+    return hashlib.sha256(path.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
+
+
 def build_inventory() -> dict:
     production = ROOT / "requirements.lock"
     dev = ROOT / "requirements-dev.lock"
@@ -49,7 +54,7 @@ def build_inventory() -> dict:
             },
             "properties": [
                 {"name": "docxtool:lock-sha256:" + path.name,
-                 "value": hashlib.sha256(path.read_bytes()).hexdigest()}
+                 "value": lock_digest(path)}
                 for path in locks
             ] + [
                 {"name": "docxtool:verification", "value": "offline-inventory-only; CVE/Windows7 runtime NOT_RUN"}
