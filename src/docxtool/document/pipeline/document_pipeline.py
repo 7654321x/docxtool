@@ -12,6 +12,7 @@ from docxtool.document.recognition.config import DEFAULT_CONFIG
 from docxtool.document.recognition.features import BlockKind, DocumentBlock, detect_mode, extract_features
 from docxtool.document.configuration.models import StyleRule
 from docxtool.document.diagnostics import log_event
+from docxtool.document.effective_format import immutable_source_formats
 
 
 def run_document_pipeline(
@@ -117,13 +118,14 @@ def run_document_pipeline(
 
         data.letterhead_detection = with_letterhead_fields(doc, detect_letterhead(doc))
         protected_letterhead_indexes = set(data.letterhead_detection.protected_body_indexes)
-        raw_blocks = compatibility._read_body_blocks(
-            doc,
-            data,
-            strict_preservation=strict_preservation,
-            protected_letterhead_indexes=protected_letterhead_indexes,
-            extract_features_func=compatibility.extract_features,
-        )
+        with immutable_source_formats(doc.part):
+            raw_blocks = compatibility._read_body_blocks(
+                doc,
+                data,
+                strict_preservation=strict_preservation,
+                protected_letterhead_indexes=protected_letterhead_indexes,
+                extract_features_func=compatibility.extract_features,
+            )
     except Exception as exc:
         log_event(
             logger,

@@ -8,12 +8,15 @@ evidence without claiming that an unformatted run explicitly requested it.
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import cached_property
 import logging
 from typing import Dict, Iterable, Optional, Tuple
 
 from docx.oxml.ns import qn
+from docx.text.paragraph import Paragraph
 from docx.text.run import Run
 from lxml import etree
 
@@ -175,23 +178,64 @@ def _first_value(candidates, getter):
     return None, ""
 
 
+class _SourceFormatScope:
+    """Shared definition inputs only; never memoize direct formatting or resolved runs."""
+
+    def __init__(self, part):
+        self.part = part
+        self.characters = {}
+        self.inherited = {}
+        self.theme = None
+
+
+_SOURCE_FORMAT_SCOPE = ContextVar("docxtool_source_format_scope", default=None)
+
+
+@contextmanager
+def immutable_source_formats(part):
+    """The private source body traversal is read-only and ends before export."""
+    token = _SOURCE_FORMAT_SCOPE.set(_SourceFormatScope(part))
+    try:
+        yield
+    finally:
+        _SOURCE_FORMAT_SCOPE.reset(token)
+
+
 class ParagraphFormatContext:
     """Read shared formatting once during one immutable paragraph traversal."""
 
     def __init__(self, paragraph):
         self.paragraph = paragraph
-        self._characters = {}
+        scope = _SOURCE_FORMAT_SCOPE.get()
+        self._scope = scope if (scope is not None and type(paragraph) is Paragraph
+                                and paragraph.part is scope.part) else None
+        self._characters = self._scope.characters if self._scope is not None else {}
 
     @cached_property
     def theme_fonts(self):
-        return _theme_fonts(self.paragraph)
+        if self._scope is None:
+            return _theme_fonts(self.paragraph)
+        if self._scope.theme is not None:
+            return self._scope.theme
+        fonts = _theme_fonts(self.paragraph)
+        # Do not suppress existing warnings on malformed theme XML.
+        if fonts:
+            self._scope.theme = fonts
+        return fonts
 
     @cached_property
     def inherited(self):
+        scope = self._scope
+        if scope is not None:
+            style_id = self.paragraph._p.style
+            if style_id in scope.inherited:
+                return scope.inherited[style_id]
         fields = list(_style_chain(getattr(self.paragraph, "style", None), "paragraph_style"))
         default = _doc_default_rpr(self.paragraph)
         if default is not None:
             fields.append(("doc_defaults", default))
+        if scope is not None:
+            scope.inherited[style_id] = fields
         return fields
 
     def character(self, run):
