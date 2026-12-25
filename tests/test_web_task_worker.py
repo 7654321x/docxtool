@@ -379,7 +379,10 @@ def test_run_worker_loop_records_one_unexpected_failure_and_continues() -> None:
     assert calls == 2
 
 
-def test_run_task_in_subprocess_returns_child_result() -> None:
+def test_run_task_in_subprocess_returns_child_result(monkeypatch) -> None:
+    # Freeze the fake subprocess clock; real monotonic precision differs by OS.
+    from types import SimpleNamespace
+    monkeypatch.setattr("docxtool.web.task_worker.time", SimpleNamespace(monotonic=lambda: 1000.0))
     ctx = _FakeProcessContext(queue_value={"status": "done", "output_path": "out.docx"})
     cleaned: list[str] = []
 

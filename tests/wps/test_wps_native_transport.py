@@ -633,6 +633,76 @@ def test_ribbon_prepare_two_position_blank_and_nine_mark_properties(tmp_path, mo
                 save_called=False, verified=True)["state"] == "rolled_back"
 
 
+@pytest.mark.parametrize("reject", [False, True])
+def test_summary_receipt_overlaps_render_but_native_plan_waits_for_success(tmp_path, monkeypatch, reject):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from docx import Document
+    from apps.wps.control import format_current_document as format_module
+    from apps.wps.control.server import WpsControlApplication
+    from tests.wps.test_flat_opc import flat_opc_fixture
+    from tests.wps.test_wps_native_format_plan import _host
+
+    entered, rendered, release = Event(), Event(), Event()
+    summary_calls = []
+    def summary(count, kind):
+        summary_calls.append((count, kind))
+        entered.set()
+        assert release.wait(10)
+        if reject:
+            raise RuntimeError("WPS_RELAY_RESPONSE_INVALID")
+
+    original_render = format_module.format_recognized_official_document
+    def render(*args, **kwargs):
+        assert entered.wait(5), "recognition receipt must be started before rendering"
+        output = original_render(*args, **kwargs)
+        rendered.set()
+        return output
+    monkeypatch.setattr(format_module, "format_recognized_official_document", render)
+    def legacy(*_):
+        pytest.fail("a positively negotiated summary must not use V1")
+    runtime = SimpleNamespace(summary_relay_available=True, relay_summary=summary, relay_document=legacy)
+    app = WpsControlApplication(tmp_path / "control", "test-token", machine_runtime=runtime)
+    generation = app.host_bridge.register_host("summary-host")["host_generation"]
+    app._authorized_requests["r"] = dict(source="ribbon", state="authorized", command="apply",
+                                         host_generation=generation, format_config=None)
+    def post(action, **body):
+        return app.dispatch(transport.NATIVE_ROUTE_PREFIX + action,
+                            dict(host_context_id="summary-host", host_generation=generation, **body), request_id="r")
+    path = tmp_path / "saved.docx"
+    doc = Document()
+    doc.add_paragraph("Synthetic notification")
+    doc.add_paragraph("Synthetic body text.")
+    doc.save(path)
+    disk = path.read_bytes()
+    data, _ = flat_opc_fixture(doc)
+    ref = dict(source_path=str(path), document_identity=transport.native_document_identity(str(path)),
+               document_revision=sha256(data).hexdigest())
+    host = dict(_host([p.text for p in doc.paragraphs]), document_identity=ref["document_identity"])
+    cap = post("snapshot-start", **ref)
+    post("snapshot-chunk", **cap, index=0, text=data.decode())
+    with ThreadPoolExecutor(max_workers=1) as caller:
+        pending = caller.submit(post, "prepare", **cap, chunk_count=1, host_snapshot=host)
+        try:
+            assert rendered.wait(10), "render should finish while the summary receipt remains pending"
+            assert not pending.done()
+            assert not app.transactions._live_native
+            assert path.read_bytes() == disk
+        finally:
+            release.set()
+        if reject:
+            with pytest.raises(RuntimeError, match="WPS_RELAY_RESPONSE_INVALID"):
+                pending.result(timeout=10)
+            assert not app.transactions._live_native
+        else:
+            prepared = pending.result(timeout=10)
+            assert prepared["state"] == "prepared"
+            assert post("finish", **ref, operation_id=prepared["operation_id"], outcome="rolled_back",
+                        save_called=False, verified=True)["state"] == "rolled_back"
+    assert summary_calls == [(2, "official")]
+    assert path.read_bytes() == disk
+
+
 def test_concurrent_snapshot_uploads_do_not_displace_or_consume_one_another(tmp_path):
     app, call, doc, xml = endpoint(tmp_path)
     app._authorized_requests["second"] = dict(app._authorized_requests["r"])

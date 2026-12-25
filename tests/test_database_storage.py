@@ -3,6 +3,7 @@ from __future__ import annotations
 import importlib
 import os
 import sqlite3
+import shutil
 import subprocess
 import tempfile
 from collections.abc import Iterator
@@ -173,6 +174,8 @@ def test_connect_returns_independent_connections_with_row_factory(tmp_path: Path
 
 
 def run_migration_script(*args: str) -> subprocess.CompletedProcess[str]:
+    if shutil.which("pwsh") is None:
+        pytest.skip("PowerShell is required to execute the migration script")
     env = os.environ.copy()
     env["PYTHONIOENCODING"] = "utf-8"
     return subprocess.run(

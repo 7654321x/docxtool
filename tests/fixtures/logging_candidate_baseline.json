@@ -5309,6 +5309,22 @@
         "}).then(function(){return load(\"./js/user-error-messages.js?v=18\",\"user_error_messages\");}).then(function(){if(!window.DocxToolUserErrors)throw new Error(\"WPS_USER_ERROR_MESSAGES_UNAVAILABLE\");return load(\"./format-config.js?v=2\",\"format_config\");}).then(function(){return load(\"./paper/paper-client.js?v=2\",\"paper_client\");}).then(function(){return load(\"./paper/paper-ui.js?v=1\",\"paper_ui\");}).then(function(){return load(\"./reader/reader-client.js?v=3\",\"reader_client\");}).then(function(){return load(\"./reader/reader-ui.js?v=9\",\"reader_ui\");}).then(function(){return load(\"./taskpane/modes.js?v=1\",\"taskpane_modes\");}).then(function(){return load(\"./taskpane.js?v=76\",\"taskpane_runtime\");}).then(function(){if(typeof window.DocxToolEarlyLog===\"function\"){window.DocxToolEarlyLog(\"INFO\",\"bootstrap\",\"bootstrap.taskpane.loaded\",\"WPS 任务窗格脚本加载完成\",{stage:\"taskpane_ready\"});flushEarlyLogs();}}).catch(fail); })();"
       ],
       "reason": "本次只更改 TaskPane 资源缓存查询版本；Promise.catch(fail) 保留启动失败现有 owner 和起始化日志，不吞脚本加载异常。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "catch (_) { // Some bridges expose the positioning method but do not implement it."
+      ],
+      "reason": "SetRange 不支持时丢弃私有范围位置对象，回到原生新 Range 并完整核对起止和文字；成功但位置不符仍抛错，不吞写入或恢复异常。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "} catch (_) { // No partially inferred row can enter the plan. Full original capture"
+      ],
+      "reason": "快路径无法证明时不返回任何部分段落数据，完整走现有原生采集与错误日志，未授权写入。"
     }
   ]
 }

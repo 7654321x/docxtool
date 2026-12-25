@@ -4,6 +4,8 @@
 
 
 
+import sys
+
 from tests.wps.support.wps_app_support import *  # noqa: F401,F403,F405
 
 
@@ -46,6 +48,7 @@ def test_previous_service_identity_probe_failure_logs_without_stopping_unverifie
     assert "private executable path" not in caplog.text
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop PySide2 runtime; Linux service has separate tests")
 def test_wps_desktop_process_list_failure_logs_sanitized_diagnostic(monkeypatch, caplog):
     import logging
 
@@ -858,8 +861,12 @@ def test_unpublish_addin_reports_atomic_write_failure(tmp_path, monkeypatch):
         (["main.py", "verify"], "verify"),
     ],
 )
-def test_main_action_defaults_and_routes(monkeypatch, argv, expected):
+@pytest.mark.parametrize("platform_name", ["win32", "linux"])
+def test_main_action_defaults_and_routes(monkeypatch, argv, expected, platform_name):
+    from apps.wps import linux_runtime
+
     calls = []
+    monkeypatch.setattr(wps_main.sys, "platform", platform_name)
 
     def fake_desktop(port):
         calls.append(("start", port))
@@ -872,17 +879,19 @@ def test_main_action_defaults_and_routes(monkeypatch, argv, expected):
         calls.append(("verify",))
 
     monkeypatch.setattr(wps_main, "run_desktop", fake_desktop)
+    monkeypatch.setattr(linux_runtime, "run_linux_service", lambda port: calls.append(("linux", port)) or 0)
     monkeypatch.setattr(wps_main, "control_only", fake_control)
     monkeypatch.setattr(wps_main, "verify_files", fake_verify)
     monkeypatch.setattr(wps_main.sys, "argv", argv)
     assert wps_main.main() == 0
     if expected == "start":
-        assert calls == [("start", wps_main.DEFAULT_PORT)]
+        assert calls == [("linux" if platform_name == "linux" else "start", wps_main.DEFAULT_PORT)]
     elif expected == "control":
         assert calls == [("control", wps_main.DEFAULT_PORT)]
     else:
         assert calls == [("verify",)]
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop PySide2 runtime; Linux service has separate tests")
 def test_device_session_failure_stops_before_desktop_controller_and_never_opens_login(monkeypatch):
     application = type("Application", (), {})()
     calls = []
@@ -920,6 +929,7 @@ def test_device_session_failure_stops_before_desktop_controller_and_never_opens_
     assert errors == ["WPS_DEVICE_SESSION_FAILED"]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop PySide2 runtime; Linux service has separate tests")
 def test_single_instance_conflict_is_shown_without_an_unhandled_exception(monkeypatch):
     application = type("Application", (), {})()
     calls = []
@@ -939,6 +949,7 @@ def test_single_instance_conflict_is_shown_without_an_unhandled_exception(monkey
     assert calls == ["WPS_SINGLE_INSTANCE_LISTEN_FAILED"]
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop PySide2 runtime; Linux service has separate tests")
 def test_frozen_launcher_migrates_legacy_startup_before_device_bootstrap(monkeypatch):
     application = type("Application", (), {})()
     calls = []
@@ -976,6 +987,7 @@ def test_frozen_launcher_migrates_legacy_startup_before_device_bootstrap(monkeyp
     assert calls[:4] == ["logging", "migrate", "log", "unpublish"]
     assert calls[-1] == ("startup-error", "WPS_DEVICE_SESSION_FAILED")
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop PySide2 runtime; Linux service has separate tests")
 def test_main_starts_services_only_after_machine_code_is_derived(monkeypatch):
     calls = []
 
@@ -1042,6 +1054,7 @@ def test_main_starts_services_only_after_machine_code_is_derived(monkeypatch):
     assert "shutdown" in calls
     assert calls.count("unpublish") == 1
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop PySide2 runtime; Linux service has separate tests")
 def test_device_mode_shutdown_does_not_relaunch_legacy_login(monkeypatch):
     calls = []
 
@@ -1103,6 +1116,7 @@ def test_device_mode_shutdown_does_not_relaunch_legacy_login(monkeypatch):
     )
 
 
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows desktop PySide2 runtime; Linux service has separate tests")
 def test_show_startup_error_logs_redacted_cause_chain(monkeypatch, caplog):
     import logging
 

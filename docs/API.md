@@ -904,7 +904,7 @@ Worker 还会代理管理页面直接使用的后端路径：
 | `POST` | `/wps-api/v1/machine/format-result` | 接收机器模式排版终态元数据，供管理员查看 |
 | `POST` | `/wps-api/v1/machine/format-diagnostic` | 独立接收正式排版失败及结果待确认的白名单摘要 |
 
-新服务器在机器登记响应中声明 `recognition_relay_schema="wps-recognition-relay-v2"`。新客户端仅在本次成功登记且机器码匹配、能力明确时采用 V2，字段为 `schema_version`、`kind`（`official` 或 `paper`）、`nonce`（32 位小写十六进制随机值）及 `paragraph_count`（0–1000000 的整数）。服务器严格校验并回显该摘要；客户端必须核对全部字段，不发送正文、识别对象树、文档路径、原生对象或内容哈希。远端失败或回执变化仍阻止此次排版，不自动向旧协议降级。
+新服务器在机器登记响应中声明 `recognition_relay_schema="wps-recognition-relay-v2"`。新客户端仅在本次成功登记且机器码匹配、能力明确时采用 V2，字段为 `schema_version`、`kind`（`official` 或 `paper`）、`nonce`（32 位小写十六进制随机值）及 `paragraph_count`（0–1000000 的整数）。服务器严格校验并回显该摘要；客户端必须核对全部字段，不发送正文、识别对象树、文档路径、原生对象或内容哈希。WPS 原位计划可在等待 V2 回执时并行进行本地临时渲染，但只有确认回执后才生成并放行写入计划。远端失败或回执变化仍阻止此次排版，不自动向旧协议降级。
 
 旧服务器未声明能力时，新客户端保持原 V1 协议；旧客户端仍可向新服务器发送 V1。V1 中转请求 JSON 字段为 `schema_version`（固定 `wps-recognition-relay-v1`）、`kind`（`official` 或 `paper`）、`result`（`encoding` 为 `gzip-base64`，`content` 为 gzip 压缩 JSON 的 Base64 字符串）。返回标准信封，`data` 与请求对象相同；客户端严格检查后恢复本地模型。正文可能包含在压缩结果中，压缩不是加密；服务器不保存或记录内容。DOCX 文件与原生对象不上传。请求体上限为 8 MiB 与配置上传上限中较小者，限流每 IP 1800 次/600 秒；非法字段返回 `400 WPS_RELAY_INVALID`。连接、限流、响应或完整性失败都阻止此次一键排版并保留原稿，不影响预览和设置。中转不构成认证，也不启用旧账号接口。先部署服务器和网关，再分发新客户端；本次变更不授权部署。
 

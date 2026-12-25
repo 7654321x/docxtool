@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from pathlib import Path
 import time
@@ -53,6 +56,7 @@ def format_current_document(
     host_snapshot: Optional[dict] = None,
     selected_host_paragraph_indexes: Optional[list[int]] = None,
     recognition_relay: Optional[Callable[[DocumentData, str], DocumentData]] = None,
+    recognition_summary_relay: Optional[Callable[[int, str], None]] = None,
     capture_native_provenance: bool = False,
     strict_source_trial: bool = False,
     preserve_native_section_layout: bool = False,
@@ -88,7 +92,7 @@ def format_current_document(
         )
         raise ValueError("WPS_FORMAT_OUTPUT_MUST_BE_TEMPORARY")
 
-    with document_log_context(source, log_dir, operation_id, request_id) as log_path:
+    with document_log_context(source, log_dir, operation_id, request_id) as log_path, ExitStack() as relay_stack:
         log_event(
             "INFO",
             "format",
@@ -233,9 +237,20 @@ def format_current_document(
         settings = replace(NativePageSettings.from_profile(recognition.settings, recognition.rules),
                            preserve_section_layout=preserve_native_section_layout or multiple_native_sections,
                            format_story_distances=multiple_native_sections and not preserve_native_section_layout)
-        recognition = replace(
-            recognition, settings=settings, document=recognition_relay(recognition.document, "official")
-        )
+        summary_future = None
+        if recognition_summary_relay is None:
+            document = recognition_relay(recognition.document, "official")
+        else:
+            # V2 was explicitly negotiated by the caller. Only immutable metadata
+            # crosses the worker boundary. Rendering cannot commit the live WPS
+            # document; the receipt is awaited before returning an output plan.
+            document = recognition.document
+            paragraphs = document.paragraphs
+            if type(paragraphs) is not list:
+                raise RuntimeError("WPS_RELAY_SERIALIZATION_FAILED")
+            executor = relay_stack.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="wps-summary-relay"))
+            summary_future = executor.submit(copy_context().run, recognition_summary_relay, len(paragraphs), "official")
+        recognition = replace(recognition, settings=settings, document=document)
         document = recognition.document
         features = recognition.features
         log_event("INFO", "format", "config.page_grid.resolved", "已读取当前 WPS 格式设置的文档网格", {
@@ -377,6 +392,9 @@ def format_current_document(
             raise RuntimeError("WPS_FORMAT_EXPORT_FAILED") from exc
         log_event("INFO", "format", "engine.export.completed", "排版引擎导出完成", {"operation_id_short": operation_id[:12], "request_id": request_id, "stage": "engine_export", "warning_count": len(export_stats.get("compatibility_warnings", [])), "duration_ms": int((time.monotonic() - stage_started) * 1000)})
         log_event("INFO", "format", "integrity.validate.completed", "输出 DOCX 完整性验证完成", {"operation_id_short": operation_id[:12], "request_id": request_id, "stage": "integrity_validation"})
+
+        if summary_future is not None:
+            summary_future.result()  # A failed/mismatched receipt never releases a native write plan.
 
         headings = sum(1 for item in document.paragraphs if item.type_id.startswith("heading"))
         body = sum(1 for item in document.paragraphs if item.type_id == "body")

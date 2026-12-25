@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "docxtool"
-version = "8.0.77"
+version = "8.0.78"
 description = "DOCX official-document formatting web service"
 requires-python = ">=3.8,<3.11"
 dependencies = [

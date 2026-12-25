@@ -25,20 +25,27 @@ def _relay_payload(api, payload):
         raise
 
 
+def relay_summary_receipt(paragraph_count, kind, api):
+    """Perform the negotiated receipt, using only immutable request metadata."""
+    if api is None or getattr(api, "recognition_relay_schema", None) != SUMMARY_SCHEMA:
+        raise RuntimeError("WPS_PUBLIC_SERVER_UNAVAILABLE")
+    expected = {"schema_version": SUMMARY_SCHEMA, "kind": kind, "nonce": uuid4().hex,
+                "paragraph_count": paragraph_count}
+    if not valid_relay_summary(expected):
+        raise RuntimeError("WPS_RELAY_SERIALIZATION_FAILED")
+    result = _relay_payload(api, dict(expected))
+    if not valid_relay_summary(result) or result != expected:
+        raise RuntimeError("WPS_RELAY_RESPONSE_INVALID")
+
+
 def relay_recognition(document, kind, api):
     if api is None:
         raise RuntimeError("WPS_PUBLIC_SERVER_UNAVAILABLE")
     if getattr(api, "recognition_relay_schema", None) == SUMMARY_SCHEMA:
         paragraphs = getattr(document, "paragraphs", None)
-        if type(paragraphs) is not list or not 0 <= len(paragraphs) <= 1000000:
+        if type(paragraphs) is not list:
             raise RuntimeError("WPS_RELAY_SERIALIZATION_FAILED")
-        expected = {"schema_version": SUMMARY_SCHEMA, "kind": kind, "nonce": uuid4().hex,
-                    "paragraph_count": len(paragraphs)}
-        if not valid_relay_summary(expected):
-            raise RuntimeError("WPS_RELAY_SERIALIZATION_FAILED")
-        result = _relay_payload(api, dict(expected))
-        if not valid_relay_summary(result) or result != expected:
-            raise RuntimeError("WPS_RELAY_RESPONSE_INVALID")
+        relay_summary_receipt(len(paragraphs), kind, api)
         # The current server only validates and echoes the request. Keep the
         # recognized model local once a compatible server confirms the nonce.
         return document

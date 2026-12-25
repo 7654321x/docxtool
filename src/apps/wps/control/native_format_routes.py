@@ -215,11 +215,14 @@ def _prepare(application, body, request_id):
         del data
         try:
             engine_started = monotonic()
+            runtime = getattr(application, "machine_runtime", None)
+            summary_relay = runtime.relay_summary if getattr(runtime, "summary_relay_available", False) is True else None
             formatted = format_current_document(
                 str(source), str(Path(workspace) / "formatted.docx"),
                 operation_id=uuid4().hex, log_dir=application.log_dir, format_config=format_config,
                 host_snapshot=host_snapshot, selected_host_paragraph_indexes=selected_indexes,
                 recognition_relay=application.transactions.recognition_relay,
+                recognition_summary_relay=summary_relay,
                 request_id=request_id, capture_native_provenance=True, strict_source_trial=True,
             )
             engine_ms = round((monotonic() - engine_started) * 1000, 1)

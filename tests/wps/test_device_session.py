@@ -52,7 +52,9 @@ def test_machine_code_fails_stably_when_machine_guid_is_unavailable():
     assert str(exc_info.value) == "WPS_MACHINE_ID_UNAVAILABLE"
 
 
-def test_machine_registration_payload_contains_only_public_metadata(monkeypatch):
+@pytest.mark.parametrize("platform_name,platform_label", [("win32", "windows"), ("linux", "linux")])
+def test_machine_registration_payload_contains_only_public_metadata(monkeypatch, platform_name, platform_label):
+    monkeypatch.setattr(machine_identity.sys, "platform", platform_name)
     machine_code = "DCT-1234-ABCD-5678-90EF"
     monkeypatch.setattr(machine_identity, "get_machine_code", lambda **_kwargs: machine_code)
     monkeypatch.setattr(machine_identity, "package_version", lambda: "5.8.9")
@@ -65,7 +67,7 @@ def test_machine_registration_payload_contains_only_public_metadata(monkeypatch)
     assert payload == {
         "machine_code": machine_code,
         "device_name": "DESKTOP-ABC",
-        "platform": "windows",
+        "platform": platform_label,
         "app_version": "5.8.9",
     }
     assert not {"ip", "client_ip", "remote_ip", "location"} & set(payload)

@@ -108,8 +108,23 @@ class MachineIdentityRuntime:
         # A local profile namespace, never a server-authenticated user ID.
         return "machine:" + self._identity["machine_code"]
 
+    @property
+    def summary_relay_available(self) -> bool:
+        from docxtool.wps_server.relay_contract import SUMMARY_SCHEMA
+
+        return getattr(self._api, "recognition_relay_schema", None) == SUMMARY_SCHEMA
+
     def relay_document(self, document, kind):
         from .recognition_relay import relay_recognition
+
+        return self._logged_recognition_relay(kind, lambda: relay_recognition(document, kind, self._api))
+
+    def relay_summary(self, paragraph_count, kind):
+        from .recognition_relay import relay_summary_receipt
+
+        return self._logged_recognition_relay(kind, lambda: relay_summary_receipt(paragraph_count, kind, self._api))
+
+    def _logged_recognition_relay(self, kind, call):
         from .control.logging_adapter import (
             describe_failure, log_event, log_failure_diagnostics,
         )
@@ -118,7 +133,7 @@ class MachineIdentityRuntime:
         log_event("INFO", "format", "recognition.relay.start", "开始中转识别结果",
                   {"command": kind, "stage": "recognition_relay"})
         try:
-            result = relay_recognition(document, kind, self._api)
+            result = call()
         except Exception as exc:
             exc.wps_diagnostic_stage = "recognition_relay"
             log_failure_diagnostics(
