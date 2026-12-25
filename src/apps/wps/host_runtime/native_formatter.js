@@ -582,7 +582,10 @@
       fieldOps(ops, target, "font", font, rangeLocation, originals, cursor && bindFont(cursor, doc, absolute, text), proof);
       if (proofRow) {
         const witness = { row: proofRow, start: absolute, end: absolute + text.length };
-        for (let i = first; i < ops.length; i++) ops[i].writeFontReadback = witness;
+        for (let i = first; i < ops.length; i++) {
+          ops[i].writeFontReadback = witness;
+          if (own(xmlOriginals, ops[i].key)) ops[i].originalXmlProven = true;
+        }
       }
     }
   }
@@ -3210,7 +3213,16 @@
       demand(doc.FullName === path && (!editGuard || unchanged()), "WPS_NATIVE_DOCUMENT_CHANGED");
       if (!editGuard || !needsStructureCheck) demand(sameLive(snapshotXml(), originalXml), "WPS_NATIVE_DOCUMENT_CHANGED");
       if (interactive) demand(protectedState(doc, pageBoxes, preserveObjects) === initialProtected, "WPS_NATIVE_PRESERVATION_MISMATCH");
-      else verify("original");
+      else if (documentBatch && originalProof && currentStyleReadback && (!editGuard || !needsStructureCheck) &&
+          measuredLiteralFontOptions(doc)) {
+        // Exact pre-write snapshot equality already covers these individual
+        // original values. Unknown fields, final values and Undo still use
+        // the independent original/final verification paths.
+        const selected = ops.filter(op => !op.originalXmlProven);
+        note("original_readback_reused", { xml_readback_property_count: ops.length-selected.length,
+          native_readback_property_count: selected.length });
+        verify("original", selected);
+      } else verify("original");
       trace("source_snapshot", "completed");
       let lazyHeadings = [...prepared.creates.values()].filter(task => task.builtin).length;
       note("preflight_passed", { paragraph_count: plan.paragraphs.length, planned_property_count: ops.length,
@@ -4150,7 +4162,7 @@
       }
     }
   }
-  const formatter = Object.freeze({ version: "57", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
+  const formatter = Object.freeze({ version: "58", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
     supportsParagraphYield: true, capturePhysicalRows, capturePartialPhysicalRows, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
   const script = window.document?.currentScript;
   if (typeof script?.docxToolRegisterFormatter === "function") script.docxToolRegisterFormatter(formatter);

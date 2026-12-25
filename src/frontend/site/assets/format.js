@@ -1,4 +1,4 @@
-const FRONTEND_ASSET_VERSION='c961eebdeb98db8b';
+const FRONTEND_ASSET_VERSION='ce2d64e3a71221d3';
 function versionedAssetUrl(url){
   const separator=String(url).includes('?')?'&':'?';
   return `${url}${separator}v=${encodeURIComponent(FRONTEND_ASSET_VERSION)}`;

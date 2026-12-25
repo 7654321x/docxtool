@@ -4155,6 +4155,53 @@ test("proven source property transitions skip discarded parent Font bindings wit
   }
 });
 
+test("silent exact source proof reuses only previously proven originals and keeps final checks", async()=>{
+  for (const mode of ["exact","options-off","unknown-build","changed-snapshot","wrong-final"]) {
+    const f=fixture(Array(100).fill("\u7532\u4e59")),h=phaseHarness(f,true,undefined,directFixtureDom());
+    f.opts.documentBatch=true; f.opts.animation=undefined; f.opts.writeFastPath=false; f.opts.batchFontReadback=false;
+    f.doc.Application.Build=mode==="unknown-build"?"12.1.0.1":"12.1.0.30321";
+    f.doc.Application.Options={ApplyFarEastFontsToAscii:true,ConvertHighAnsiToFarEast:mode!=="options-off"};
+    f.opts.plan.sections=[];
+    for (const row of f.opts.plan.paragraphs) {
+      Object.assign(row,{style_id:"Normal",style_name:"Normal",format:{}});
+      row.runs[0].font={Size:16,Bold:true};
+    }
+    const xml=()=>JSON.stringify({rows:f.model.texts.map((str,i)=>Array.from(str,(ch,j)=>[ch,f.fonts.get(i*3+j).Size])),
+      bolds:[...f.fonts.values()].map(font=>font.Bold),edit:f.model.userEdit});
+    Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+    const before=xml(), original=[...f.fonts].map(([pos,font])=>[pos,{...font}]);
+    f.opts.plan.document_revision=hash(before);
+    f.doc.Undo=count=>{assert.equal(count,1); f.afterSet(null); for (const [pos,font] of original) Object.assign(f.fonts.get(pos),font);return true;};
+    let phase="preflight", reads={Size:0,Bold:0};
+    const note=f.opts.onCheckpoint;
+    f.opts.onCheckpoint=e=>{note(e);if(e.checkpoint==="native_stage_planned")phase="original";if(e.checkpoint==="preflight_passed")phase="write";};
+    const range=f.doc.Range;
+    f.doc.Range=(start,end)=>{const r=range(start,end);return {...r,Font:new Proxy(r.Font,{get(target,key){
+      if(phase==="original" && Object.hasOwn(reads,key)) reads[key]++;return target[key];
+    }})};};
+    if(mode==="changed-snapshot") f.opts.assertCurrent=({phase})=>{if(phase==="before_write")f.model.userEdit="foreign";return true;};
+    if(mode==="wrong-final") f.afterSet((tag,key,obj)=>{if(tag==="f0"&&key==="Size")obj.Size=13;});
+    if(mode==="changed-snapshot") {
+      await assert.rejects(h.run(),/WPS_NATIVE_DOCUMENT_CHANGED/);
+      assert.equal(h.notes.some(e=>e.checkpoint==="original_readback_reused"),false);
+      assert.equal(f.events.length,0); continue;
+    }
+    if(mode==="wrong-final") {
+      await assert.rejects(h.run(),/WPS_NATIVE_READBACK_MISMATCH/);
+      assert.equal(xml(),before);continue;
+    }
+    assert.equal((await h.run()).applied,true,mode);
+    const reused=h.notes.find(e=>e.checkpoint==="original_readback_reused");
+    if(mode==="exact") {
+      assert.equal(reused.xml_readback_property_count,100);
+      assert.equal(reads.Size,0);assert.ok(reads.Bold>=100);
+    } else {assert.equal(reused,undefined);assert.ok(reads.Size>=100);}
+    assert.equal(h.notes.find(e=>e.checkpoint==="live_readback_passed").native_readback_property_count>0,true);
+    for (const font of f.fonts.values()) {assert.equal(font.Size,16);assert.ok(font.Bold===true||font.Bold===-1||font.Bold===1);}
+    assert.equal(f.doc.Undo(1),true);assert.equal(xml(),before);
+  }
+});
+
 test("direct paragraph semantic readback uses only measured explicit fields with independent native fallback", async()=>{
   for(const mode of ["hybrid","native","unknown-build","duplicate","bidi","mismatch"]){
     const f=fixture(Array(100).fill("甲乙")),h=phaseHarness(f,true,undefined,directFixtureDom());
