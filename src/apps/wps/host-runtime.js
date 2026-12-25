@@ -4284,6 +4284,9 @@
     };
     let snapshotTrial = false, editGuard = null, snapshotReads = 0, snapshotMs = 0;
     const clock = typeof globalObject.performance?.now === "function" ? () => globalObject.performance.now() : Date.now;
+    const timings = { capture_rows_ms: 0, capture_xml_ms: 0, snapshot_upload_ms: 0, prepare_ms: 0,
+      host_apply_ms: 0, structure_verify_ms: 0, commit_ms: 0, presentation_ms: 0 };
+    const elapsed = (started) => Math.max(0, clock() - started);
     const readSnapshot = (target) => {
       const start = clock();
       snapshotReads++;
@@ -4358,18 +4361,23 @@
       for (let attempt = 0; attempt < 2; attempt += 1) {
         assertTarget();
         if (editGuard) editGuard.changed = false;
+        const rowsStarted = clock();
         scope = requestContext?.format_scope
           ? await resolvePreFormatPageScope(requestContext.format_scope, requestContext, formatter.captureNumbering) : null;
         const savedBeforeCapture = document.Saved === true;
         hostSnapshot = scope?.host_snapshot || await buildHostSnapshot(requestContext, false, formatter.captureNumbering);
+        timings.capture_rows_ms += elapsed(rowsStarted);
         assertTarget();
         snapshotTrial = typeof config.nativeSnapshotTrialIdentity === "string" && hostSnapshot.document_identity === config.nativeSnapshotTrialIdentity &&
           typeof formatter.normalizeTrialSnapshot === "function";
+        const xmlStarted = clock();
         const candidateXml = readSnapshot(document);
         const revision = await sha256(candidateXml);
         assertTarget();
         const observedXml = editGuard ? null : readSnapshot(activeDocument());
-        if (editGuard ? !editGuard.changed : sameSnapshot(candidateXml, observedXml)) {
+        const stableCapture = editGuard ? !editGuard.changed : sameSnapshot(candidateXml, observedXml);
+        timings.capture_xml_ms += elapsed(xmlStarted);
+        if (stableCapture) {
           initialXml = candidateXml;
           sourceSavedAtCapture = savedBeforeCapture && document.Saved === true;
           documentRef = { source_path: sourcePath, document_identity: hostSnapshot.document_identity, document_revision: revision };
@@ -4386,9 +4394,12 @@
       log("INFO", "format.native.snapshot.start", "开始传输活动文档的原位排版快照", contextDetails(requestContext));
       nativeStage = "snapshot_upload";
       checkCancellation();
+      const uploadStarted = clock();
       const upload = await uploadSnapshot("snapshot", initialXml, documentRef);
+      timings.snapshot_upload_ms = elapsed(uploadStarted);
       nativeStage = "prepare";
       checkCancellation();
+      const prepareStarted = clock();
       const prepared = await call("prepare", {
         ...upload, host_snapshot: hostSnapshot,
         normal_language_source_saved: sourceSavedAtCapture && document.Saved === true,
@@ -4398,6 +4409,7 @@
         ...(formatter.supportsSoftBreakFormat === true ? { soft_break_format: true } : {}),
         selected_host_paragraph_indexes: scope?.selected_host_paragraph_indexes ?? null
       });
+      timings.prepare_ms = elapsed(prepareStarted);
       operationId = prepared.operation_id;
       checkCancellation(); // Finish the returned plan as rolled_back if the user cancelled during prepare.
       const batchLimit = prepared.native_log_batch_limit;
@@ -4414,6 +4426,7 @@
         stage: "prepare", duration_ms: Date.now() - requestStarted
       });
       nativeStage = "host_apply";
+      const applyStarted = clock();
       const result = await formatter.apply({
         document, plan: prepared.plan, hashText: sha256, assertCurrent, snapshotTrial, saveToDisk: false,
         boundSnapshotXml: initialXml,
@@ -4472,6 +4485,7 @@
           if (batchable && checkpointEntries.length >= batchLimit) flushCheckpoints();
         },
         verifyStructure: async ({ wordOpenXml }) => {
+          const verifyStarted = clock();
           finishCancellablePhase();
           postWriteXml = wordOpenXml;
           proposedRevision = await sha256(wordOpenXml);
@@ -4480,24 +4494,31 @@
           const uploaded = await uploadSnapshot("verify", wordOpenXml, ref);
           const proof = await call("verify-finish", { ...ref, ...uploaded });
           assertCurrent();
+          timings.structure_verify_ms += elapsed(verifyStarted);
           return proof.verified === true && proof.revision === proposedRevision;
         }
       });
+      // Includes all writer phases and the structure-verify callback (a subset).
+      timings.host_apply_ms = elapsed(applyStarted);
       finishCancellablePhase();
       if (!result || result.applied !== true || result.saved !== false) {
         throw new Error("WPS_HOST_OUTCOME_UNKNOWN");
       }
       liveApplied = true;
       assertTarget();
+      const commitStarted = clock();
       const receipt = await call("finish", {
         ...documentRef, operation_id: operationId, outcome: "applied", save_called: false, verified: true,
         proposed_revision: proposedRevision
       });
+      timings.commit_ms = elapsed(commitStarted);
       if (receipt.state !== "applied") throw new Error("WPS_HOST_OUTCOME_UNKNOWN");
+      const presentationStarted = clock();
       const presentationHwnd = run ? await presentAppliedRibbonFormat(requestContext, () =>
         !hostInvalidated && generation === hostGeneration && globalObject.DocxToolHostRuntime === runtimeOwner &&
         bridgeReady && normalizePath(app.ActiveDocument?.FullName) === normalizePath(sourcePath)
       ) : 0;
+      timings.presentation_ms = elapsed(presentationStarted);
       const { plan: _internalPlan, native_log_batch_limit: _logLimit, ...displayResult } = prepared;
       const appliedCount = Number.isInteger(result.paragraph_count) && result.paragraph_count >= 0
         ? result.paragraph_count : null;
@@ -4523,6 +4544,7 @@
       log("INFO", "format.native.completed", "当前文档原位排版已应用并通过回读，未调用保存", {
         ...contextDetails(requestContext), paragraph_count: appliedCount, save_called: false,
         operation_id_short: operationId.slice(0, 12), total_duration_ms: Date.now() - requestStarted,
+        ...Object.fromEntries(Object.entries(timings).map(([key, value]) => [key, Math.round(value)])),
         ...(Number.isSafeInteger(result.change_count) ? { change_count: result.change_count } : {})
       });
       return presentationHwnd;

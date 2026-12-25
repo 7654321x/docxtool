@@ -59,6 +59,8 @@ SAFE_WPS_LOG_FIELDS = frozenset(
         "write_duration_ms", "refresh_duration_ms", "snapshot_before_ms", "snapshot_after_ms",
         "snapshot_duration_ms", "safety_check_ms", "host_check_performed", "host_check_count", "host_check_ms",
         "snapshot_read_count", "snapshot_mode", "readback_duration_ms",
+        "flat_opc_ms", "engine_ms", "native_plan_ms", "transaction_ms", "capture_rows_ms", "capture_xml_ms",
+        "snapshot_upload_ms", "prepare_ms", "host_apply_ms", "structure_verify_ms", "commit_ms", "presentation_ms",
         "xml_readback_property_count", "native_readback_property_count", "xml_readback_disagreement_count",
         "xml_color_readback_property_count", "xml_underline_readback_property_count", "xml_font_slot_readback_property_count",
         "native_batch_proven_property_count", "native_batch_getter_count", "native_batch_range_count",

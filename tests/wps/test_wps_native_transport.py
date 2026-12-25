@@ -617,6 +617,9 @@ def test_ribbon_prepare_two_position_blank_and_nine_mark_properties(tmp_path, mo
     prepared_time, = [e[-1] for e in events if e[2] == "native.prepare.completed"]
     assert plan_time["paragraph_count"] == 2 and plan_time["request_id"] == prepared_time["request_id"] == "r"
     assert 0 <= plan_time["duration_ms"] <= prepared_time["duration_ms"]
+    assert prepared_time["native_plan_ms"] == plan_time["duration_ms"]
+    for field in ("flat_opc_ms", "engine_ms", "native_plan_ms", "transaction_ms"):
+        assert 0 <= prepared_time[field] <= prepared_time["duration_ms"]
     decisions = [e[-1] for e in events if e[2] == "native.prepare.cleanup"]
     assert all(e["request_id"] == "r" and e["stage"] == "prepare" for e in decisions)
     assert sum(e["paragraph_count"] for e in decisions if e["property_group"] == "paragraph"

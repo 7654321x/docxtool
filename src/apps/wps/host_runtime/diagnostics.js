@@ -10,6 +10,8 @@
     "plugin_storage_available", "poll_interval_ms", "raw_length", "raw_present", "chunk_count", "reason", "previous_request_id", "request_id", "request_key", "response_ok", "review", "review_count",
     "stage", "checkpoint", "document_saved", "recovery_copy_saved", "start_utf16", "end_utf16", "status_bar_visible", "table_paragraph_count", "token_present", "queued_count",
     "characters_count", "first_ordinal", "end_ordinal", "first_boundary_present", "last_boundary_present", "set_range_available",
+    "capture_rows_ms", "capture_xml_ms", "snapshot_upload_ms", "prepare_ms", "host_apply_ms",
+    "structure_verify_ms", "commit_ms", "presentation_ms",
     "total_duration_ms", "type_id", "unresolved", "unresolved_count", "validated_count", "skipped_count", "skipped_blank_count",
     "failed_count", "wait_attempts", "request_status",
     "deleted_count", "document_id_short", "event_sequence", "log_file", "pending_present", "slot_occupied",

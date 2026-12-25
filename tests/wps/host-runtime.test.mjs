@@ -1480,6 +1480,10 @@ test("Ribbon uses document batching and one quiet status instead of paragraph pr
   assert.ok(harness.logs.some(item => item.event === "format.native.batch.enabled" &&
     item.details.write_mode === "document_batch"));
   assert.equal(harness.logs.filter(({ event }) => event === "host.ui_state.status_bar.message").length, 2);
+  const timing = harness.logs.find(item => item.event === "format.native.completed").details;
+  for (const key of ["capture_rows_ms", "capture_xml_ms", "snapshot_upload_ms", "prepare_ms", "host_apply_ms",
+    "structure_verify_ms", "commit_ms", "presentation_ms"]) assert.ok(Number.isInteger(timing[key]) && timing[key] >= 0);
+  assert.ok(timing.structure_verify_ms <= timing.host_apply_ms);
 });
 
 test("Staged Ribbon reports real phase boundaries and safe heading levels without premature completion", async () => {

@@ -92,7 +92,8 @@ def relay_recognition(document, kind, api):
         raise RuntimeError("WPS_RELAY_RESPONSE_INVALID")
 
     try:
-        encoded = json.dumps({"document": encode(document, set())}, ensure_ascii=False,
+        model = {"document": encode(document, set())}
+        encoded = json.dumps(model, ensure_ascii=False,
                              separators=(",", ":"), allow_nan=False).encode("utf-8")
         compressed = base64.b64encode(gzip.compress(encoded)).decode("ascii")
     except (TypeError, ValueError, UnicodeError, RecursionError) as exc:
@@ -107,11 +108,13 @@ def relay_recognition(document, kind, api):
         if exc.status == 429:
             raise RuntimeError("WPS_RELAY_RATE_LIMITED") from exc
         raise
-    try:
-        response_json = json.dumps(result, ensure_ascii=False, sort_keys=True, allow_nan=False)
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise RuntimeError("WPS_RELAY_RESPONSE_INVALID") from exc
-    if response_json != json.dumps(payload, ensure_ascii=False, sort_keys=True, allow_nan=False):
+    # V1 is an exact echo contract. Compare its fixed string-only envelope,
+    # including the complete compressed content, before restoring local objects.
+    # Reconstruct the expected envelope rather than trusting a mutated request.
+    expected = {"schema_version": "wps-recognition-relay-v1", "kind": kind,
+                "result": {"encoding": "gzip-base64", "content": compressed}}
+    if type(result) is not dict or type(result.get("result")) is not dict or result != expected:
         raise RuntimeError("WPS_RELAY_RESPONSE_INVALID")
-    restored = json.loads(gzip.decompress(base64.b64decode(result["result"]["content"])))
-    return decode(restored["document"])
+    # The exact echoed bytes have already been verified; decoding them again
+    # cannot provide any new evidence. Reuse the original serialized model.
+    return decode(model["document"])

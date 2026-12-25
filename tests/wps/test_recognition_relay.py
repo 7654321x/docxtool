@@ -101,6 +101,25 @@ def test_changed_response_is_rejected():
         relay_recognition({"paragraph": "sample"}, "official", Changed())
 
 
+@pytest.mark.parametrize("mutate", [
+    lambda payload: payload.update(extra=True),
+    lambda payload: payload["result"].update(encoding="plain"),
+    lambda payload: payload["result"].update(content="altered"),
+    lambda payload: payload.update(result=None),
+    lambda payload: payload.update(schema_version="unknown"),
+])
+def test_relay_rejects_mutated_echo_even_if_request_is_changed(mutate):
+    class Changed:
+        def relay_recognition(self, payload):
+            mutate(payload)
+            return payload
+
+    model = {"paragraph": "sample"}
+    with pytest.raises(RuntimeError, match="WPS_RELAY_RESPONSE_INVALID"):
+        relay_recognition(model, "official", Changed())
+    assert model == {"paragraph": "sample"}
+
+
 @pytest.mark.parametrize("status,expected", [
     (413, "WPS_RELAY_TOO_LARGE"), (429, "WPS_RELAY_RATE_LIMITED"),
 ])

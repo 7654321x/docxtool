@@ -209,9 +209,12 @@ def _prepare(application, body, request_id):
     })
     with TemporaryDirectory(prefix="wps-native-format-") as workspace:
         source = Path(workspace) / "snapshot.docx"
+        conversion_started = monotonic()
         source.write_bytes(flat_opc_to_docx(data))
+        flat_opc_ms = round((monotonic() - conversion_started) * 1000, 1)
         del data
         try:
+            engine_started = monotonic()
             formatted = format_current_document(
                 str(source), str(Path(workspace) / "formatted.docx"),
                 operation_id=uuid4().hex, log_dir=application.log_dir, format_config=format_config,
@@ -219,6 +222,7 @@ def _prepare(application, body, request_id):
                 recognition_relay=application.transactions.recognition_relay,
                 request_id=request_id, capture_native_provenance=True, strict_source_trial=True,
             )
+            engine_ms = round((monotonic() - engine_started) * 1000, 1)
             preservation = []
             decisions = Counter()
             plan_started = monotonic()
@@ -237,9 +241,10 @@ def _prepare(application, body, request_id):
                 chinese_line_break=(format_config or {}).get("chinese_line_break"),
                 preservation_log=preservation,
             )
+            native_plan_ms = round((monotonic() - plan_started) * 1000, 1)
             log_event("DEBUG", "format", "native.prepare.plan", "已将排版参考稿转换为原位写入计划", {
                 "request_id": request_id, "stage": "prepare", "paragraph_count": len(plan["paragraphs"]),
-                "duration_ms": round((monotonic() - plan_started) * 1000, 1),
+                "duration_ms": native_plan_ms,
             })
             log_cleanup_decisions(decisions, request_id)
             locale_state = next((item["property_action"] for item in preservation
@@ -319,6 +324,7 @@ def _prepare(application, body, request_id):
                 "duration_ms": round((monotonic() - prepare_started) * 1000, 1),
             })
             raise
+        transaction_started = monotonic()
         with application._authorization_lock:
             _validate_host(application, body, request_id, state="starting")
             operation = application.transactions.prepare_native(
@@ -337,9 +343,12 @@ def _prepare(application, body, request_id):
                     outcome="rolled_back", save_called=False, verified=True,
                 )
                 raise
+        transaction_ms = round((monotonic() - transaction_started) * 1000, 1)
     log_event("INFO", "format", "native.prepare.completed", "原位排版计划及事务快照已准备", {
         "request_id": request_id, "stage": "prepare", "operation_id_short": operation.operation_id[:12],
         "duration_ms": round((monotonic() - prepare_started) * 1000, 1),
+        "flat_opc_ms": flat_opc_ms, "engine_ms": engine_ms, "native_plan_ms": native_plan_ms,
+        "transaction_ms": transaction_ms,
         "paragraph_count": formatted.paragraph_count, "table_count": len(plan.get("tables", ())),
     })
     return {
