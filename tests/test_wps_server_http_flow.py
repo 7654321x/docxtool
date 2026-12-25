@@ -8,6 +8,7 @@ from urllib.parse import urlencode
 from docxtool.web import app as server
 from docxtool.wps_server import database
 from docxtool.wps_server.admin import overview
+from docxtool.wps_server.relay_contract import SUMMARY_CAPABILITY, SUMMARY_SCHEMA
 from apps.wps.public_api import WpsPublicApi
 from apps.wps.recognition_relay import relay_recognition
 from apps.paper.service import PaperService
@@ -103,16 +104,17 @@ def test_wps_public_http_flow_keeps_compat_accounts_out_of_device_identity_stats
 
         status, identified = request("/wps-api/v1/device/identify", identify_payload)
         assert status == 200
-        assert identified["data"] == {"machine_code": machine_code, "recorded": True}
+        assert identified["data"] == {"machine_code": machine_code, "recorded": True,
+                                      SUMMARY_CAPABILITY: SUMMARY_SCHEMA}
         assert "user" not in identified["data"]
         assert "session_token" not in identified["data"]
         assert old_user_id not in json.dumps(identified, ensure_ascii=False)
         assert old_device_id not in json.dumps(identified, ensure_ascii=False)
 
-        status, repeat = request(
-            "/wps-api/v1/device/identify", {**identify_payload, "device_name": "New PC"}
-        )
-        assert status == 200 and repeat["data"] == identified["data"]
+        client = WpsPublicApi(f"http://127.0.0.1:{port}")
+        repeat = client.identify_machine({**identify_payload, "device_name": "New PC"})
+        assert repeat == identified["data"]
+        assert client.recognition_relay_schema == SUMMARY_SCHEMA
         status, rejected = request(
             "/wps-api/v1/device/identify", {**identify_payload, "device_secret": "A" * 43}
         )
@@ -122,8 +124,14 @@ def test_wps_public_http_flow_keeps_compat_accounts_out_of_device_identity_stats
                  "result": {"encoding": "gzip-base64", "content": "test-synthetic-relay-body"}}
         status, returned = request("/wps-api/v1/recognition/relay", relay)
         assert status == 200 and returned["data"] == relay
-        client = WpsPublicApi(f"http://127.0.0.1:{port}")
-        assert client.relay_recognition(relay) == relay
+        assert client.relay_recognition(relay) == relay  # legacy client remains supported
+        summary = {"schema_version": SUMMARY_SCHEMA, "kind": "official",
+                   "nonce": "1" * 32, "paragraph_count": 792}
+        assert client.relay_recognition(summary) == summary
+        for invalid_summary in ({**summary, "paragraph_count": True}, {**summary, "nonce": "invalid"},
+                                {**summary, "kind": "invalid"}, {**summary, "text": "unexpected"}):
+            status, rejected = request("/wps-api/v1/recognition/relay", invalid_summary)
+            assert status == 400 and rejected["error"]["code"] == "WPS_RELAY_INVALID"
         source = tmp_path / "synthetic-relay.docx"
         sample = Document()
         sample.add_paragraph("合成联调样本文字")

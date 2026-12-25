@@ -899,12 +899,14 @@ Worker 还会代理管理页面直接使用的后端路径：
 | 方法 | 路径 | 行为 |
 | --- | --- | --- |
 | `GET` | `/wps-api/v1/client/version` | 匿名读取客户端版本及下载地址 |
-| `POST` | `/wps-api/v1/device/identify` | 匿名登记或刷新机器码元数据；只返回 `machine_code` 与 `recorded=true` |
-| `POST` | `/wps-api/v1/recognition/relay` | 中转 WPS 本地识别结果；返回的数据与请求相同 |
+| `POST` | `/wps-api/v1/device/identify` | 匿名登记或刷新机器码元数据；返回 `machine_code`、`recorded=true` 及兼容的公开中转能力 `recognition_relay_schema` |
+| `POST` | `/wps-api/v1/recognition/relay` | WPS 识别中转兼容 V1 与 V2 轻量回执；返回的数据与请求相同 |
 | `POST` | `/wps-api/v1/machine/format-result` | 接收机器模式排版终态元数据，供管理员查看 |
 | `POST` | `/wps-api/v1/machine/format-diagnostic` | 独立接收正式排版失败及结果待确认的白名单摘要 |
 
-中转请求 JSON 字段为 `schema_version`（固定 `wps-recognition-relay-v1`）、`kind`（`official` 或 `paper`）、`result`（`encoding` 为 `gzip-base64`，`content` 为 gzip 压缩 JSON 的 Base64 字符串）。返回标准信封，`data` 与请求对象相同；客户端严格检查后恢复本地模型。正文可能包含在压缩结果中，压缩不是加密；服务器不保存或记录内容。DOCX 文件与原生对象不上传。请求体上限为 8 MiB 与配置上传上限中较小者，限流每 IP 1800 次/600 秒；非法字段返回 `400 WPS_RELAY_INVALID`。连接、限流、响应或完整性失败都阻止此次一键排版并保留原稿，不影响预览和设置。中转不构成认证，也不启用旧账号接口。先部署服务器和网关，再分发新客户端；本次变更不授权部署。
+新服务器在机器登记响应中声明 `recognition_relay_schema="wps-recognition-relay-v2"`。新客户端仅在本次成功登记且机器码匹配、能力明确时采用 V2，字段为 `schema_version`、`kind`（`official` 或 `paper`）、`nonce`（32 位小写十六进制随机值）及 `paragraph_count`（0–1000000 的整数）。服务器严格校验并回显该摘要；客户端必须核对全部字段，不发送正文、识别对象树、文档路径、原生对象或内容哈希。远端失败或回执变化仍阻止此次排版，不自动向旧协议降级。
+
+旧服务器未声明能力时，新客户端保持原 V1 协议；旧客户端仍可向新服务器发送 V1。V1 中转请求 JSON 字段为 `schema_version`（固定 `wps-recognition-relay-v1`）、`kind`（`official` 或 `paper`）、`result`（`encoding` 为 `gzip-base64`，`content` 为 gzip 压缩 JSON 的 Base64 字符串）。返回标准信封，`data` 与请求对象相同；客户端严格检查后恢复本地模型。正文可能包含在压缩结果中，压缩不是加密；服务器不保存或记录内容。DOCX 文件与原生对象不上传。请求体上限为 8 MiB 与配置上传上限中较小者，限流每 IP 1800 次/600 秒；非法字段返回 `400 WPS_RELAY_INVALID`。连接、限流、响应或完整性失败都阻止此次一键排版并保留原稿，不影响预览和设置。中转不构成认证，也不启用旧账号接口。先部署服务器和网关，再分发新客户端；本次变更不授权部署。
 
 排版终态接口仅接受 `request_id`、`machine_code`、`command`（`apply`/`paper_apply`）、`status`（`success`/`failed`）、`finished_at`（Unix 秒）、`duration_ms`、可空 `paragraph_count`、`document_name`（仅文件名）、`app_version`、`error_code`；不接收文档正文、完整路径或识别 JSON。成功返回 `data={"request_id":...,"recorded":true}`；同请求和相同内容重复提交幂等，内容冲突返回 `409 WPS_TASK_CONFLICT`。接口经网关且每 IP 600 秒限 1800 次，机器码只是可伪造标签，记录是客户端自报而非可信认证。客户端先将终态写入本地 SQLite 队列，后台持久化尝试次数、下次重试时间及稳定错误元数据；网络/429/5xx 采用 30 秒起步、上限 30 分钟的指数退避，客户端/协议永久错误采用 15 分钟起步、上限 24 小时的指数退避。队列无重试次数上限、无记录容量上限、无 TTL；只有服务器返回匹配的成功确认后才删除本地记录。终态上报独立于排版事务。本机队列写入失败时，客户端记录后台错误，并按实际排版结果显示提示。暂存失败的终态无法保证自动补报。管理员 `/admin/wps/tasks` 同时展示新记录和标记为历史的旧记录。
 

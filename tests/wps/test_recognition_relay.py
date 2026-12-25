@@ -13,7 +13,8 @@ from apps.paper.service import PaperService
 from tests.wps.support.historical_replacement import prepare_historical_replacement
 from apps.wps.control.document_transaction import DocumentTransactionManager
 from apps.wps.recognition_relay import relay_recognition
-from apps.wps.public_api import PublicApiError
+from apps.wps.public_api import PublicApiError, WpsPublicApi
+from docxtool.wps_server.relay_contract import SUMMARY_CAPABILITY, SUMMARY_SCHEMA
 from docxtool.application.official_document import (
     format_recognized_official_document,
     recognize_official_document,
@@ -49,11 +50,14 @@ def assert_packages_equal(first, second):
         assert all(a.read(name) == b.read(name) for name in a.namelist())
 
 
+@pytest.mark.parametrize("summary", [False, True])
 @pytest.mark.parametrize("kind", ["official", "paper"])
-def test_result_roundtrip_preserves_real_output(tmp_path, kind):
+def test_result_roundtrip_preserves_real_output(tmp_path, kind, summary):
     source = source_document(tmp_path)
     original, relayed = tmp_path / "before.docx", tmp_path / "after.docx"
     api = Echo()
+    if summary:
+        api.recognition_relay_schema = SUMMARY_SCHEMA
     if kind == "official":
         before = recognize_official_document(source)
         format_recognized_official_document(before, original)
@@ -66,9 +70,13 @@ def test_result_roundtrip_preserves_real_output(tmp_path, kind):
         service.format(source, relayed, "science_general",
                        recognition_relay=lambda doc, mode: relay_recognition(doc, mode, api))
     assert api.payload["kind"] == kind
-    content = gzip.decompress(base64.b64decode(api.payload["result"]["content"])).decode("utf-8")
-    assert "示例正文" in content
-    assert json.dumps(str(source), ensure_ascii=False) not in content
+    if summary:
+        assert set(api.payload) == {"schema_version", "kind", "nonce", "paragraph_count"}
+        assert api.payload["schema_version"] == SUMMARY_SCHEMA
+    else:
+        content = gzip.decompress(base64.b64decode(api.payload["result"]["content"])).decode("utf-8")
+        assert "示例正文" in content
+        assert json.dumps(str(source), ensure_ascii=False) not in content
     assert_packages_equal(original, relayed)
 
 
@@ -120,16 +128,92 @@ def test_relay_rejects_mutated_echo_even_if_request_is_changed(mutate):
     assert model == {"paragraph": "sample"}
 
 
+@pytest.mark.parametrize("kind", ["official", "paper"])
+def test_advertised_summary_relay_keeps_original_model_and_text_local(kind):
+    @dataclass
+    class Model:
+        paragraphs: list
+        metadata: dict
+
+    class SummaryEcho(Echo):
+        recognition_relay_schema = SUMMARY_SCHEMA
+
+    contents = ["private paragraph text", "private names"]
+    model = Model(contents, {"filepath": "private/path"})
+    api = SummaryEcho()
+    assert relay_recognition(model, kind, api) is model
+    assert model.paragraphs is contents
+    assert set(api.payload) == {"schema_version", "kind", "nonce", "paragraph_count"}
+    assert api.payload["paragraph_count"] == 2 and api.payload["kind"] == kind
+    assert "private" not in json.dumps(api.payload)
+
+
+@pytest.mark.parametrize("modify", [
+    lambda r: r.update(nonce="0" * 32),
+    lambda r: r.update(paragraph_count=True),
+    lambda r: r.update(kind="paper"),
+    lambda r: r.update(result={"content": "unexpected"}),
+])
+def test_summary_relay_fails_closed_without_v1_fallback(modify):
+    class Changed:
+        recognition_relay_schema = SUMMARY_SCHEMA
+        calls = 0
+
+        def relay_recognition(self, payload):
+            self.calls += 1
+            modify(payload)
+            return payload
+
+    @dataclass
+    class Model:
+        paragraphs: list
+
+    api = Changed()
+    model = Model(["sample"])
+    with pytest.raises(RuntimeError, match="WPS_RELAY_RESPONSE_INVALID"):
+        relay_recognition(model, "official", api)
+    assert api.calls == 1
+    assert model.paragraphs == ["sample"]
+
+
+def test_public_api_requires_explicit_compatible_machine_capability(monkeypatch):
+    api = WpsPublicApi("http://127.0.0.1:9527")
+    payload = {"machine_code": "DCT-1234-ABCD-5678-90EF"}
+    base = {**payload, "recorded": True}
+    calls = []
+    responses = iter([base, {**base, SUMMARY_CAPABILITY: SUMMARY_SCHEMA},
+                      {**base, "machine_code": "mismatch", SUMMARY_CAPABILITY: SUMMARY_SCHEMA}, base])
+    def request(method, path, body):
+        calls.append((method, path, body))
+        return next(responses)
+    monkeypatch.setattr(api, "_request", request)
+    for expected in [None, SUMMARY_SCHEMA, None, None]:
+        api.identify_machine(payload)
+        assert api.recognition_relay_schema == expected
+    assert len(calls) == 4 and all(path == "/device/identify" for _, path, _ in calls)
+
+
+@pytest.mark.parametrize("summary", [False, True])
 @pytest.mark.parametrize("status,expected", [
     (413, "WPS_RELAY_TOO_LARGE"), (429, "WPS_RELAY_RATE_LIMITED"),
 ])
-def test_service_limits_have_actionable_errors(status, expected):
+def test_service_limits_have_actionable_errors(status, expected, summary):
     class Refused:
+        recognition_relay_schema = SUMMARY_SCHEMA if summary else None
+        calls = 0
+
         def relay_recognition(self, _payload):
+            self.calls += 1
             raise PublicApiError("WPS_PUBLIC_RESPONSE_INVALID", "refused", status)
 
+    @dataclass
+    class Model:
+        paragraphs: list
+
+    api = Refused()
     with pytest.raises(RuntimeError, match=expected):
-        relay_recognition({"paragraph": "sample"}, "official", Refused())
+        relay_recognition(Model(["sample"]), "official", api)
+    assert api.calls == 1
 
 
 def test_roundtrip_preserves_shared_containers_and_cycles():

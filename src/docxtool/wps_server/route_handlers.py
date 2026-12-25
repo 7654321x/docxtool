@@ -10,6 +10,7 @@ import uuid
 from .config import WPS_JSON_MAX_BYTES
 from .diagnostic_contract import MAX_BYTES as DIAGNOSTIC_MAX_BYTES, validate_diagnostic
 from .service import WpsServiceError, client_version, identify_machine, record_machine_format
+from .relay_contract import SUMMARY_CAPABILITY, SUMMARY_SCHEMA, valid_relay_summary
 from .validation import WpsValidationError, validate_machine_identify_payload
 
 LOGGER = logging.getLogger("docx_tool.wps")
@@ -82,13 +83,17 @@ def handle_wps_action(
             data = client_version()
         elif action == "recognition_relay":
             payload = read_wps_json_request(handler, max_bytes=8 * 1024 * 1024)
-            if (set(payload) != {"schema_version", "kind", "result"}
-                    or payload["schema_version"] != "wps-recognition-relay-v1"
-                    or payload["kind"] not in ("official", "paper")
-                    or not isinstance(payload["result"], dict)
-                    or set(payload["result"]) != {"encoding", "content"}
-                    or payload["result"]["encoding"] != "gzip-base64"
-                    or not isinstance(payload["result"]["content"], str)):
+            if payload.get("schema_version") == SUMMARY_SCHEMA:
+                valid = valid_relay_summary(payload)
+            else:
+                valid = (set(payload) == {"schema_version", "kind", "result"}
+                         and payload["schema_version"] == "wps-recognition-relay-v1"
+                         and payload["kind"] in ("official", "paper")
+                         and isinstance(payload["result"], dict)
+                         and set(payload["result"]) == {"encoding", "content"}
+                         and payload["result"]["encoding"] == "gzip-base64"
+                         and isinstance(payload["result"]["content"], str))
+            if not valid:
                 raise WpsServiceError("WPS_RELAY_INVALID", "识别结果格式无效", 400)
             data = payload
         elif action == "machine_format_result":
@@ -133,6 +138,9 @@ def handle_wps_action(
                 payload, connect_func=connect_func,
                 sql_lock=sql_lock, now_func=now_func,
             )
+            # Public capability only. Legacy clients continue to send V1, and
+            # no old account or authorization metadata is introduced.
+            data[SUMMARY_CAPABILITY] = SUMMARY_SCHEMA
         else:
             raise WpsServiceError(
                 "WPS_ACCOUNT_MODE_RETIRED",

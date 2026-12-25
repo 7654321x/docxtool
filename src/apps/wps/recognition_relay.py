@@ -7,13 +7,41 @@ from enum import Enum
 import gzip
 import json
 import math
+from uuid import uuid4
+
+from docxtool.wps_server.relay_contract import SUMMARY_SCHEMA, valid_relay_summary
 
 from .public_api import PublicApiError
+
+
+def _relay_payload(api, payload):
+    try:
+        return api.relay_recognition(payload)
+    except PublicApiError as exc:
+        if exc.status == 413:
+            raise RuntimeError("WPS_RELAY_TOO_LARGE") from exc
+        if exc.status == 429:
+            raise RuntimeError("WPS_RELAY_RATE_LIMITED") from exc
+        raise
 
 
 def relay_recognition(document, kind, api):
     if api is None:
         raise RuntimeError("WPS_PUBLIC_SERVER_UNAVAILABLE")
+    if getattr(api, "recognition_relay_schema", None) == SUMMARY_SCHEMA:
+        paragraphs = getattr(document, "paragraphs", None)
+        if type(paragraphs) is not list or not 0 <= len(paragraphs) <= 1000000:
+            raise RuntimeError("WPS_RELAY_SERIALIZATION_FAILED")
+        expected = {"schema_version": SUMMARY_SCHEMA, "kind": kind, "nonce": uuid4().hex,
+                    "paragraph_count": len(paragraphs)}
+        if not valid_relay_summary(expected):
+            raise RuntimeError("WPS_RELAY_SERIALIZATION_FAILED")
+        result = _relay_payload(api, dict(expected))
+        if not valid_relay_summary(result) or result != expected:
+            raise RuntimeError("WPS_RELAY_RESPONSE_INVALID")
+        # The current server only validates and echoes the request. Keep the
+        # recognized model local once a compatible server confirms the nonce.
+        return document
     objects = []
     seen = {}
 
@@ -100,14 +128,7 @@ def relay_recognition(document, kind, api):
         raise RuntimeError("WPS_RELAY_SERIALIZATION_FAILED") from exc
     payload = {"schema_version": "wps-recognition-relay-v1", "kind": kind,
                "result": {"encoding": "gzip-base64", "content": compressed}}
-    try:
-        result = api.relay_recognition(payload)
-    except PublicApiError as exc:
-        if exc.status == 413:
-            raise RuntimeError("WPS_RELAY_TOO_LARGE") from exc
-        if exc.status == 429:
-            raise RuntimeError("WPS_RELAY_RATE_LIMITED") from exc
-        raise
+    result = _relay_payload(api, payload)
     # V1 is an exact echo contract. Compare its fixed string-only envelope,
     # including the complete compressed content, before restoring local objects.
     # Reconstruct the expected envelope rather than trusting a mutated request.

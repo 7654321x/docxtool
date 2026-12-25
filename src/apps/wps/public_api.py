@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 from urllib.request import Request, urlopen
 
 from docxtool.version import package_version
+from docxtool.wps_server.relay_contract import SUMMARY_CAPABILITY, SUMMARY_SCHEMA
 
 API_PREFIX = "/wps-api/v1"
 API_VERSION = "wps-api-v1"
@@ -113,6 +114,7 @@ class WpsPublicApi:
             else configured_public_api_base_url()
         )
         self.timeout = timeout
+        self.recognition_relay_schema = None
 
     def _request(self, method: str, path: str, payload=None) -> dict:
         operation = _OPERATION_NAMES.get(path, "其他公用服务请求")
@@ -223,7 +225,12 @@ class WpsPublicApi:
 
     def identify_machine(self, payload: dict) -> dict:
         """Register public machine metadata: no account/session credentials."""
-        return self._request("POST", "/device/identify", payload)
+        self.recognition_relay_schema = None
+        data = self._request("POST", "/device/identify", payload)
+        if (data.get("recorded") is True and data.get("machine_code") == payload.get("machine_code")
+                and data.get(SUMMARY_CAPABILITY) == SUMMARY_SCHEMA):
+            self.recognition_relay_schema = SUMMARY_SCHEMA
+        return data
 
     def relay_recognition(self, payload: dict) -> dict:
         """Relay recognition data through the configured public service."""
