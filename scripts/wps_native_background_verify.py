@@ -752,7 +752,7 @@ def equivalent_undo_packages(expected, actual):
     return undo_evidence(expected, actual)["word_parts_match"]
 
 
-def undo_font_registration_only(expected, actual, allowed_names):
+def undo_font_registration_only(expected, actual, allowed_names, *, added_count=None):
     """Developer-only semantic evidence; never changes recovery transactions."""
     from docx import Document
     from docx.opc.constants import CONTENT_TYPE as CT, RELATIONSHIP_TYPE as RT
@@ -793,6 +793,10 @@ def undo_font_registration_only(expected, actual, allowed_names):
                        for node in record)):
             return False
     new_fonts = {record.get(qn("w:name")).casefold() for record in list(new)[len(old):]}
+    if added_count is not None and (
+            len(new) - len(old) != added_count or len(new_fonts) != added_count
+            or new_fonts.intersection(record.get(qn("w:name"), "").casefold() for record in old)):
+        return False
     with ZipFile(BytesIO(expected)) as archive:
         for part in package_names - {name}:
             if not (part.startswith("word/") and part.endswith(".xml")):
@@ -815,13 +819,97 @@ def undo_row_margin_and_font_registration_only(expected, actual, allowed_fonts):
                 or len(names) != len(before.namelist()) or len(names) != len(after.namelist())
                 or not _document_diff_is_redundant_row_margin(before.read(main), after.read(main))):
             return False
-        # Replace only the independently proven body in a private comparison package.
-        # The existing font proof rejects any third part, unplanned/referenced font or unknown metadata.
-        isolated = BytesIO()
-        with ZipFile(isolated, "w") as projected:
-            for item in after.infolist():
-                projected.writestr(item.filename, (before if item.filename == main else after).read(item.filename))
-    return undo_font_registration_only(expected, isolated.getvalue(), allowed_fonts)
+        return _undo_font_registration_after_body_proof(expected, before, after, allowed_fonts)
+
+
+def _undo_font_registration_after_body_proof(expected, before, after, allowed_fonts, *, added_count=None):
+    # Replace only the independently proven body in a private comparison package.
+    # The existing font proof rejects any third part, unplanned/referenced font or unknown metadata.
+    isolated = BytesIO()
+    with ZipFile(isolated, "w") as projected:
+        for item in after.infolist():
+            projected.writestr(item.filename, (before if item.filename == "word/document.xml" else after).read(item.filename))
+    return undo_font_registration_only(expected, isolated.getvalue(), allowed_fonts, added_count=added_count)
+
+
+def _undo_inline_picture(archive, body):
+    """One embedded inline image, its location, and its exact relationship-resolved markup."""
+    from copy import deepcopy
+    from docx.oxml.ns import qn
+    from lxml import etree
+
+    shapes = [*body.iter(qn("wp:inline")), *body.iter(qn("wp:anchor"))]
+    if len(shapes) != 1 or shapes[0].tag != qn("wp:inline"):
+        return None
+    inline = shapes[0]
+    parents = list(inline.iterancestors(qn("w:p")))
+    if len(parents) != 1 or parents[0].getparent().tag != qn("w:body") or not parents[0].get(qn("w14:paraId")):
+        return None
+    location = (parents[0].get(qn("w14:paraId")), body.getroottree().getelementpath(inline))
+    copy = deepcopy(inline)
+    blips = list(copy.iter(qn("a:blip")))
+    if len(blips) != 1 or not blips[0].get(qn("r:embed")) or blips[0].get(qn("r:link")) is not None:
+        return None
+    rels = etree.fromstring(archive.read("word/_rels/document.xml.rels"),
+                            etree.XMLParser(resolve_entities=False, no_network=True))
+    matches = [rel for rel in rels if rel.get("Id") == blips[0].get(qn("r:embed"))]
+    if len(matches) != 1:
+        return None
+    rel = matches[0]
+    target = rel.get("Target", "")
+    if (rel.get("Type") != "http://schemas.openxmlformats.org/officeDocument/2006/relationships/image"
+            or rel.get("TargetMode", "Internal") != "Internal" or not target.startswith("media/")
+            or any(piece in ("", ".", "..") for piece in target.split("/"))
+            or "word/" + target not in archive.namelist()):
+        return None
+    blips[0].set(qn("r:embed"), target)
+    # Only the application may renumber rIds; the target, media and all other
+    # relationship and inline properties must survive. Undo is raw-exact below.
+    font_rels = [item for item in rels if item.get("Type") ==
+                 "http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable"]
+    if (len(font_rels) != 1 or font_rels[0].get("Target") != "fontTable.xml"
+            or font_rels[0].get("TargetMode", "Internal") != "Internal"
+            or "word/_rels/fontTable.xml.rels" in archive.namelist()):
+        return None
+    rel_attrs = tuple(tuple(sorted((k, v) for k, v in item.attrib.items() if k != "Id"))
+                      for item in (rel, font_rels[0]))
+    return location, rel_attrs, archive.read("word/" + target), etree.tostring(copy, method="c14n", exclusive=True)
+
+
+def undo_picture_extent_and_font_registration_only(expected, applied, actual, allowed_fonts):
+    """Developer-only evidence for the measured two-attribute picture/registration residue."""
+    from docx.oxml.ns import qn
+    from lxml import etree
+
+    main, fonts = "word/document.xml", "word/fontTable.xml"
+    with ZipFile(BytesIO(expected)) as before, ZipFile(BytesIO(applied)) as written, ZipFile(BytesIO(actual)) as after:
+        if (any(not {main, fonts} <= set(archive.namelist()) for archive in (before, written, after))
+                or len(written.namelist()) != len(set(written.namelist()))
+                or written.read(fonts) != after.read(fonts)):
+            return False
+        left, live, right = (archive.read(main) for archive in (before, written, after))
+        roots = [etree.fromstring(data, etree.XMLParser(resolve_entities=False, no_network=True, strip_cdata=False))
+                 for data in (left, live, right)]
+        # No hidden XML normalization: these are the exact WPS Flat OPC-derived bytes.
+        if any(etree.tostring(root, encoding="UTF-8") != data for root, data in zip(roots, (left, live, right))):
+            return False
+        old, formatted, restored = roots
+        original_picture = _undo_inline_picture(before, old)
+        if original_picture is None or original_picture != _undo_inline_picture(written, formatted):
+            return False
+        effects = [root.findall(".//" + qn("wp:inline") + "/" + qn("wp:effectExtent"))
+                   for root in (old, restored)]
+        if any(len(items) != 1 for items in effects):
+            return False
+        a, b = effects[0][0], effects[1][0]
+        if (dict(a.attrib) != {"l": "0", "t": "0", "r": "12700", "b": "12700"}
+                or dict(b.attrib) != {"l": "0", "t": "0", "r": "0", "b": "0"}):
+            return False
+        b.set("r", "12700")
+        b.set("b", "12700")
+        if etree.tostring(restored, encoding="UTF-8") != left:
+            return False
+        return _undo_font_registration_after_body_proof(expected, before, after, allowed_fonts, added_count=2)
 
 
 _DRAWING_GRID_NUMBERS = ("GridDistanceHorizontal", "GridDistanceVertical", "GridOriginHorizontal",
@@ -1023,7 +1111,7 @@ def _derived_origin_only(states, changes, original, *, wps_build=None):
     return True
 
 
-def audit_undo(result, original, restored, allowed_fonts, *, grid_planned, corpus):
+def audit_undo(result, original, restored, allowed_fonts, *, grid_planned, corpus, applied_package=None):
     """Evaluate all independent observations before deciding whether to retain the copy."""
     evidence = result["undo_evidence"] = undo_evidence(original, restored)
     states = result.get("grid_states", {})
@@ -1046,6 +1134,13 @@ def audit_undo(result, original, restored, allowed_fonts, *, grid_planned, corpu
           and evidence["changed_parts"] == ["word/document.xml", "word/fontTable.xml"]
           and undo_row_margin_and_font_registration_only(original, restored, allowed_fonts)):
         method = "redundant_row_margin_and_planned_font_registration"
+    elif (outside_ok and allowed_fonts and applied_package is not None and result.get("window_hidden_and_bound") is True
+          and result.get("structure_verified") is True and result.get("live_artifact_phase") == "after_apply_before_undo"
+          and result.get("live_artifact_sha256") == sha256(applied_package).hexdigest()
+          and evidence["other_changed_part_count"] == 0
+          and evidence["changed_parts"] == ["word/document.xml", "word/fontTable.xml"]
+          and undo_picture_extent_and_font_registration_only(original, applied_package, restored, allowed_fonts)):
+        method = "verified_picture_effect_extent_and_planned_font_registration"
     elif (grid_planned and valid_drawing_grid_snapshot(before)
           and all(before["GridSpaceBetween" + axis + "Lines"] == 1 for axis in ("Horizontal", "Vertical"))
           and _display_defaults_only(original, restored, allowed_fonts)):
@@ -1074,7 +1169,10 @@ def audit_undo(result, original, restored, allowed_fonts, *, grid_planned, corpu
         result.update(status="PASS_WITH_WARNING", accepted_warning="margin_derived_grid_origin")
         return True
     record_verified_undo(result)
-    result["strict_undo_status"] = "PASS" if flag_ok else "PARTIAL"
+    result["strict_undo_status"] = (
+        "NOT_EXACT" if flag_ok and method == "verified_picture_effect_extent_and_planned_font_registration"
+        else "PASS" if flag_ok else "PARTIAL"
+    )
     if corpus and not flag_ok:
         if result.get("undo_saved_flag_before_write") is not True or result.get("undo_saved_flag_after_undo") is not False:
             return False
@@ -1492,7 +1590,8 @@ def run(input_path, selected, page_box_trial, pdf, *, strict_source_trial=False,
                     accepted = audit_undo(result, snapshot.read_bytes(), restored,
                                           native_planned_font_names(plan) if formal_route else set(),
                                           grid_planned=grid_planned(),
-                                          corpus=corpus_scope is not None or bool(grid_factor or paragraph_delta_mode))
+                                          corpus=corpus_scope is not None or bool(grid_factor or paragraph_delta_mode),
+                                          applied_package=live_package if formal_route else None)
                     durations["undo_and_checks"] = elapsed(ticking)
                     session.check_target()
                     if not accepted:

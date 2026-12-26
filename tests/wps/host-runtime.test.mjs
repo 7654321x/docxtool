@@ -1367,6 +1367,20 @@ test("Host keeps metadata and cleanup failures as separate comment events", asyn
 });
 
 
+test("Host harness refuses the retired replacement prepare route", async () => {
+  const h = makeHostHarness();
+  const response = await h.context.fetch("http://127.0.0.1:9527/v1/format/prepare", {
+    method: "POST",
+    body: JSON.stringify({ source_path: h.document.FullName }),
+  });
+  assert.equal(response.ok, false);
+  assert.equal(response.status, 400);
+  assert.deepEqual(await response.json(), {
+    ok: false, error_code: "WPS_FORMAT_REPLACEMENT_RETIRED",
+  });
+});
+
+
 function makeNativeOnlyHarness(options = {}) {
   let ref;
   const harness = makeHostHarness({
@@ -1395,6 +1409,162 @@ function makeNativeOnlyHarness(options = {}) {
   };
   return harness;
 }
+
+for (const mode of ["application", "command", "old_build", "unknown_build", "selected_plan", "old_server", "old_writer", "acceptance", "bad_receipt"]) test(`Ribbon application receipt negotiation: ${mode}`, async () => {
+  const actual="<snapshot>after</snapshot>", digest=createHash("sha256").update(actual).digest("hex");
+  const negotiated=["application","command","old_build","unknown_build","selected_plan","bad_receipt"].includes(mode);
+  const direct=mode==="command"||mode==="bad_receipt";
+  let sourceRef;
+  const h=makeNativeOnlyHarness({nativeInPlaceTest:mode==="acceptance",routeOverride:async ({path,body})=>{
+    if (!path.startsWith("/v1/format/native/")) return null;
+    const reply=data=>({payload:{ok:true,data}}), action=path.split("/").at(-1);
+    if(action==="snapshot-start") { sourceRef=body; return reply({snapshot_id:"source",received_chunks:1}); }
+    if(action==="prepare") {
+      assert.equal(body.format_verification,negotiated||mode==="old_server"?"not_run":undefined);
+      return reply({operation_id:"operation",plan:{...sourceRef,scope_mode:mode==="selected_plan"?"selected":"whole"},
+        ...(negotiated?{format_verification:"not_run"}:{})});
+    }
+    if(action==="verify-start") { assert.equal(body.proposed_revision,digest); return reply({snapshot_id:"actual",received_chunks:1}); }
+    if(action==="verify-finish") { assert.equal(body.packet_literal_rows,undefined); return reply({verified:true,revision:digest}); }
+    if(action==="finish"&&body.outcome==="applied") {
+      if(negotiated) {
+        assert.ok(!Object.hasOwn(body,"verified")); assert.equal(body.transaction_integrity_verified,true);
+        assert.equal(body.format_verification,"not_run"); assert.equal(body.proposed_revision,digest);
+        return reply({state:"applied",...(mode!=="bad_receipt"?{format_verification:"not_run",transaction_integrity_verified:true}:{})});
+      }
+      assert.equal(body.verified,true); assert.ok(!Object.hasOwn(body,"format_verification"));
+      return reply({state:"applied"});
+    }
+    if(action==="finish"&&body.outcome==="recovery_required")return reply({state:"recovery_required"});
+    assert.fail(action);
+  }});
+  const writer=h.context.DocxToolNativeFormatter;
+  if(mode!=="old_writer") writer.supportsApplicationOnlyReceipt=true;
+  if(mode!=="application") writer.supportsCommandWrite=true;
+  if(mode==="unknown_build") Object.defineProperty(h.context.Application,"Build",{get(){throw Error("unavailable");}});
+  else h.context.Application.Build=mode==="old_build"?"12.1.0.29690":"12.1.0.30321";
+  writer.apply=async ({formatVerification,verifyStructure,commandWrite,onCheckpoint})=>{
+    assert.equal(formatVerification,negotiated?"not_run":undefined);
+    assert.equal(commandWrite,direct?true:undefined);
+    if(direct) onCheckpoint({checkpoint:"command_plan_compiled",paragraph_count:1,planned_property_count:5,
+      command_font_count:2,command_paragraph_count:1,command_binding_count:1,retained_original_validation_obligations_count:1});
+    if(negotiated) { h.document.WordOpenXML=actual; assert.equal(await verifyStructure({wordOpenXml:actual}),true); }
+    return {applied:true,saved:false,paragraph_count:1,...(negotiated?{format_verification:"not_run",transaction_integrity_verified:true}:{})};
+  };
+  h.runtime.start();await h.waitForBridgeReady();
+  const req={...requestContext("apply","application-"+mode),source:"ribbon"};
+  if(mode==="bad_receipt") { await assert.rejects(h.runtime.runCommand("apply",req)); assert.equal(h.runtime.getStateSnapshot().active_request.request_status,"UNKNOWN"); }
+  else {
+    await h.runtime.runCommand("apply",req);
+    const state=h.runtime.getStateSnapshot();
+    assert.equal(state.active_request.request_status,"PASS");
+    assert.equal(state.format_result.format_verification,negotiated?"not_run":undefined);
+    assert.equal(state.message.includes("格式未逐项回读"),negotiated);
+    if(direct) {
+      const checkpoint=h.logs.find(item=>item.event==="format.native.checkpoint"&&item.details.checkpoint==="command_plan_compiled");
+      assert.equal(checkpoint.details.command_font_count,2);
+      assert.equal(checkpoint.details.retained_original_validation_obligations_count,1);
+    }
+  }
+});
+
+test("Ribbon authenticates exact command rollback evidence without pretending full native readback",async()=>{
+  const modes=["exact","verified_grid","snapshot_false","saved_false","saved_unknown","unstable_saved","retained_false",
+    "retained_unknown","retained_standard_false","grid_false","grid_unknown","grid_contradictory","undo_zero","undo_twice",
+    "undo_false","setter_failed","ownership_lost","save_called","record_uncertain","unknown_error","unknown_flag_missing",
+    "not_rolled_back","not_attempted","grid_failure_property",
+    "missing_receipt","wrong_request","cloned_binding","old_writer","old_server","old_build","strict_acceptance",
+    "legacy_full","legacy_full_on_command_fallback","fake_all_native","receipt_flag_false","wrong_method","count_unknown"];
+  for(const mode of modes){
+    const direct=!["old_server","old_build","strict_acceptance","legacy_full"].includes(mode);
+    const newWriter=mode!=="old_writer";
+    const legacy=mode==="legacy_full"||mode==="legacy_full_on_command_fallback";
+    const accepted=mode==="exact"||mode==="verified_grid"||legacy;
+    let ref;
+    const h=makeNativeOnlyHarness({nativeInPlaceTest:mode==="strict_acceptance",routeOverride:async({path,body})=>{
+      if(!path.startsWith("/v1/format/native/"))return null;
+      const reply=data=>({payload:{ok:true,data}}),action=path.split("/").at(-1);
+      if(action==="snapshot-start"){ref=body;return reply({snapshot_id:"source",received_chunks:1});}
+      if(action==="prepare")return reply({operation_id:"bound-operation",plan:{...ref,scope_mode:"whole"},
+        ...(body.format_verification==="not_run"&&mode!=="old_server"?{format_verification:"not_run"}:{})});
+      if(action==="finish"){
+        assert.equal(body.operation_id,"bound-operation");
+        assert.equal(body.document_identity,ref.document_identity);assert.equal(body.document_revision,ref.document_revision);
+        assert.equal(body.host_generation,ref.host_generation);assert.equal(body.save_called,false);
+        assert.equal(body.outcome,accepted?"rolled_back":"recovery_required");
+        assert.equal(body.verified,accepted);
+        assert.equal(body.retry_snapshot,false);
+        assert.equal(body.format_verification,undefined);
+        assert.equal(body.transaction_integrity_verified,undefined);
+        assert.equal(body.commandRollbackBinding,undefined);
+        return reply({state:body.outcome});
+      }
+      assert.fail(action);
+    }});
+    const w=h.context.DocxToolNativeFormatter;
+    w.supportsApplicationOnlyReceipt=mode!=="legacy_full";w.supportsCommandWrite=mode!=="legacy_full";
+    if(newWriter)w.supportsCommandRollbackReceipt=true;
+    h.context.Application.Build=mode==="old_build"?"12.1.0.29690":"12.1.0.30321";
+    w.apply=async({commandWrite,commandRollbackBinding,onCheckpoint})=>{
+      assert.equal(commandWrite,direct?true:undefined,mode);
+      assert.equal(Boolean(commandRollbackBinding),direct&&newWriter,mode);
+      if(commandRollbackBinding){
+        assert.ok(Object.isFrozen(commandRollbackBinding));assert.equal(commandRollbackBinding.operation_id,"bound-operation");
+        assert.equal(commandRollbackBinding.request_id,"rb-"+mode);assert.equal(commandRollbackBinding.document_revision,ref.document_revision);
+      }
+      onCheckpoint({checkpoint:"write_started"});
+      const e=Object.assign(new Error("WPS_NATIVE_READBACK_MISMATCH"),{rolledBack:true,recoveryRequired:false,unknown:false});
+      const evidence={write_attempted:true,save_called:false,ownership_lost:false,rollback_attempted:true,
+        rollback_snapshot_matches:true,rollback_setter_failed:false,rollback_saved_matches:true,rollback_saved_state_stable:true,
+        rollback_command_fields_verification:"snapshot_only",rollback_snapshot_only_property_count:7,
+        rollback_property_readback_matches:null,rollback_standard_property_readback_matches:null,
+        rollback_retained_property_readback_matches:true,rollback_retained_standard_property_readback_matches:true,
+        rollback_grid_verification:"not_applicable",rollback_undo_count:1,rollback_single_undo_confirmed:true,
+        rollback_snapshot_receipt_verified:true};
+      if(legacy){
+        e.nativeEvidence={write_attempted:true,rollback_snapshot_matches:true,rollback_setter_failed:false,rollback_property_readback_matches:true};
+        throw e;
+      }
+      const supersede={
+        snapshot_false:{rollback_snapshot_matches:false},saved_false:{rollback_saved_matches:false},saved_unknown:{rollback_saved_matches:undefined},
+        unstable_saved:{rollback_saved_state_stable:false},retained_false:{rollback_retained_property_readback_matches:false},
+        retained_unknown:{rollback_retained_property_readback_matches:null},retained_standard_false:{rollback_retained_standard_property_readback_matches:false},
+        grid_false:{rollback_grid_verification:"verified",rollback_drawing_grid_readback_matches:false,rollback_text_grid_readback_matches:true},
+        grid_unknown:{rollback_grid_verification:"verified",rollback_text_grid_readback_matches:true},
+        grid_contradictory:{rollback_drawing_grid_readback_matches:false},
+        grid_failure_property:{rollback_drawing_grid_failed_property:"GridOriginHorizontal"},
+        verified_grid:{rollback_grid_verification:"verified",rollback_drawing_grid_readback_matches:true,rollback_text_grid_readback_matches:true},
+        undo_zero:{rollback_undo_count:0},undo_twice:{rollback_undo_count:2},undo_false:{rollback_single_undo_confirmed:false},
+        setter_failed:{rollback_setter_failed:true},ownership_lost:{ownership_lost:true},save_called:{save_called:true},
+        not_attempted:{write_attempted:false},
+        fake_all_native:{rollback_property_readback_matches:true},receipt_flag_false:{rollback_snapshot_receipt_verified:false},
+        wrong_method:{rollback_command_fields_verification:"unsupported"},count_unknown:{rollback_snapshot_only_property_count:null}};
+      Object.assign(evidence,supersede[mode]||{});
+      if(mode==="record_uncertain")e.recoveryRequired=true;
+      if(mode==="unknown_error")e.unknown=true;
+      if(mode==="unknown_flag_missing")delete e.unknown;
+      if(mode==="not_rolled_back")e.rolledBack=false;
+      if(mode!=="missing_receipt"&&commandRollbackBinding)e.commandRollbackReceipt=mode==="wrong_request"?
+        Object.freeze({...commandRollbackBinding,request_id:"another-request"}):mode==="cloned_binding"?
+          Object.freeze({...commandRollbackBinding}):commandRollbackBinding;
+      e.nativeEvidence=evidence;throw e;
+    };
+    h.runtime.start();await h.waitForBridgeReady();
+    await assert.rejects(h.runtime.runCommand("apply",{...requestContext("apply","rb-"+mode),source:"ribbon"}),
+      accepted?/WPS_NATIVE_READBACK_MISMATCH/:/WPS_TRANSACTION_RECOVERY_REQUIRED/,mode);
+    const finishes=h.apiCalls.filter(c=>c.path.endsWith("/native/finish"));
+    assert.equal(finishes.length,1,mode);
+    assert.equal(finishes[0].headers["X-DocxTool-Request-Id"],"rb-"+mode);
+    assert.equal(h.runtime.getStateSnapshot().active_request.request_status,accepted?"FAIL":"UNKNOWN",mode);
+    if(mode==="exact"){
+      const event=h.logs.find(x=>x.event==="format.native.failed"&&x.details?.rollback_snapshot_receipt_verified);
+      assert.ok(event);assert.equal(event.details.rollback_command_fields_verification,"snapshot_only");
+      assert.notEqual(event.details.rollback_property_readback_matches,true);
+      assert.equal(event.details.rollback_undo_count,1);
+      assert.equal(event.details.rollback_snapshot_receipt_accepted,true);
+    }
+  }
+});
 
 test("Host negotiates direct cleanup with the selected writer and records its actual reset counts", async () => {
   for (const version of [43, 44, 45, 46, 47, 48, 49, 50]) {
@@ -2281,6 +2451,43 @@ test("native capture uses only optional positive COM ParaID, never a paragraph o
   const ids = Array.from(prepare.body.host_snapshot.paragraphs, (row) => row.native_para_id);
   assert.deepEqual(ids, [0x12abc, undefined, undefined, undefined, undefined]);
 });
+
+for (const [mode, documentCount, count, expected] of [
+  ["plain", 0, 0, false],
+  ["table", 1, 1, true],
+  ["no collection, no tables", 0, null, false],
+  ["count unavailable, no tables", 0, undefined, false],
+  ["no collection, document has tables", 1, null, "WPS_HOST_TABLE_MEMBERSHIP_UNSUPPORTED"],
+  ["count unavailable, document has tables", 1, undefined, "WPS_HOST_TABLE_MEMBERSHIP_UNSUPPORTED"],
+  ["count getter fails", 1, "throw", "WPS_HOST_TABLE_MEMBERSHIP_READ_FAILED"],
+]) test(`native capture reads table membership once: ${mode}`, async () => {
+  const h = makeNativeOnlyHarness();
+  h.document.Tables = { Count: documentCount };
+  let collectionReads = 0, countReads = 0;
+  const tables = count === null ? undefined : {
+    get Count() {
+      countReads++;
+      if (count === "throw") throw new Error("table Count unavailable");
+      return count;
+    },
+  };
+  Object.defineProperty(h.document.Paragraphs.Item(1).Range, "Tables", {
+    get() { collectionReads++; return tables; },
+  });
+  h.runtime.start();
+  const format = h.runtime.runCommand("apply", requestContext("apply", "table-membership"));
+  if (typeof expected === "string") {
+    await assert.rejects(format, new RegExp(expected));
+    assert.equal(h.apiCalls.some(call => call.path.startsWith("/v1/format/native/")), false);
+  } else {
+    await format;
+    const prepare = h.apiCalls.find(call => call.path === "/v1/format/native/prepare");
+    assert.equal(prepare.body.host_snapshot.paragraphs[0].is_in_table, expected);
+  }
+  assert.equal(collectionReads, 1);
+  assert.equal(countReads, count === null ? 0 : 1);
+});
+
 
 test("whole long capture uses proven physical rows only and falls back without weakening native capture", async () => {
   const specs=Array.from({length:100},(_,i)=>({text:"A",start:i*2,end:i*2+2}));

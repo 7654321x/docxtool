@@ -298,16 +298,26 @@ def validate_rows(rows, authority, stage):
         require(previous == row.length and changed)
 
 
-def style_matches(root, para, row):
+def _paragraph_styles(root):
+    """Index this packet snapshot only; retain duplicates to reject ambiguity."""
     styles = part_xml(root, "/word/styles.xml", "styles", required=False)
-    if styles is None:
-        return False
+    by_id, defaults = {}, []
+    if styles is not None:
+        for style in styles.findall(w("style")):
+            if style.get(w("type")) != "paragraph":
+                continue
+            by_id.setdefault(style.get(w("styleId")), []).append(style)
+            if style.get(w("default")) in ("1", "true", "on"):
+                defaults.append(style)
+    return by_id, defaults
+
+
+def style_matches(root, para, row, *, styles=None):
+    by_id, defaults = styles if styles is not None else _paragraph_styles(root)
     pp = one(para, "pPr")
     ref = one(pp, "pStyle")
     style_id = ref.get(w("val")) if ref is not None else None
-    candidates = [style for style in styles.findall(w("style")) if style.get(w("type")) == "paragraph"
-                  and (style.get(w("styleId")) == style_id if style_id is not None
-                       else style.get(w("default")) in ("1", "true", "on"))]
+    candidates = by_id.get(style_id, ()) if style_id is not None else defaults
     if len(candidates) != 1:
         return False
     name = one(candidates[0], "name")
@@ -510,13 +520,14 @@ def compile_packets(snapshot_xml, template_xml, rows, authority, stage):
         template, marker = template_packet(template_xml, source_body, rows)
     except PacketUnsupported:
         template = marker = None
+    styles = _paragraph_styles(source_root) if template is not None and rows else None
     byte_count = 0
     for spec in rows:
         index = spec["source_index"]
         row = authority[index]
         result = {"index": index, "host_paragraph_index": row.host_paragraph_index, "para_id": row.para_id}
         try:
-            supported(template is not None and style_matches(source_root, paragraphs[index], row))
+            supported(template is not None and style_matches(source_root, paragraphs[index], row, styles=styles))
             fragment = compile_row(template, marker, paragraphs[index], spec)
             byte_count += len(fragment.encode("utf-8"))
             require(byte_count <= MAX_PACKET_BYTES)

@@ -347,6 +347,52 @@ def test_archive_failure_preserves_backup_and_durable_receipt_for_restart(tmp_pa
     assert one.snapshot_path.read_bytes() == b"original"
 
 
+@pytest.mark.parametrize("mode", ["clean", "restart", "strict_default", "test_copy", "legacy_save", "contradictory", "missing_integrity"])
+def test_application_receipt_only_settles_negotiated_live_document(tmp_path, monkeypatch, mode):
+    source, snapshot = tmp_path / "draft.docx", tmp_path / "snapshot.docx"
+    if mode == "test_copy":
+        folder = tmp_path / "local_recycle/test-runs/wps-native-background/run-abcd1234"
+        folder.mkdir(parents=True)
+        (folder / "result.json").touch()
+        source = folder / "candidate.docx"
+    source.write_bytes(b"disk")
+    snapshot.write_bytes(b"unsaved")
+    m = DocumentTransactionManager(tmp_path / "logs")
+    op = m.prepare_native(source, request_id=REQ, generation=1, revision=REV, snapshot_path=snapshot,
+                          live_only=mode != "legacy_save", allow_application_only=mode != "strict_default")
+    assert op.application_only_allowed is (mode not in {"strict_default", "test_copy", "legacy_save"})
+    receipt = dict(outcome="applied", save_called=False, format_verification="not_run",
+                   transaction_integrity_verified=mode != "missing_integrity", verified=mode == "contradictory")
+    if mode in {"clean", "restart"}:
+        if mode == "restart":
+            with monkeypatch.context() as patch:
+                def lost_cleanup(*args):
+                    raise PermissionError("restart before cleanup")
+                patch.setattr(m, "_settle_native_receipt", lost_cleanup)
+                with pytest.raises(DocumentTransactionError, match=RECOVERY):
+                    m.finish_native(op.operation_id, request_id=REQ, **receipt)
+            persisted = json.loads(op.live_journal.read_bytes())
+            assert persisted["state"] == "applied"
+            assert persisted["host_receipt"] == {"format_verification": "not_run", "transaction_integrity_verified": True,
+                                                  "save_called": False}
+            assert op.snapshot_path.exists()
+            source.write_bytes(b"later user save")
+            restarted = DocumentTransactionManager(m.log_dir, new_session=True)
+            assert not restarted.recovery_error
+            assert source.read_bytes() == b"later user save"
+        else:
+            assert m.finish_native(op.operation_id, request_id=REQ, **receipt) == "applied"
+            assert op.journal_payload()["host_receipt"] == {"format_verification": "not_run", "transaction_integrity_verified": True,
+                                                            "save_called": False}
+            assert source.read_bytes() == b"disk"
+        assert not op.snapshot_path.exists() and not op.live_journal.exists()
+    else:
+        with pytest.raises(DocumentTransactionError, match=RECOVERY):
+            m.finish_native(op.operation_id, request_id=REQ, **receipt)
+        assert source.read_bytes() == b"disk" and op.snapshot_path.exists()
+        assert op.state == "recovery_required"
+
+
 @pytest.mark.parametrize("legacy", [True, False])
 def test_old_acceptance_copy_is_archived_without_blocking_new_work(tmp_path, legacy):
     root = tmp_path / "local_recycle"
@@ -416,3 +462,25 @@ def test_failed_test_isolation_does_not_overwrite_another_guard(tmp_path):
     restarted = DocumentTransactionManager(m.log_dir)
     assert restarted.recovery_error == RECOVERY
     assert target.read_bytes() == b"existing" and m.journal_path.exists() and op.snapshot_path.exists()
+
+
+@pytest.mark.parametrize("mode", ["verified_rollback", "unverified_rollback", "wrong_request"])
+def test_application_only_transaction_keeps_existing_strict_rollback_contract(tmp_path, mode):
+    source, snapshot = tmp_path / "source.docx", tmp_path / "snapshot.docx"
+    source.write_bytes(b"original disk")
+    snapshot.write_bytes(b"original live")
+    manager = DocumentTransactionManager(tmp_path / "logs")
+    op = manager.prepare_native(source, request_id=REQ, generation=1, revision=REV,
+                                snapshot_path=snapshot, live_only=True, allow_application_only=True)
+    assert op.application_only_allowed
+    if mode == "verified_rollback":
+        assert manager.finish_native(op.operation_id, request_id=REQ, outcome="rolled_back",
+                                     save_called=False, verified=True) == "rolled_back"
+        assert op.journal_payload()["host_receipt"] == {"verified": True, "save_called": False}
+    else:
+        with pytest.raises(DocumentTransactionError):
+            manager.finish_native(op.operation_id, request_id="wrong-request" if mode == "wrong_request" else REQ,
+                                  outcome="rolled_back", save_called=False, verified=mode == "wrong_request")
+        assert op.snapshot_path.exists()
+        assert op.state == ("prepared" if mode == "wrong_request" else "recovery_required")
+    assert source.read_bytes() == b"original disk"

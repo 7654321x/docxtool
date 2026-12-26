@@ -13,7 +13,7 @@ from .document_transaction import DocumentTransactionError
 from .logging_adapter import NATIVE_LOG_BATCH_LIMIT, log_event
 from .native_transport import (
     NATIVE_ROUTE_PREFIX, NativeSnapshot, _SHA256, _snapshot_ref, _validate_host, _verified_document_ref,
-    discard_native_snapshot, register_native_snapshot, snapshot_request,
+    discard_native_snapshot, native_format_test_enabled, register_native_snapshot, snapshot_request,
 )
 
 
@@ -40,6 +40,8 @@ def dispatch_native_format(application, path, body, request_id):
         if action in {"verify-start", "verify-chunk", "verify-finish"}:
             return _verify_page_boxes(application, pending, body, request_id, generation, operation_id, action, expected)
         if action == "start-commit":
+            if pending.get("native_application_only") is True:
+                raise DocumentTransactionError("WPS_TRANSACTION_INVALID_STATE")
             source_path, identity, revision = _verified_document_ref(body)
             if needs_structure and (
                 not pending.get("native_verified_revision") or
@@ -66,7 +68,15 @@ def dispatch_native_format(application, path, body, request_id):
             retry = body.get("retry_snapshot") is True
             if retry and (outcome != "rolled_back" or pending.get("native_retry_source")):
                 raise DocumentTransactionError("WPS_TRANSACTION_INVALID_STATE")
-            if outcome == "applied" and needs_structure and (
+            application_only = outcome == "applied" and pending.get("native_application_only") is True
+            if application_only:
+                if (body.get("format_verification") != "not_run"
+                        or body.get("transaction_integrity_verified") is not True
+                        or "verified" in body):
+                    raise DocumentTransactionError("WPS_TRANSACTION_INVALID_STATE")
+            elif "format_verification" in body or "transaction_integrity_verified" in body:
+                raise DocumentTransactionError("WPS_TRANSACTION_INVALID_STATE")
+            if outcome == "applied" and (needs_structure or application_only) and (
                 not pending.get("native_verified_revision") or
                 pending["native_verified_revision"] != body.get("proposed_revision")
             ):
@@ -77,13 +87,18 @@ def dispatch_native_format(application, path, body, request_id):
             state = application.transactions.finish_native(
                 operation_id, request_id=request_id, outcome=body.get("outcome"),
                 save_called=body.get("save_called"), verified=body.get("verified") is True,
+                **({"format_verification": "not_run", "transaction_integrity_verified": True}
+                   if application_only else {}),
             )
             if state == "applied" and pending.get("source") == "ribbon":
                 pending["native_applied"] = True
+                if application_only:
+                    pending["format_verification"] = "not_run"
             pending.pop("preflight_watch", None)
             pending.pop("preflight_sequence", None)
             if retry and state == "rolled_back":
                 for key in ("operation_id", "native_structure_expectation", "native_verified_revision", "native_packet_authority",
+                             "native_application_only",
                             "native_packet_compiled_rows", "native_packet_compiled_changes"):
                     pending.pop(key, None)
                 pending.update(state="authorized", native_retry_source=(operation.source_path, operation.document_identity))
@@ -91,8 +106,11 @@ def dispatch_native_format(application, path, body, request_id):
                       "native.finish", "原位事务处理结束", {
                           "request_id": request_id, "operation_id_short": operation_id[:12],
                           "stage": "finalize", "result": body.get("outcome"),
+                          **({"format_verification": "not_run", "transaction_integrity_verified": True}
+                             if application_only else {}),
                       })
-            return {"state": state}
+            return {"state": state, **({"format_verification": "not_run", "transaction_integrity_verified": True}
+                                       if application_only and state == "applied" else {})}
     raise DocumentTransactionError("WPS_CONTROL_ROUTE_NOT_FOUND")
 
 
@@ -374,16 +392,23 @@ def _prepare(application, body, request_id):
         transaction_started = monotonic()
         with application._authorization_lock:
             _validate_host(application, body, request_id, state="starting")
+            application_only_requested = (body.get("format_verification") == "not_run"
+                                          and application._authorized_requests[request_id].get("source") == "ribbon"
+                                          and structure_expectation.requires_structure
+                                          and not native_format_test_enabled())
             operation = application.transactions.prepare_native(
                 snapshot.source_path, request_id=request_id, generation=snapshot.generation,
                 revision=snapshot.revision, snapshot_path=source, document_identity=snapshot.identity,
                 expected_source_sha256=snapshot.source_sha256,
                 live_only=application._authorized_requests[request_id].get("source") == "ribbon",
+                **({"allow_application_only": True} if application_only_requested else {}),
             )
             try:
                 application._bind_apply_operation(request_id, operation.operation_id)
                 application._authorized_requests[request_id]["native_in_place"] = True
                 application._authorized_requests[request_id]["native_structure_expectation"] = structure_expectation
+                if getattr(operation, "application_only_allowed", False):
+                    application._authorized_requests[request_id]["native_application_only"] = True
                 if packet_authority:
                     application._authorized_requests[request_id]["native_packet_authority"] = packet_authority
             except Exception:
@@ -402,6 +427,7 @@ def _prepare(application, body, request_id):
     })
     return {
         "operation_id": operation.operation_id, "state": operation.state, "plan": plan,
+        **({"format_verification": "not_run"} if getattr(operation, "application_only_allowed", False) else {}),
         **({"font_packets": True, "font_packet_rows": sorted(packet_authority)} if packet_authority else {}),
         "native_log_batch_limit": NATIVE_LOG_BATCH_LIMIT,
         "planned_paragraph_count": len(plan["paragraphs"]),

@@ -747,3 +747,24 @@ def test_effective_font_partial_mismatch_and_literal_disagreement_remain_native(
     for check in request[0]["checks"]:
         check["start"] = 1
     assert _font_slot_proofs(source, authority, request) == FONT_SLOT_VALUES
+
+
+@pytest.mark.parametrize("duplicate", ["id", "default"])
+def test_indexed_style_match_preserves_explicit_and_default_ambiguity(duplicate):
+    source = package(para(style="Normal" if duplicate == "id" else None))
+    extra = (
+        "<w:style w:type='paragraph' w:styleId='Normal'><w:name w:val='Normal'/></w:style>"
+        if duplicate == "id" else
+        "<w:style w:type='paragraph' w:styleId='Other' w:default='1'><w:name w:val='Normal'/></w:style>"
+    )
+    root = packets.parse(source.replace("</w:styles>", extra + "</w:styles>"))
+    bound = packets.body(root).find(packets.w("p"))
+    row = SimpleNamespace(style_id="Normal", style_name="Normal")
+    if duplicate == "default":
+        props = bound.find(packets.w("pPr"))
+        if props is not None:
+            ref = props.find(packets.w("pStyle"))
+            if ref is not None:
+                props.remove(ref)
+    assert not packets.style_matches(root, bound, row, styles=packets._paragraph_styles(root))
+    assert not packets.style_matches(root, bound, row)

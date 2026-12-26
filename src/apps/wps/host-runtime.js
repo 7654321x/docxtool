@@ -1057,8 +1057,10 @@
       }
       let isInTable = false;
       try {
-        if (range.Tables && typeof range.Tables.Count !== "undefined") {
-          isInTable = Number(range.Tables.Count || 0) > 0;
+        const tables = range.Tables;
+        const tableCount = tables ? tables.Count : undefined;
+        if (typeof tableCount !== "undefined") {
+          isInTable = Number(tableCount || 0) > 0;
         } else if (documentHasTables) {
           log("ERROR", "host_snapshot.table_membership.unsupported", "WPS 段落表格归属不可用", {
             ...contextDetails(requestContext), host_paragraph_index: index,
@@ -3853,11 +3855,7 @@
         sourcePath,
         targetPath: sourcePath,
         sourceFormat,
-        upgraded: false,
-        pendingUpgrade: false,
-        operationId: "",
-        bridgeDocument: null,
-        bridgePath: ""
+        upgraded: false
       };
     }
 
@@ -3994,11 +3992,7 @@
         sourcePath: targetPath,
         targetPath,
         sourceFormat,
-        upgraded: true,
-        pendingUpgrade: false,
-        operationId: "",
-        bridgeDocument: null,
-        bridgePath: ""
+        upgraded: true
       };
     } catch (error) {
       const errorCode = stableErrorCode(error, "WPS_DOCUMENT_UPGRADE_FAILED");
@@ -4250,6 +4244,7 @@
       if (run && run.accepting) { run.accepting = false; invalidateRibbon(); }
     }
     let liveApplied = false;
+    let commandRollbackBinding = null;
     let writeStarted = false;
     let nativeStage = "preflight";
     let progressStatusAvailable = true;
@@ -4461,9 +4456,14 @@
       nativeStage = "prepare";
       checkCancellation();
       const prepareStarted = clock();
+      // A normal Ribbon action can finish with the live-application receipt.
+      // Old writers/services and all explicit acceptance runs keep strict readback.
+      const applicationOnlyRequested = Boolean(run && !config.nativeInPlaceTest && !snapshotTrial &&
+        formatter.supportsApplicationOnlyReceipt === true);
       const prepared = await call("prepare", {
         ...upload, host_snapshot: hostSnapshot,
         normal_language_source_saved: sourceSavedAtCapture && document.Saved === true,
+        ...(applicationOnlyRequested ? { format_verification: "not_run" } : {}),
         ...(formatter.supportsDirectCleanup === true ? { direct_cleanup: true } : {}),
         ...(formatter.supportsCleanupWithLayout === true ? { cleanup_with_layout: true } : {}),
         ...(formatter.supportsTemplateCleanup === true ? { template_cleanup: true } : {}),
@@ -4474,6 +4474,16 @@
       timings.prepare_ms = elapsed(prepareStarted);
       operationId = prepared.operation_id;
       checkCancellation(); // Finish the returned plan as rolled_back if the user cancelled during prepare.
+      const applicationOnly = applicationOnlyRequested && prepared.format_verification === "not_run";
+      if (!applicationOnly && prepared.format_verification === "not_run") throw new Error("WPS_HOST_OUTCOME_UNKNOWN");
+      // Only a positively negotiated application receipt and the actual
+      // measured build can select direct target commands. The writer also
+      // verifies this eligibility against the bound native document.
+      let commandWrite = false;
+      if (applicationOnly && !scope && !snapshotTrial && prepared.plan?.scope_mode === "whole" &&
+          formatter.supportsCommandWrite === true) {
+        try { commandWrite = app?.Build === "12.1.0.30321"; } catch (_) { /* Original writer. */ }
+      }
       const batchLimit = prepared.native_log_batch_limit;
       const checkpointContext = { request_id: requestId(requestContext), operation_id_short: operationId.slice(0, 12) };
       rememberFormatParagraphCount(requestContext, prepared);
@@ -4482,6 +4492,13 @@
           prepared.plan.document_revision !== documentRef.document_revision ||
           prepared.plan.host_generation !== generation) {
         throw new Error("WPS_NATIVE_DOCUMENT_IDENTITY_INVALID");
+      }
+      if (commandWrite && formatter.supportsCommandRollbackReceipt === true) {
+        // Same JS invocation, not a transported/untrusted receipt. A previous
+        // command cannot reuse this frozen, request-scoped binding object.
+        commandRollbackBinding = Object.freeze({ operation_id: operationId, request_id: requestId(requestContext),
+          document_identity: prepared.plan.document_identity, document_revision: prepared.plan.document_revision,
+          host_generation: prepared.plan.host_generation });
       }
       log("INFO", "format.native.apply.start", "开始核验并应用 WPS 原生格式属性", {
         ...contextDetails(requestContext), operation_id_short: operationId.slice(0, 12),
@@ -4493,6 +4510,9 @@
         document, plan: prepared.plan, hashText: sha256, assertCurrent, snapshotTrial, saveToDisk: false,
         boundSnapshotXml: initialXml,
         documentBatch: true, refreshParagraphs: false,
+        ...(applicationOnly ? { formatVerification: "not_run" } : {}),
+        ...(commandWrite ? { commandWrite: true } : {}),
+        ...(commandRollbackBinding ? { commandRollbackBinding } : {}),
         animation: run ? { isCancelled: () => run.cancelled } : undefined,
         snapshotAccess: run && formatter.supportsEditGuard ? { editGuard, readSnapshot } : undefined,
         packetAuthorizedRows: prepared.font_packets===true && Array.isArray(prepared.font_packet_rows)?prepared.font_packet_rows:undefined,
@@ -4534,13 +4554,14 @@
             preflight_progress: "正在分批核对原格式，尚未写入",
             original_font_proof: "源格式 XML 与原生回读覆盖",
             original_readback_reused: "写入前原值证明复用范围",
+            command_plan_compiled: "普通正文及标题已编译目标格式直写计划，保留必要原值验证",
             native_format_readback_started: "开始原生格式回读",
             native_stage_planned: "已建立分阶段原位排版计划，尚未写入",
             native_stage_started: "开始执行原位排版阶段",
             native_packet_summary: "WPS 正文和标题批量写入统计",
             native_packet_fallback: "WPS 批量写入条件未满足，采用原生逐项格式",
             native_stage_completed: "已核对本阶段实际处理批次与写入量",
-            preflight_passed: "活动文档、范围和原格式属性均已核验，尚未写入",
+            preflight_passed: "活动文档范围、目标计划和必要源格式已核验，尚未写入",
             write_started: "开始在当前文档写入原生格式",
             direct_format_cleanup: details.state === "interrupted" ? "旧格式清理中断，进入排版失败处理" :
               details.state === "skipped" ? "本次未重置旧格式，按计划逐项覆盖" : "已按核验范围清理旧格式",
@@ -4558,9 +4579,14 @@
             title_blank_deleted: "已删除正文短标题相邻纯空段并重新绑定文字范围",
             attachment_mark_readback: "附件正文标记首行缩进回读通过",
             live_readback_passed: "当前文档格式回读通过，未调用保存",
+            live_application_passed: "当前文档已安全应用排版（格式未逐项回读），未调用保存",
             rollback_started: "开始撤销当前原位排版写入",
-            rollback_passed: details.rollback_saved_matches === false
-              ? "原快照和格式已恢复，WPS 保存标记仍有差异" : "已核验恢复原快照、格式属性和保存状态",
+            rollback_passed: details.rollback_command_fields_verification === "snapshot_only"
+              ? (details.rollback_saved_matches === false
+                ? "原快照和保留属性已核验恢复；直写属性以快照证明，保存标记有差异"
+                : "原快照、保留属性和保存状态已核验恢复；直写属性以快照证明")
+              : details.rollback_saved_matches === false
+                ? "原快照和格式已恢复，WPS 保存标记仍有差异" : "已核验恢复原快照、格式属性和保存状态",
             rollback_unconfirmed: "未能核验撤销结果；请核对快照、保存状态和属性回读",
           };
           const message = details.checkpoint === "native_stage_completed" && details.change_count === 0
@@ -4609,14 +4635,19 @@
         throw new Error("WPS_HOST_OUTCOME_UNKNOWN");
       }
       liveApplied = true;
+      if (applicationOnly ? result.format_verification !== "not_run" || result.transaction_integrity_verified !== true || !proposedRevision
+                          : result.format_verification === "not_run") throw new Error("WPS_HOST_OUTCOME_UNKNOWN");
       assertTarget();
       const commitStarted = clock();
       const receipt = await call("finish", {
-        ...documentRef, operation_id: operationId, outcome: "applied", save_called: false, verified: true,
+        ...documentRef, operation_id: operationId, outcome: "applied", save_called: false,
+        ...(applicationOnly ? { format_verification: "not_run", transaction_integrity_verified: true } : { verified: true }),
         proposed_revision: proposedRevision
       });
       timings.commit_ms = elapsed(commitStarted);
-      if (receipt.state !== "applied") throw new Error("WPS_HOST_OUTCOME_UNKNOWN");
+      if (receipt.state !== "applied" || (applicationOnly &&
+          (receipt.format_verification !== "not_run" || receipt.transaction_integrity_verified !== true)))
+        throw new Error("WPS_HOST_OUTCOME_UNKNOWN");
       const presentationStarted = clock();
       const presentationHwnd = run ? await presentAppliedRibbonFormat(requestContext, () =>
         !hostInvalidated && generation === hostGeneration && globalObject.DocxToolHostRuntime === runtimeOwner &&
@@ -4633,6 +4664,7 @@
         _internalPlan.preserve_section_layout === true || prepared.preserved_page_geometry === true;
       const messages = [partial ? "部分排版完成" : "排版完成"];
       if (appliedCount !== null) messages[0] += `（${appliedCount} 个段落）`;
+      if (applicationOnly) messages.push("格式未逐项回读");
       if (languageUnconfirmed) messages.push("东亚排版语言来源未能确认，已保留原值");
       if (preservedCount > 0) messages.push(`保留 ${preservedCount} 个无法安全转换的自动编号段落`);
       if (inlineCount > 0) messages.push(`保留 ${inlineCount} 个含换行或特殊标记的段落`);
@@ -4643,12 +4675,16 @@
       writeState({
         status: "PASS", stage: "completed", message: messages.join("。") + "。",
         error_code: "", operation_id: "", format_result: { ...displayResult, applied_paragraph_count: appliedCount,
-          completion: partial ? "partial" : "complete" }, document_identity: documentRef.document_identity
+          completion: partial ? "partial" : "complete",
+          ...(applicationOnly ? { format_verification: "not_run", transaction_integrity_verified: true } : {})
+        }, document_identity: documentRef.document_identity
       });
       let observedWpsBuild = "";
       try { observedWpsBuild = String(app?.Build || ""); } catch (_) { /* Optional diagnostic. */ }
-      log("INFO", "format.native.completed", "当前文档原位排版已应用并通过回读，未调用保存", {
+      log("INFO", "format.native.completed", applicationOnly ? "当前文档原位排版已应用（格式未逐项回读），未调用保存"
+        : "当前文档原位排版已应用并通过回读，未调用保存", {
         ...contextDetails(requestContext), paragraph_count: appliedCount, save_called: false,
+        ...(applicationOnly ? { format_verification: "not_run", transaction_integrity_verified: true } : {}),
         writer_version: String(formatter.version || ""), wps_build: observedWpsBuild,
         host_generation: generation, source: requestContext?.source || "",
         snapshot_mode: editGuard ? "events" : "xml", write_mode: "document_batch",
@@ -4660,12 +4696,31 @@
     } catch (error) {
       flushCheckpoints();
       const evidence = error?.nativeEvidence;
+      const snapshotOnly = evidence?.rollback_command_fields_verification !== undefined ||
+        evidence?.rollback_snapshot_only_property_count !== undefined || evidence?.rollback_snapshot_receipt_verified !== undefined;
+      const strictGrid = ((evidence?.rollback_grid_verification === "verified" &&
+          evidence.rollback_drawing_grid_readback_matches === true && evidence.rollback_text_grid_readback_matches === true) ||
+        (evidence?.rollback_grid_verification === "not_applicable" &&
+          evidence.rollback_drawing_grid_readback_matches === undefined && evidence.rollback_text_grid_readback_matches === undefined)) &&
+        evidence.rollback_drawing_grid_failed_property === undefined && evidence.rollback_text_grid_failed_property === undefined;
+      // "verified" on a rolled_back finish is transaction recovery evidence,
+      // not a claim that target-only fields were individually read in native OM.
+      const commandRollbackVerified = Boolean(commandRollbackBinding &&
+        error?.commandRollbackReceipt === commandRollbackBinding && error.recoveryRequired === false && error.unknown === false &&
+        evidence?.rollback_snapshot_receipt_verified === true && evidence.rollback_attempted === true &&
+        evidence.write_attempted === true && evidence.save_called === false && evidence.ownership_lost === false &&
+        evidence.rollback_command_fields_verification === "snapshot_only" &&
+        Number.isSafeInteger(evidence.rollback_snapshot_only_property_count) && evidence.rollback_snapshot_only_property_count > 0 &&
+        evidence.rollback_property_readback_matches === null && evidence.rollback_standard_property_readback_matches === null &&
+        evidence.rollback_retained_property_readback_matches === true && evidence.rollback_retained_standard_property_readback_matches === true &&
+        evidence.rollback_undo_count === 1 && evidence.rollback_single_undo_confirmed === true &&
+        evidence.rollback_saved_matches === true && evidence.rollback_saved_state_stable === true && strictGrid);
       const rollbackVerified = error?.rolledBack === true && evidence?.rollback_snapshot_matches === true &&
-        evidence.rollback_property_readback_matches === true && evidence.rollback_setter_failed === false;
+        evidence.rollback_setter_failed === false && (snapshotOnly ? commandRollbackVerified : evidence.rollback_property_readback_matches === true);
       const mutationPossible = writeStarted || evidence?.write_attempted === true ||
         error?.message === "WPS_HOST_OUTCOME_UNKNOWN";
       let unknown = liveApplied || Boolean(error?.recoveryRequired || error?.unknown) ||
-        (mutationPossible && !rollbackVerified && evidence?.write_attempted !== false);
+        (snapshotOnly && !rollbackVerified) || (mutationPossible && !rollbackVerified && evidence?.write_attempted !== false);
       const primaryCode = stableErrorCode(error, "WPS_FORMAT_FAILED");
       const writerSnapshotDrift = primaryCode === "WPS_NATIVE_DOCUMENT_CHANGED" &&
         error?.phase === "preflight" && error?.nativeEvidence?.write_attempted === false &&
@@ -4712,7 +4767,8 @@
         : "原位排版未确认完成", {
         ...contextDetails(requestContext), error_code: code, cause_event: primaryCode, stage: nativeStage,
         host_phase: error?.phase, operation_id_short: operationId.slice(0, 12),
-        ...error?.nativeEvidence
+        ...error?.nativeEvidence,
+        ...(snapshotOnly ? { rollback_snapshot_receipt_accepted: rollbackVerified && !unknown } : {})
       });
       const failure = formatFailure(code, unknown ? "commit" : "preflight", error,
         unknown ? "recovery_required" : operationId ? "rolled_back" : "no_transaction", documentContext.sourceFormat);
@@ -4961,16 +5017,14 @@
           if (name === "apply" || name === "paper_apply") throw formatFailure(errorCode, "preflight", error);
           throw new Error(errorCode);
         }
-        if (!documentContext.pendingUpgrade) {
-          const documentIdentity = await reconcileDocumentContext(requestContext, name !== "apply");
-          if (["preview", "inspect_letterhead", "add_letterhead"].includes(name)) {
-            if (requestContext.ribbon_document_path_hash && requestContext.ribbon_document_path_hash !== documentIdentity) {
-              throw new Error("WPS_RIBBON_DOCUMENT_CHANGED");
-            }
-            documentContext.identity = documentIdentity;
+        const documentIdentity = await reconcileDocumentContext(requestContext, name !== "apply");
+        if (["preview", "inspect_letterhead", "add_letterhead"].includes(name)) {
+          if (requestContext.ribbon_document_path_hash && requestContext.ribbon_document_path_hash !== documentIdentity) {
+            throw new Error("WPS_RIBBON_DOCUMENT_CHANGED");
           }
-          writeState({ document_identity: documentIdentity });
+          documentContext.identity = documentIdentity;
         }
+        writeState({ document_identity: documentIdentity });
       }
       let repaintWindow = 0;
       if (name === "panel_ready") await runPanelReady(requestContext);

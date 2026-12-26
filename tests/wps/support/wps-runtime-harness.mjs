@@ -647,13 +647,9 @@ function makeHostHarness({
     } else if (path === "/v1/format/profiles/active") {
       data = { active_profile: { format_config: { styles: [], page: { line_spacing_pt: 28 } } } };
     } else if (path === "/v1/format/prepare") {
-      data = {
-        operation_id: "operation-test",
-        paragraph_count: 1,
-        heading_count: 0,
-        compatibility_warnings: [],
-        log_file: "document.log",
-      };
+      return { ok: false, status: 400, json: async () => ({
+        ok: false, error_code: "WPS_FORMAT_REPLACEMENT_RETIRED",
+      }) };
     } else if (path === "/v1/letterhead/inspect") {
       data = {
         status: "none",

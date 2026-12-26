@@ -1772,3 +1772,129 @@ def test_undo_row_materialization_and_font_registry_need_independent_proofs(vari
         assert row["undo_verification_method"] == "planned_font_registration_only"
     elif variant == "margins_only":
         assert row["undo_verification_method"] == "redundant_row_margin_only"
+
+
+@pytest.mark.parametrize("case", [
+    "exact", "wrong_effect", "changed_left", "changed_extent", "changed_anchor", "changed_text",
+    "changed_style", "changed_para_id", "changed_media", "changed_relation", "other_package_part",
+    "applied_picture_changed", "applied_para_id_changed", "applied_media_changed", "applied_relation_changed",
+    "unplanned_font", "one_font", "replaced_font", "referenced_font", "embedded_font",
+    "missing_application", "wrong_application_digest", "wrong_application_phase", "unverified_structure",
+    "unbound_window", "failed_undo", "disk_changed",
+])
+def test_undo_picture_and_two_font_registrations_requires_exact_three_capture_proof(case):
+    from base64 import b64decode
+    from hashlib import sha256
+    from docx import Document
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from lxml import etree
+
+    main, fonts, rels, media = ("word/document.xml", "word/fontTable.xml",
+                               "word/_rels/document.xml.rels", "word/media/image1.png")
+    doc = Document()
+    paragraph = doc.add_paragraph("unmodified content")
+    paragraph._p.set(qn("w14:paraId"), "11223344")
+    paragraph.add_run().add_picture(BytesIO(b64decode(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4z8DwHwAFgAI/ScLbtAAAAABJRU5ErkJggg=="
+    )))
+    inline = paragraph._p.xpath(".//wp:inline")[0]
+    effect = OxmlElement("wp:effectExtent")
+    for key, value in {"l": "0", "t": "0", "r": "12700", "b": "12700"}.items():
+        effect.set(key, value)
+    inline.insert(1, effect)
+    if case == "referenced_font":
+        paragraph.runs[0].font.name = "TrialFamilyA"
+    packed = BytesIO()
+    doc.save(packed)
+
+    def package(data, changes, *, extra=None):
+        target = BytesIO()
+        with ZipFile(BytesIO(data)) as old, ZipFile(target, "w") as new:
+            for item in old.infolist():
+                blob = old.read(item.filename)
+                new.writestr(item, changes.get(item.filename, lambda b: b)(blob))
+            for part, blob in (extra or {}).items():
+                new.writestr(part, blob)
+        return target.getvalue()
+
+    def transform(data, edit=lambda root: None):
+        root = etree.fromstring(data)
+        edit(root)
+        return etree.tostring(root, encoding="UTF-8")
+
+    def extent(root):
+        return next(root.iter(qn("wp:effectExtent")))
+
+    def zero_effect(root):
+        extent(root).set("r", "0")
+        extent(root).set("b", "0")
+
+    def changed_after(root):
+        zero_effect(root)
+        if case == "wrong_effect":
+            extent(root).set("r", "1000")
+        elif case == "changed_left":
+            extent(root).set("l", "1")
+        elif case == "changed_extent":
+            next(root.iter(qn("wp:extent"))).set("cx", "1")
+        elif case == "changed_anchor":
+            next(root.iter(qn("wp:inline"))).tag = qn("wp:anchor")
+        elif case == "changed_text":
+            next(root.iter(qn("w:t"))).text = "different content"
+        elif case == "changed_style":
+            p = next(root.iter(qn("w:p")))
+            p.insert(0, OxmlElement("w:pPr"))
+        elif case == "changed_para_id":
+            next(root.iter(qn("w:p"))).set(qn("w14:paraId"), "11223345")
+
+    def changed_applied(root):
+        if case == "applied_picture_changed":
+            next(root.iter(qn("wp:extent"))).set("cx", "1")
+        elif case == "applied_para_id_changed":
+            next(root.iter(qn("w:p"))).set(qn("w14:paraId"), "11223345")
+
+    def append_fonts(data):
+        names = ("TrialFamilyA",) if case == "one_font" else ("TrialFamilyA", "TrialFamilyB")
+        records = b"".join(f'<w:font w:name="{name}"><w:charset w:val="86"/></w:font>'.encode() for name in names)
+        if case == "embedded_font":
+            records = records.replace(b"charset", b"embedRegular")
+        elif case == "replaced_font":
+            data = data.replace(b"Symbol", b"AlteredExisting")
+        return data.replace(b"</w:fonts>", records + b"</w:fonts>")
+
+    source = package(packed.getvalue(), {main: transform})
+    edits = {main: lambda b: transform(b, changed_after), fonts: append_fonts}
+    writes = {main: lambda b: transform(b, changed_applied), fonts: append_fonts}
+    if case == "changed_media":
+        edits[media] = lambda b: b + b"x"
+    elif case == "applied_media_changed":
+        writes[media] = lambda b: b + b"x"
+    elif case in {"changed_relation", "applied_relation_changed"}:
+        (edits if case == "changed_relation" else writes)[rels] = (
+            lambda b: b.replace(b"media/image1.png", b"media/image2.png")
+        )
+    elif case == "other_package_part":
+        edits["docProps/core.xml"] = lambda b: b + b" "
+    restored, applied = package(source, edits), package(source, writes)
+    allowed = {"TrialFamilyA"} if case == "unplanned_font" else {"TrialFamilyA", "TrialFamilyB"}
+    row = {
+        "status": "PASS", "undo_call_succeeded": case != "failed_undo",
+        "undo_disk_copy_unchanged": case != "disk_changed", "undo_saved_flag_matches": True,
+        "window_hidden_and_bound": case != "unbound_window",
+        "structure_verified": case != "unverified_structure",
+        "live_artifact_phase": "before_apply" if case == "wrong_application_phase" else "after_apply_before_undo",
+        "live_artifact_sha256": "different" if case == "wrong_application_digest" else sha256(applied).hexdigest(),
+    }
+    accepted = runner.audit_undo(
+        row, source, restored, allowed, grid_planned=False, corpus=True,
+        applied_package=None if case == "missing_application" else applied,
+    )
+    assert accepted is (case == "exact")
+    assert row["undo_evidence"]["word_parts_match"] is False
+    if accepted:
+        assert row["status"] == "PASS" and row["strict_undo_status"] == "NOT_EXACT"
+        assert row["undo_verification_method"] == "verified_picture_effect_extent_and_planned_font_registration"
+        assert row["single_undo_restored"] is True and "accepted_warning" not in row
+    else:
+        assert row["single_undo_restored"] is False

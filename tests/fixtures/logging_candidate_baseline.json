@@ -4178,9 +4178,9 @@
       "candidate": [
         "apps/wps/control/transactions/native.py",
         "propagated_without_local_log",
-        "except DocumentTransactionError as exc: operation.state = prior self._native_recovery_required(operation, \"receipt_write\") raise DocumentTransactionError(_RECOVERY) from exc"
+        "except DocumentTransactionError as exc: operation.state = prior operation.format_verification = None self._native_recovery_required(operation, \"receipt_write\") raise DocumentTransactionError(_RECOVERY) from exc"
       ],
-      "reason": "统一原位恢复标记处理同时保留现场并记录恢复原因。"
+      "reason": "事务收尾持久化失败恢复先前状态与未验收标志，调用 _native_recovery_required 记录真实失败并保留恢复材料，异常链继续上抛，不重复记录。"
     },
     {
       "candidate": [
@@ -5602,9 +5602,9 @@
       "candidate": [
         "apps/wps/host-runtime.js",
         "catch",
-        "try { observedWpsBuild = String(app?.Build || \"\"); } catch (_) { /* Optional diagnostic. */ } log(\"INFO\", \"format.native.completed\", \"当前文档原位排版已应用并通过回读，未调用保存\", {"
+        "try { observedWpsBuild = String(app?.Build || \"\"); } catch (_) { /* Optional diagnostic. */ } log(\"INFO\", \"format.native.completed\", applicationOnly ? \"当前文档原位排版已应用（格式未逐项回读），未调用保存\""
       ],
-      "reason": "成功收尾的可选WPS Build诊断字段不可读时保留空字符串，不假称版本；正式写入和终验先已通过，仍记录format.native.completed的实际阶段与耗时。"
+      "reason": "可选WPS Build诊断失败不影响已确定的事务结果；实际应用收尾按严格验收或格式未逐项回读分别记录，不把快应用冒充严格验收。"
     },
     {
       "candidate": [
@@ -5682,7 +5682,7 @@
       "candidate": [
         "apps/wps/host_runtime/native_formatter.js",
         "catch",
-        "try{const ctx=nativeBody(currentXml,true);let literal;const options=()=>literal??=measuredLiteralFontOptions(doc);const direct=boundNativeFontReadback(ctx,true,options,PACKET_TEXT),inherited=boundInheritedFontProof(ctx,options,true,PACKET_TEXT);packetFinalProof=(w,k)=>{const v=direct(w,k);return v!==READBACK_UNKNOWN?v:inherited(w,k);};}catch(_){packetFinalProof=null;} }"
+        "try{const ctx=finalBody();let literal;const options=()=>literal??=measuredLiteralFontOptions(doc);const direct=boundNativeFontReadback(ctx,true,options,PACKET_TEXT),inherited=boundInheritedFontProof(ctx,options,true,PACKET_TEXT);packetFinalProof=(w,k)=>{const v=direct(w,k);return v!==READBACK_UNKNOWN?v:inherited(w,k);};}catch(_){packetFinalProof=null;} }"
       ],
       "reason": "无法构建终态已保留字段的可选XML证明时packetFinalProof置空；终态verify继续真实原生读回，不将解析失败当作格式一致。"
     },
@@ -5722,7 +5722,7 @@
       "candidate": [
         "apps/wps/host_runtime/native_formatter.js",
         "catch",
-        "try{r.InsertXML(xml);}catch(_){fail(\"WPS_NATIVE_HOST_FAILURE\",{property_action:'mark_free_font_insert',host_paragraph_index:index});} demand(collectionCount(doc.Paragraphs)===count&&doc.Content.End===limit&&item(doc.Paragraphs,index).ParaID===id&&boundedRange(doc,row.range_start,row.range_start+raw.length,raw).Text===raw,\"WPS_NATIVE_PARAGRAPH_CHANGED\");"
+        "try{r.InsertXML(xml);}catch(_){fail(\"WPS_NATIVE_HOST_FAILURE\",{property_action:'mark_free_font_insert',host_paragraph_index:index});} // Insertion can invalidate proxies. Bind a fresh collection; the"
       ],
       "reason": "实际InsertXML调用失败必须停止；抛出HOST_FAILURE并提供mark_free_font_insert及原生段索引，事务记录已在调用前标attempted并保存Undo义务，owner记录并核对恢复。"
     },
@@ -5813,6 +5813,62 @@
         "}catch(error){if(error instanceof NativeIssue)throw error;return null;} };"
       ],
       "reason": "启用局部混合下划线片段所需原生语言/所有权能力无法证实时返回null，不额外授予片段写权限；已确认的外来UndoRecord/宿主变动由NativeIssue和ownershipLost阻止。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host-runtime.js",
+        "catch",
+        "try { commandWrite = app?.Build === \"12.1.0.30321\"; } catch (_) { /* Original writer. */ } }"
+      ],
+      "reason": "仅尝试读取已实测WPS宿主Build以选择可选直写能力；不可读取时保留原写入路径，真实业务错误由后续身份、事务和结构核验处理，不需要重复记录可选探测。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "} catch (_) { return false; } // Unknown host topology uses the original writer. }"
+      ],
+      "reason": "直写仅是条件优化，实际Build/分节/对象计数不可证时在任何原位修改前返回false，恢复具备完整原值核验的原生Writer；非写入异常，不改变现有事务边界。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "if(typeof xml===\"string\")try{paragraphs=Array.from(nativeBody(xml,true).body.childNodes).filter(n=>readbackChild(n,\"p\"));}catch(_){} return witness=>{"
+      ],
+      "reason": "正式写后快照的可选直接下划线证据无法解析时，不把未知视作已通过；独立验收回退到逐个精确UTF-16字形原生回读。异常由真正无法取得原生字段的路径报告。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "try{actualId=p.ParaID;}catch(_){} if(!uint(actualId)||!actualId){empty=false;control=false;}"
+      ],
+      "reason": "宿主不能提供ParaID时拒绝空段和含控制符的新增直写资格，恢复常规原生Writer；实际已知ID不一致仍立即中止，不吞掉文档身份冲突。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(_){return new Map();} return shapes;"
+      ],
+      "reason": "原始Flat OPC形状证据不可解析或不可信时返回空候选集合，关闭特殊直写扩展；通常正文仍按原有计划门禁执行。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "}catch(_){} cache.set(row,spans);"
+      ],
+      "reason": "可选实际XML逐字下划线源区间不成立时缓存未知值；独立验收逐个精确原生字形回读，任何不匹配或不可用都明确失败。"
+    },
+    {
+      "candidate": [
+        "apps/wps/host_runtime/native_formatter.js",
+        "catch",
+        "} catch (_) { paragraphProof = undefined; } // The native path owns unsupported snapshots. paragraphProofMs = now() - started;"
+      ],
+      "reason": "开发态可选段落 XML 证明捕获失败只禁用 paragraphProof；paragraphBeforeSet 在无证明时继续真实原生 before_set 读取，现有独立结构和格式核验不省略；不把证明失败当成排版成功。"
     }
   ]
 }

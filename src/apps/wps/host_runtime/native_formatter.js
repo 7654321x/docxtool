@@ -336,15 +336,17 @@
     demand(data.builtin === builtin && (builtin || data.name === name), "WPS_NATIVE_STYLE_IDENTITY_INVALID");
     return data;
   }
-  function fieldOps(ops, target, group, values, location = {}, captured, bind, fontReadback) {
+  function fieldOps(ops, target, group, values, location = {}, captured, bind, fontReadback, commandOnly = false) {
     for (const key of keys(group, values)) {
       const describe = (action, actual, expected = values[key]) => ({
         ...location, ...propertyEvidence(group, key, action, expected, actual)
       });
       let original;
-      try { original = captured && own(captured, key) ? captured[key] : target && target[key]; }
-      catch (_) { fail("WPS_NATIVE_PROPERTY_UNAVAILABLE", describe("read_original")); }
-      if (!validValue(key, original)) fail("WPS_NATIVE_PROPERTY_UNAVAILABLE", describe("read_original", original));
+      if (!commandOnly) {
+        try { original = captured && own(captured, key) ? captured[key] : target && target[key]; }
+        catch (_) { fail("WPS_NATIVE_PROPERTY_UNAVAILABLE", describe("read_original")); }
+        if (!validValue(key, original)) fail("WPS_NATIVE_PROPERTY_UNAVAILABLE", describe("read_original", original));
+      }
       if (group === "section" && SECTION_GRID.has(key)) {
         if (!same(key, original, values[key])) fail("WPS_NATIVE_PLAN_SECTION_GRID_UNSUPPORTED", describe("check_existing_grid", original));
         ops.push({ read: () => target[key], same: (a, b) => same(key, a, b), value: values[key], original, describe });
@@ -352,10 +354,10 @@
       }
       // Some native bridges expose ordinary JS descriptors, others a late-bound COM dispatch.
       // Reject an explicitly read-only field in preflight; actual dispatch failures are also journalled.
-      const descriptor = Object.getOwnPropertyDescriptor(target, key);
+      const descriptor = commandOnly && !target ? null : Object.getOwnPropertyDescriptor(target, key);
       demand(!descriptor || (own(descriptor, "value") ? descriptor.writable : typeof descriptor.set === "function")
         || same(key, original, values[key]), "WPS_NATIVE_PROPERTY_UNAVAILABLE", describe("property_read_only", original));
-      ops.push({ group, key, fontStart: group === "font" ? location.property_range_start : undefined,
+      ops.push({ group, key, commandOnly, fontStart: group === "font" ? location.property_range_start : undefined,
         ...(fontReadback && FIELDS.font.includes(key) ? { fontReadback } : {}),
         read: (cursor) => {
           if (!cursor || !bind || group !== "paragraph") return (bind ? bind() : target)[key];
@@ -448,7 +450,16 @@
     }
   }
 
-  function bindingOp(ops, doc, p, target) {
+  function bindingOp(ops, doc, p, target, commandOnly = false) {
+    if (commandOnly) {
+      // Plain rows have already been bound to the authentic text range.
+      // No old style needed: the same UndoRecord + original XML own rollback.
+      ops.push({ binding:true, commandOnly:true, get value(){ return target.style; },
+        read:() => styleData(doc,p.Style),
+        set(v){p.Style=v;this.rebound=true;},
+        same(a,b){return !!a&&!!b&&a.name===b.NameLocal&&a.builtin===on(b.BuiltIn);} });
+      return;
+    }
     const initial = styleData(doc, p.Style);
     // Keep the actual style for restoration, but compare against its captured
     // identity. Reading a live proxy twice can mask an intervening rename.
@@ -588,6 +599,181 @@
         }
       }
     }
+  }
+  // Compile independently coalesced, disjoint target intervals per property.
+  // Never widen across a gap, a differing value, or a manual break.
+  // Other properties are not touched when a span contains local title/number text.
+  function commandFontRanges(ranges) {
+    // Validate the entire settings-derived font plan, including properties
+    // which will not occur in any coalesced interval. Unknown keys must not
+    // disappear simply because this writer skips original-value getters.
+    for (const run of ranges) keys("font", run.font);
+    const result=new Map();
+    const buckets=new Map();
+    for(const key of FIELDS.font){
+      let current=null;
+      const flush=()=>{
+        if(!current)return;
+        const id=current.start+":"+current.end;
+        if(!buckets.has(id))buckets.set(id,{start:current.start,end:current.end,font:{}});
+        buckets.get(id).font[key]=current.value;current=null;
+      };
+      for(const run of ranges){
+        if(!own(run.font,key)){flush();continue;}
+        if(current&&current.end===run.start&&!current.softBreak&&!run.softBreak&&same(key,current.value,run.font[key]))
+          current.end=run.end;
+        else {flush();current={start:run.start,end:run.end,value:run.font[key],softBreak:run.softBreak};}
+      }
+      flush();
+    }
+    // Keep the standard per-field dependency order, including font slots
+    // before size/weight and Superscript before Subscript.
+    // Group exact adjacent sets in the original field order only.
+    for(const key of FIELDS.font){
+      result.set(key,[...buckets.values()].filter(x=>own(x.font,key))
+        .sort((a,b)=>a.start-b.start||a.end-b.end));
+    }
+    return result;
+  }
+  function commandFontOps(ops,doc,start,raw,ranges,location,cursor,proofRow,controlRow=null){
+    const groups=commandFontRanges(ranges);
+    const bound=new Map();
+    for(const [key,spans] of groups)for(const span of spans){
+      const fragment=raw.slice(span.start,span.end),a=start+span.start,b=start+span.end;
+      const witness=proofRow&&{row:proofRow,start:a,end:b},id=a+":"+b;
+      if(!bound.has(id))bound.set(id,bindFont(cursor,doc,a,fragment));
+      const before=ops.length;
+      fieldOps(ops,null,"font",{[key]:span.font[key]},{...location,property_origin:"native_run",
+        run_start_utf16:span.start,property_range_start:a,property_range_end:b},null,bound.get(id),witness,true);
+      if(witness)ops[before].writeFontReadback=witness;
+      if(controlRow&&key==="Underline")ops[before].commandControlUnderline={row:controlRow,start:a,end:b};
+    }
+  }
+  // Fresh independent visible Underline proof for source-layout rows whose
+  // sole controls are isolated soft/page breaks. Native hull Getter can
+  // return none despite an explicitly underlined suffix (real 30321 case).
+  // Explicit mismatches are never overruled by that Getter. Unknowns use
+  // native exact glyph ranges, including surrogate-safe boundaries.
+  function commandControlUnderlineProof(xml){
+    let paragraphs;
+    const cache=new Map();
+    if(typeof xml==="string")try{paragraphs=Array.from(nativeBody(xml,true).body.childNodes).filter(n=>readbackChild(n,"p"));}catch(_){}
+    return witness=>{
+      const {row,start,end}=witness,lo=start-row.start,hi=end-row.start;
+      if(!utf16Boundary(row.text,lo)||!utf16Boundary(row.text,hi)||lo>=hi||/[\x00-\x1f\ufffc]/.test(row.text.slice(lo,hi)))return null;
+      if(!cache.has(row)){
+        let spans=null;
+        try{
+          const paragraph=paragraphs?.[row.index];
+          if(paragraph){
+            const proposed=[],append=(text,value)=>{if(text){const position=raw.length;raw+=text;proposed.push({position,end:raw.length,value});}};
+            let raw="",pprSeen=false,seenRun=false,valid=true;
+            for(const run of Array.from(paragraph.childNodes)){
+              if(readbackWhitespace(run))continue;
+              if(readbackChild(run,"pPr")&&!pprSeen&&!seenRun){pprSeen=true;continue;}
+              if(!readbackChild(run,"r")){valid=false;break;}
+              seenRun=true;
+              let props=null,seenText=false;
+              for(const node of Array.from(run.childNodes)){
+                if(readbackWhitespace(node))continue;
+                if(readbackChild(node,"rPr")&&!props&&!seenText){props=node;continue;}
+                seenText=true;
+                if(readbackChild(node,"t")&&Array.from(node.childNodes).every(n=>n.nodeType===3)){
+                  const text=Array.from(node.childNodes).map(n=>n.nodeValue).join("");
+                  if(/[\x00-\x1f\ufffc]/.test(text)){valid=false;break;}
+                  append(text,props?parseDirectFontValue(props,"Underline"):READBACK_UNKNOWN);
+                }else if(readbackChild(node,"br")&&Array.from(node.childNodes).every(readbackWhitespace)){
+                  const kind=node.getAttributeNS(TITLE_BLANK_WORD,"type")??"textWrapping";
+                  if(!["textWrapping","page"].includes(kind)){valid=false;break;}
+                  append(kind==="page"?"\f":"\v",READBACK_UNKNOWN);
+                }else{valid=false;break;}
+              }
+              if(!valid)break;
+            }
+            if(valid&&raw===row.text)spans=proposed;
+          }
+        }catch(_){}
+        cache.set(row,spans);
+      }
+      const source=cache.get(row);
+      if(!source)return [{lo,hi,value:READBACK_UNKNOWN}];
+      const spans=source.filter(s=>s.end>lo&&s.position<hi).map(s=>({lo:Math.max(lo,s.position),hi:Math.min(hi,s.end),value:s.value}));
+      return spans.length&&spans[0].lo===lo&&spans.at(-1).hi===hi&&spans.every((s,i)=>!i||spans[i-1].hi===s.lo)?spans:[{lo,hi,value:READBACK_UNKNOWN}];
+    };
+  }
+  // Source witness is read only from the exact bound source Flat OPC.
+  // Empty and internal-control extensions never depend on target-reported flags alone.
+  function commandSourceShapes(xml){
+    const shapes=new Map();
+    try{
+      const context=nativeBody(xml,true),rows=Array.from(context.body.childNodes).filter(x=>readbackChild(x,"p"));
+      const elements=n=>Array.from(n?.childNodes||[]).filter(x=>x.nodeType===1);
+      const onlyText=n=>Array.from(n?.childNodes||[]).every(x=>x.nodeType===3);
+      const ids=new Set();
+      const ppAllowed=new Set(["pStyle","keepNext","keepLines","widowControl","spacing","ind","jc"]);
+      const fontAllowed=new Set(["rFonts","b","bCs","i","iCs","color","sz","szCs","u"]);
+      for(const p of rows){
+        const id=p.getAttributeNS(TITLE_BLANK_WORD14,"paraId")?.toUpperCase();
+        if(!id||!(/^[0-9A-F]{8}$/.test(id))||Number.parseInt(id,16)<=0||Number.parseInt(id,16)>0x7fffffff||ids.has(id))return new Map();
+        ids.add(id);
+      }
+      for(const [index,p] of rows.entries()){
+        const id=Number.parseInt(p.getAttributeNS(TITLE_BLANK_WORD14,"paraId"),16);
+        if(Array.from(p.childNodes).some(x=>x.nodeType!==1&&!readbackWhitespace(x)))continue;
+        const children=elements(p);
+        if(!children.length){shapes.set(index,{kind:"empty",id,raw:""});continue;}
+        if(children.some(x=>!readbackChild(x,"pPr")&&!readbackChild(x,"r")))continue;
+        let raw="",valid=true,breaks=0,ppCount=0;
+        for(const child of children){
+          if(readbackChild(child,"pPr")){
+            if(++ppCount!==1||elements(child).some(x=>x.namespaceURI!==TITLE_BLANK_WORD||
+                !ppAllowed.has(x.localName)||elements(x).length)){valid=false;break;}
+            continue;
+          }
+          if(Array.from(child.childNodes).some(x=>x.nodeType!==1&&!readbackWhitespace(x))||
+              elements(child).filter(x=>readbackChild(x,"rPr")).length>1){valid=false;break;}
+          for(const node of elements(child)){
+            if(readbackChild(node,"rPr")){
+              if(elements(node).some(x=>x.namespaceURI!==TITLE_BLANK_WORD||!fontAllowed.has(x.localName)||elements(x).length||
+                  (x.localName==="rFonts"&&Array.from(x.attributes).some(a=>a.namespaceURI!==TITLE_BLANK_WORD||!["ascii","hAnsi","eastAsia","cs"].includes(a.localName)))||
+                  (x.localName!=="rFonts"&&Array.from(x.attributes).some(a=>a.namespaceURI!==TITLE_BLANK_WORD||a.localName!=="val")))){valid=false;break;}
+            }else if(readbackChild(node,"t")&&onlyText(node)){
+              const value=Array.from(node.childNodes).map(x=>x.nodeValue).join("");
+              if(/[\x00-\x1f\ufffc]/.test(value)){valid=false;break;}
+              raw+=value;
+            }else if(readbackChild(node,"br")&&!elements(node).length&&Array.from(node.childNodes).every(readbackWhitespace)&&
+                Array.from(node.attributes).every(a=>a.namespaceURI===TITLE_BLANK_WORD&&a.localName==="type")){
+              const type=node.getAttributeNS(TITLE_BLANK_WORD,"type")??"textWrapping";
+              if(type!=="textWrapping"&&type!=="page"){valid=false;break;}
+              raw+=type==="page"?"\f":"\v";breaks++;
+            }else{valid=false;break;}
+          }
+          if(!valid)break;
+        }
+        if(valid&&breaks)shapes.set(index,{kind:"internal_break",id,raw});
+      }
+    }catch(_){return new Map();}
+    return shapes;
+  }
+  function commandControlRanges(ranges,raw){
+    const direct=[],legacy=[];
+    for(const run of ranges){
+      keys("font",run.font); // Malformed fields still fail the ordinary plan contract.
+      const text=raw.slice(run.start,run.end);
+      if(!text)return null;
+      if(/[\x00-\x1f\ufffc]/.test(text)){
+        // All controls are isolated plan runs; page feeds are digest-only,
+        // a proven soft break may have only the two authorized font fields.
+        if(text.length!==1||!/[\v\f]/.test(text))return null;
+        if(text==="\f"&&Object.keys(run.font).length||
+            text==="\v"&&Object.keys(run.font).some(k=>k!=="Size"&&k!=="Bold"))return null;
+        legacy.push(run);continue;
+      }
+      // This is the authoritative target, not the false-uniform old
+      // Underline getter. Direct-write every planned visible property.
+      if(Object.keys(run.font).length)direct.push(run);
+    }
+    return {direct,legacy};
   }
   function sameFontPlan(left, right) {
     const a = keys("font", left), b = keys("font", right);
@@ -2519,7 +2705,7 @@
     }
   }
 
-  async function preflight(doc, plan, hashText, readCheckpoint = () => {}, verifiedStyles = false, afterSave = false, animated = false, slice, batchProof = false, documentBatch = false, originalProof) {
+  async function preflight(doc, plan, hashText, readCheckpoint = () => {}, verifiedStyles = false, afterSave = false, animated = false, slice, batchProof = false, documentBatch = false, originalProof, commandWrite = false, commandShapes = null) {
     if (!known(plan, ["kind", "schema_version", "document_identity", "document_revision", "host_generation",
       "scope_mode", "styles", "sections", "paragraphs", "page_boxes", "tables", "preserve_section_layout", "preserve_body_objects",
       "title_blank_deletions", "numbering", "normal_language"]) || plan.kind !== "wps_native_format_plan" || plan.schema_version !== 1 ||
@@ -2695,7 +2881,26 @@
       const paragraphStart = ops.length;
       const pendingStyle = creates.get(row.style_id);
       if (pendingStyle) demand(row.style_name === pendingStyle.def.name, "WPS_NATIVE_STYLE_IDENTITY_INVALID");
-      bindingOp(ops, doc, p, pendingStyle?.target || targetStyle(row.style_id, row.style_name));
+      const commandBound=commandWrite&&!row.terminal_section_break&&!row.protected_attachment_page_break&&
+        row.range_end===row.range_start+raw.length+1;
+      const shape=commandBound?commandShapes?.get(lastSource):null;
+      const ordinary=commandBound&&!row.verify_source_layout&&raw.length>0&&!/[\x00-\x1f\ufffc]/.test(raw)&&
+        /^(?:Normal|DCT-Body|DCT-Title|DCT-DateLine|(?:DCT-)?Heading[1-4])$/.test(row.style_id);
+      let empty=commandBound&&shape?.kind==="empty"&&!raw.length&&!row.runs.length&&!row.verify_source_layout&&
+        row.style_id==="Normal"&&row.verify_contextual_spacing_off===true&&!row.direct_cleanup&&!row.decoration_cleanup;
+      let control=commandBound&&shape?.kind==="internal_break"&&shape.raw===raw&&row.verify_source_layout&&
+        !row.direct_cleanup&&!row.decoration_cleanup&&/[\v\f]/.test(raw)&&!/[^\x20-\uffff\v\f]/.test(raw)&&
+        /^(?:Normal|DCT-Body|(?:DCT-)?Heading[1-4])$/.test(row.style_id);
+      if(empty||control){
+        // A native markup ID mismatch is a document change, never an
+        // optimization fallback on the same unbound paragraph.
+        let actualId;
+        try{actualId=p.ParaID;}catch(_){}
+        if(!uint(actualId)||!actualId){empty=false;control=false;}
+        else demand(actualId===shape.id,"WPS_NATIVE_PARAGRAPH_CHANGED",{...location,property_action:"command_special_para_id"});
+      }
+      const commandRow=ordinary||empty;
+      bindingOp(ops, doc, p, pendingStyle?.target || targetStyle(row.style_id, row.style_name),commandRow);
       if (row.verify_contextual_spacing_off && plan.scope_mode === "selected") {
         const binding = ops[paragraphStart];
         demand(binding.same(binding.original, binding.value), "WPS_NATIVE_STYLE_IDENTITY_INVALID",
@@ -2732,8 +2937,8 @@
       const finalFirstLine = values.FirstLineIndent === 0 && values.CharacterUnitFirstLineIndent === 0;
       if (finalFirstLine) {
         const { FirstLineIndent: _deferred, ...leading } = values;
-        fieldOps(ops, bag, "paragraph", leading, location, capturedWrap, liveFormat);
-      } else fieldOps(ops, bag, "paragraph", values, location, capturedWrap, liveFormat);
+        fieldOps(ops, bag, "paragraph", leading, location, capturedWrap, liveFormat, null,commandRow);
+      } else fieldOps(ops, bag, "paragraph", values, location, capturedWrap, liveFormat,null,commandRow);
       let end = 0;
       const ranges = [];
       const batchDigests = documentBatch && row.runs.length > 1;
@@ -2764,7 +2969,13 @@
       // UTF-16 text. Keep it on the closure, not in descriptions or telemetry.
       const proofRow = (batchProof || documentBatch) && !row.terminal_section_break && SIMPLE_FONT_TEXT.test(raw.replace(/\v/g,""))
         ? { index: lastSource, start: row.range_start, text: raw, groupMixed: documentBatch && !batchProof } : null;
-      for (const run of ranges) {
+      // A valid plan may have a control format outside this measured direct
+      // lane. Preserve the old writer for that row instead of introducing an
+      // optimization-specific rejection; malformed fields still fail above.
+      const controlRanges=control?commandControlRanges(ranges,raw):null;
+      if(commandRow) commandFontOps(ops,doc,row.range_start,raw,ranges,location,fontCursor,proofRow);
+      else if(controlRanges) commandFontOps(ops,doc,row.range_start,raw,controlRanges.direct,location,fontCursor,proofRow,{index:lastSource,start:row.range_start,text:raw});
+      for (const run of commandRow?[]:controlRanges?controlRanges.legacy:ranges) {
         const fragment = raw.slice(run.start, run.end);
         fontOpsRange(ops, doc, row.range_start + run.start, fragment, run.font, {
           ...location, property_origin: "native_run", run_start_utf16: run.start
@@ -2775,7 +2986,7 @@
         }
       }
       if (finalFirstLine) {
-        fieldOps(ops, bag, "paragraph", { FirstLineIndent: values.FirstLineIndent }, location, null, liveFormat);
+        fieldOps(ops, bag, "paragraph", { FirstLineIndent: values.FirstLineIndent }, location, null, liveFormat,null,commandRow);
         if (role) {
           const character = ops.slice(paragraphStart).find(op => op.key === "CharacterUnitFirstLineIndent");
           const proof = { role, character };
@@ -2795,7 +3006,7 @@
         if (proofRow && ops[i].group === "paragraph" && !row.verify_source_layout)
           ops[i].paragraphReadback = proofRow;
       }
-      if(proofRow&&packetRow)originalProof?.localMixedCapture?.(p,range,row,raw,ops,paragraphStart,proofRow);
+      if(!commandRow&&proofRow&&packetRow)originalProof?.localMixedCapture?.(p,range,row,raw,ops,paragraphStart,proofRow);
       if (row.direct_cleanup) {
         cleanupStats.eligible_count++;
         // The plan only authorizes categories. Resolve exact ranges here and
@@ -3070,13 +3281,31 @@
     return bindings;
   }
 
+  function canCommandWrite(doc, plan) {
+    // Only the measured WPS build and a whole-document, nonstructural
+    // ordinary text plan qualify. Mixed objects and sections retain the
+    // original writer, without blocking formatting on those documents.
+    if (plan?.scope_mode !== "whole" || plan.numbering || plan.title_blank_deletions?.length ||
+        plan.tables?.length || plan.preserve_section_layout === true || !Array.isArray(plan.paragraphs) ||
+        plan.paragraphs.some(row => row?.protected_attachment_page_break)) return false;
+    try {
+      return doc.Application?.Build === "12.1.0.30321" && doc.Sections?.Count === 1 &&
+        doc.Tables?.Count === 0 && doc.InlineShapes?.Count === 0 && doc.Shapes?.Count === 0;
+    } catch (_) { return false; } // Unknown host topology uses the original writer.
+  }
+
   async function apply({ document: doc, plan, hashText, assertCurrent, beforeSave, onRollbackFailure, verifyStructure, onCheckpoint, onProgress,
     snapshotTrial = false, saveToDisk = true, refreshParagraphs = false, animation, boundSnapshotXml, snapshotAccess,
     batchFontReadback, trustedReadbackBuild, documentBatch = false, writeFastPath, wideBodyGroups, compilePackets, packetAuthorizedRows, mixedUnderlinePackets = false,
-    paragraphDeltaMode }) {
+    paragraphDeltaMode, formatVerification, commandWrite = false, commandRollbackBinding }) {
     // Old loaded hosts and the explicit display probe still negotiate paragraph
     // refresh. Current Ribbon uses the same bulk writer as silent verification.
     documentBatch = documentBatch === true && !saveToDisk && !refreshParagraphs;
+    // Only an explicitly negotiated live transaction can omit final format readback.
+    // Keep all preparation, in-write decisions, object protection and Undo checks.
+    const applicationOnly = formatVerification === "not_run";
+    commandWrite = commandWrite === true && applicationOnly && documentBatch &&
+      !snapshotTrial && canCommandWrite(doc, plan);
     const animated = !saveToDisk && refreshParagraphs && !!animation;
     const interactive = animated || (documentBatch && !!animation);
     const writeMode = documentBatch && interactive ? "document_batch" :
@@ -3102,6 +3331,7 @@
     let phase = "preflight", attempted = false, irreversible = false, ackPending = false, ownershipLost = false;
     let originalXml, ownedXml, initialProtected, originalProtected, initiallySaved, path, ops, rollbackOps,
       writes = 0, rollback, pageBoxes, textGrid;
+    let commandRollbackReceipt, initiallySavedKnown;
     let structural, rollbackFontCursor;
     let record, fontCursor, recordOpen = false, recordUncertain = false, recordWasOpened = false;
     let contentEnd;
@@ -3176,6 +3406,20 @@
     // native WPS on 6393 preserved obligations (4017 ordinary packet fields).
     // Do not widen the measured field set or infer an unavailable value.
     const packetPreservedProvenKeys=new Set(["NameFarEast","NameAscii","NameOther","SizeBi","Bold","BoldBi","Italic","Underline","Spacing","Subscript"]);
+    const verifyProtection = (field) => {
+      demand(doc.FullName === path && protectedState(doc, pageBoxes, preserveObjects) === initialProtected,
+        "WPS_NATIVE_PRESERVATION_MISMATCH");
+      if (field === "value") structural?.verifyRows();
+      if (field === "value" && pageBoxes) pageBoxes.verifyFresh();
+      if (field === "value" && textGrid) textGrid.verify();
+    };
+    const verifyBoundSnapshot = (xml, action) => {
+      if (doc.FullName !== path || !sameLive(snapshotXml(), xml)) {
+        // A revision that moved during consumption is not our rollback target.
+        ownershipLost = attempted;
+        fail("WPS_NATIVE_DOCUMENT_CHANGED", { property_origin: "host_snapshot", property_action: action });
+      }
+    };
     const verify = (field, selectedOps = ops, currentXml) => {
       const verificationCursor = { fresh:true };
       if (fontCursor) fontCursor.owner = fontCursor.font = fontCursor.range = null;
@@ -3235,7 +3479,33 @@
         ? batchNativeBiReadback(doc, biOps, prove.allowsNativeBi) : null;
       let xmlCount = 0, xmlDisagreement = 0, xmlColorCount = 0, xmlUnderlineCount = 0, xmlFontSlotCount = 0;
       let splitUnderlineCount = 0, xmlParagraphCount = 0;
+      const controlUnderline=field==="value"&&selectedOps.some(op=>op.commandControlUnderline)?commandControlUnderlineProof(currentXml):null;
       for (const op of selectedOps) {
+        if(controlUnderline&&op.commandControlUnderline){
+          const witness=op.commandControlUnderline;
+          const spans=controlUnderline(witness);
+          demand(spans,"WPS_NATIVE_RUN_POSITION_CHANGED",describe(op,"verify_control_underline_range"));
+          let usedXml=false,usedNative=false;
+          for(const span of spans){
+            if(span.value!==READBACK_UNKNOWN){
+              demand(op.same(span.value,op.value),"WPS_NATIVE_READBACK_MISMATCH",describe(op,"verify_control_underline_xml",span.value,op.value));
+              usedXml=true;
+              continue;
+            }
+            const text=witness.row.text;
+            for(let offset=span.lo;offset<span.hi;){
+              let next=offset+1;
+              while(next<span.hi&&!utf16Boundary(text,next))next++;
+              demand(utf16Boundary(text,next),"WPS_NATIVE_RUN_POSITION_CHANGED",describe(op,"verify_control_underline_glyph"));
+              const actual=boundedRange(doc,witness.row.start+offset,witness.row.start+next,text.slice(offset,next)).Font.Underline;
+              demand(op.same(actual,op.value),"WPS_NATIVE_READBACK_MISMATCH",describe(op,"verify_control_underline_glyph",actual,op.value));
+              offset=next;usedNative=true;
+            }
+          }
+          if(usedXml&&!usedNative){xmlCount++;xmlUnderlineCount++;}
+          if(usedNative)splitUnderlineCount++;
+          continue;
+        }
         let packetPreservedUnderlineSafe=op.key!=="Underline";
         if (field==="value"&&op.key==="Underline"&&op.packetWritten || op.key==="Underline"&&op.writeFontReadback&&underlineBoundaries) {
           const witness = op.packetWritten?(op.packetFontWitness||op.writeFontReadback):op.writeFontReadback;
@@ -3336,19 +3606,9 @@
         }
         verifyField(op, field, verificationCursor);
       }
-      demand(doc.FullName === path && protectedState(doc, pageBoxes, preserveObjects) === initialProtected,
-        "WPS_NATIVE_PRESERVATION_MISMATCH");
-      if (field === "value") structural?.verifyRows();
-      if (field === "value" && pageBoxes) pageBoxes.verifyFresh();
-      if (field === "value" && textGrid) textGrid.verify();
+      verifyProtection(field);
       if (xmlCount || nativeBatch?.accepted.size || splitUnderlineCount) {
-        const same = doc.FullName === path && sameLive(snapshotXml(), currentXml);
-        if (!same) {
-          // A revision that moved during consumption is not our rollback target.
-          ownershipLost = attempted;
-          fail("WPS_NATIVE_DOCUMENT_CHANGED", { property_origin: "host_snapshot",
-            property_action: "consume_live_font_readback" });
-        }
+        verifyBoundSnapshot(currentXml, "consume_live_font_readback");
       }
       if (merged) return {
         native_batch_proven_property_count: merged.proven, native_batch_getter_count: merged.getterCount,
@@ -3372,9 +3632,13 @@
     try {
       demand(typeof hashText === "function" && typeof assertCurrent === "function" && (!saveToDisk || typeof beforeSave === "function"),
         "WPS_NATIVE_BINDING_UNAVAILABLE");
+      demand(!(applicationOnly||commandWrite) || (documentBatch && !snapshotTrial && typeof verifyStructure === "function"),
+        "WPS_NATIVE_BINDING_UNAVAILABLE");
       await check(phase, true);
       editable(doc, saveToDisk);
-      initiallySaved = on(doc.Saved);
+      const originalSavedFlag = doc.Saved;
+      initiallySaved = on(originalSavedFlag);
+      initiallySavedKnown = initiallySaved || off(originalSavedFlag);
       path = doc.FullName;
       if (editGuard) {
         // Host has checked this exact immutable string's revision against the
@@ -3486,14 +3750,27 @@
           }finally{localSourceOwner();}
         };
       }
+      const commandShapes=commandWrite?commandSourceShapes(originalXml):null;
       let prepared = await preflight(doc, plan, hashText, undefined, false, false, animated,
-        interactive ? slice : null, batchProof, documentBatch, originalProof);
+        interactive ? slice : null, batchProof, documentBatch, originalProof,commandWrite,commandShapes);
       if (originalProof) note("original_font_proof", {
         xml_readback_property_count: originalProof.proven, native_readback_property_count: originalProof.native
       });
       structural = await compileStructure(plan, doc, originalXml, hashText);
       trace("range_binding", "completed");
       ops = rollbackOps = prepared.ops;
+      if(commandWrite){
+        const counts={font:0,paragraph:0,binding:0},remaining={};
+        const rows=new Set();
+        for(const op of ops){
+          const group=op.binding?"binding":op.group||"verify_only";
+          if(op.commandOnly){counts[group]++;rows.add(op.visibleParagraph);}
+          else remaining[group]=(remaining[group]||0)+1;
+        }
+        note("command_plan_compiled",{paragraph_count:rows.size,planned_property_count:ops.length,
+          command_font_count:counts.font,command_paragraph_count:counts.paragraph,command_binding_count:counts.binding,
+          retained_original_validation_obligations_count:Object.values(remaining).reduce((a,b)=>a+b,0)});
+      }
       fontCursor = rollbackFontCursor = prepared.fontCursor;
       // Foreground and silent in-place dispatch consume the same frozen plan.
       // Explicit old-host refresh probes and the historical disk API stay on
@@ -3510,7 +3787,7 @@
       const sourceLayout = plan.paragraphs.some((row) => row.verify_source_layout === true);
       const needsStructureCheck = Boolean(structural || plan.page_boxes || textGrid || attachmentBreaks || spacingReadback || plan.tables ||
         preserveObjects || sourceLayout);
-      if (needsStructureCheck) {
+      if (needsStructureCheck || applicationOnly || commandWrite) {
         demand(typeof verifyStructure === "function", "WPS_NATIVE_PLAN_SECTION_STRUCTURE_UNSUPPORTED");
       }
       if (plan.page_boxes) {
@@ -3544,7 +3821,7 @@
         recordOpen = true;
         recordUncertain = false;
         recordWasOpened = true;
-        if (interactive || structural) demand(ownsRecord(), "WPS_NATIVE_PROPERTY_UNAVAILABLE", { property_name: "UndoRecord" });
+        if (interactive || structural || commandWrite) demand(ownsRecord(), "WPS_NATIVE_PROPERTY_UNAVAILABLE", { property_name: "UndoRecord" });
       };
       originalProtected = initialProtected = protectedState(doc, pageBoxes, preserveObjects);
       const projectedProtected = structural && protectedState(doc, pageBoxes, preserveObjects, structural);
@@ -3557,7 +3834,7 @@
         trace("original_readback", "start");
         let checked = 0, cursor = {};
         for (const op of ops) {
-          if (Number.isSafeInteger(op.fontStart)) continue;
+          if (op.commandOnly || Number.isSafeInteger(op.fontStart)) continue;
           // This row was bound and captured above. In the event-guarded
           // path with a second pre-write snapshot, a second pass over the
           // same ParagraphFormat adds no new evidence. The live pre-set
@@ -3577,7 +3854,7 @@
       trace("source_snapshot", "start");
       editable(doc, saveToDisk);
       demand(doc.FullName === path && (!editGuard || unchanged()), "WPS_NATIVE_DOCUMENT_CHANGED");
-      if (!editGuard || !needsStructureCheck || localMixedSourceAttempted || localMixedRows.size) {
+      if (commandWrite || !editGuard || !needsStructureCheck || localMixedSourceAttempted || localMixedRows.size) {
         const prewriteXml=snapshotXml();
         demand(sameLive(prewriteXml, originalXml), "WPS_NATIVE_DOCUMENT_CHANGED");
         if(localMixedSourceAttempted||localMixedRows.size){
@@ -3594,11 +3871,12 @@
         // Exact pre-write snapshot equality already covers these individual
         // original values. Unknown fields, final values and Undo still use
         // the independent original/final verification paths.
-        const selected = ops.filter(op => !op.originalXmlProven);
-        note("original_readback_reused", { xml_readback_property_count: ops.length-selected.length,
+        const originalOps = ops.filter(op => !op.commandOnly);
+        const selected = originalOps.filter(op => !op.originalXmlProven);
+        note("original_readback_reused", { xml_readback_property_count: originalOps.length-selected.length,
           native_readback_property_count: selected.length });
         verify("original", selected);
-      } else verify("original");
+      } else verify("original",commandWrite?ops.filter(op=>!op.commandOnly):ops);
       trace("source_snapshot", "completed");
       let lazyHeadings = [...prepared.creates.values()].filter(task => task.builtin).length;
       note("preflight_passed", { paragraph_count: plan.paragraphs.length, planned_property_count: ops.length,
@@ -3864,6 +4142,8 @@
           fail("WPS_NATIVE_READBACK_MISMATCH", describe(op, attachmentBreaks ? "check_attachment_noop" : "check_noop", actual));
         if (!op.set) fail("WPS_NATIVE_READBACK_MISMATCH", describe(op, "check_existing_grid", actual));
         if (record && !recordOpen) startRecord();
+        if (op.commandOnly || members?.some(member => member.commandOnly))
+          demand(recordWasOpened && recordOpen, "WPS_NATIVE_PROPERTY_UNAVAILABLE", { property_name: "UndoRecord" });
         attempted = true;
         if (members) undo.push(...members);
         else undo.push(op); // A native setter can throw after making a change.
@@ -3900,14 +4180,14 @@
       const packetCommittedRows=new Map();
       const directParaIds=ctx=>Array.from(ctx.body.childNodes).filter(el=>readbackChild(el,"p"))
         .map(el=>el.getAttributeNS(TITLE_BLANK_WORD14,"paraId")?.toUpperCase()||null);
-      const verifyPacketPreservation=xml=>{
+      const verifyPacketPreservation=(xml,idAction="verify_packet_paragraph_ids")=>{
         const context=nativeBody(xml,true),rows=Array.from(context.body.childNodes).filter(el=>readbackChild(el,"p"));
-        const actualIds=directParaIds(context);
+        const actualIds=rows.map(el=>el.getAttributeNS(TITLE_BLANK_WORD14,"paraId")?.toUpperCase()||null);
         // A paragraph with no original XML ID may materialize one; every
         // existing ID, including all applied packets, must stay unchanged.
         demand(packetOriginalIds&&actualIds.length===packetOriginalIds.length&&
           packetOriginalIds.every((id,i)=>id===null||id===actualIds[i]),
-          "WPS_NATIVE_PRESERVATION_MISMATCH",{property_action:"verify_packet_paragraph_ids"});
+          "WPS_NATIVE_PRESERVATION_MISMATCH",{property_action:idAction});
         for(const [index,entry] of packetCommittedRows){
           const actual=packetPreservationSignature(rows[index],entry.witness,entry.masks);
           demand(actual!==null&&actual===entry.metadata,"WPS_NATIVE_PRESERVATION_MISMATCH",
@@ -4053,7 +4333,7 @@
           const records=[],byKey=new Map();let rejected=false;
           for(const op of pending){const e=describe(op,'packet'),start=e?.property_range_start,end=e?.property_range_end;
             if(!uint(start)||!uint(end)||start<row.range_start||end>row.range_start+raw.length||end<=start){rejected=true;break;}
-            const range={row:witness,start,end};let value=direct(range,op.key);if(value===READBACK_UNKNOWN)value=inherited(range,op.key);
+            const range={row:witness,start,end};let value=op.commandOnly?READBACK_UNKNOWN:direct(range,op.key);if(!op.commandOnly&&value===READBACK_UNKNOWN)value=inherited(range,op.key);
             if(mixedActual&&op.key==='Underline'){
               const actual=mixedActual.get(op);
               if(actual===undefined||!validValue(op.key,actual)||value!==READBACK_UNKNOWN&&!op.same(value,actual)){rejected=true;break;}
@@ -4066,7 +4346,7 @@
           // read in source-homogeneous contiguous groups. No repeat field read
           // is performed for rows admitted to the packet lane.
           const aggregates=[];
-          for(const [key,rs] of byKey){const unknown=rs.filter(x=>x.value===READBACK_UNKNOWN).sort((a,b)=>a.start-b.start||a.end-b.end);if(!unknown.length)continue;
+          for(const [key,rs] of byKey){const unknown=rs.filter(x=>!x.op.commandOnly&&x.value===READBACK_UNKNOWN).sort((a,b)=>a.start-b.start||a.end-b.end);if(!unknown.length)continue;
             if(key==='Underline'){packetStats.unknown[key]=(packetStats.unknown[key]||0)+1;rejected=true;break;}
             let last;
             for(const x of unknown){const signature=signatures(groups,key,x.start,x.end);
@@ -4198,8 +4478,8 @@
         for (let i = start; i < end; i++) {
           const op=sequence[i];
           if(packetDone.has(op)||op.binding&&packetPrebound.has(op)||op.group==="paragraph"&&packetPrewrittenParagraphs.has(op))continue;
-          const actual = beforeSet(op, cursor);
-          if (!op.pinLocal && op.same(actual, op.value)) continue;
+          const actual=op.commandOnly?undefined:beforeSet(op,cursor);
+          if (!op.commandOnly&&!op.pinLocal && op.same(actual, op.value)) continue;
           put(op, actual, null, null, cursor);
           cursor = {};
           changed++;
@@ -4340,8 +4620,8 @@
         for (let j = 0; j < items[0].fields.length; j++) {
           const changed = [];
           for (const item of items) {
-            const op = item.fields[j], actual = paragraphBeforeSet(op, item.cursor);
-            if (!op.same(actual, op.value)) changed.push({ op, actual });
+            const op = item.fields[j], actual = op.commandOnly ? undefined : paragraphBeforeSet(op, item.cursor);
+            if (op.commandOnly || !op.same(actual, op.value)) changed.push({ op, actual });
           }
           if (!changed.length) continue;
           for (const item of items) item.cursor = {};
@@ -4554,7 +4834,7 @@
                 // compile its character package after these bindings are effective.
                 for(const batch of batches){
                   const row=packetPlanRows.get(batch.index);if(!row||!packetAuthorized.has(row.source_index)||row.protected_attachment_page_break||row.terminal_section_break||batch.ops.some(op=>op.indentProof||op.indentCharacterProof||!op.binding&&op.group!=='paragraph'&&op.group!=='font'))continue;
-                  const p=item(doc.Paragraphs,batch.index),r=p.Range,raw=typeof r.Text==='string'&&r.Text.endsWith('\r')?r.Text.slice(0,-1):null;
+                  const p=item(doc.Paragraphs,batch.index),r=p.Range,text=r.Text,raw=typeof text==='string'&&text.endsWith('\r')?text.slice(0,-1):null;
                   if(raw===null||!PACKET_TEXT.test(raw)||raw.length!==row.text_length_utf16||r.Start!==row.range_start||r.End!==row.range_end)continue;
                   for(const op of batch.ops.filter(op=>op.binding)){writeOps([op],false);packetPrebound.add(op);}
                   const paragraphOps=batch.ops.filter(op=>op.group==='paragraph');writeOps(paragraphOps,false);for(const op of paragraphOps)packetPrewrittenParagraphs.add(op);
@@ -4846,7 +5126,7 @@
       }
       if (recordOpen) {
         recordUncertain = true;
-        if (interactive || structural) demand(ownsRecord(), "WPS_NATIVE_DOCUMENT_CHANGED");
+        if (interactive || structural || commandWrite) demand(ownsRecord(), "WPS_NATIVE_DOCUMENT_CHANGED");
         record.EndCustomRecord();
         demand(off(record.IsRecordingCustomRecord), "WPS_NATIVE_ROLLBACK_FAILED");
         recordOpen = recordUncertain = false;
@@ -4854,7 +5134,7 @@
       // WPS may finalize objects or font metadata at EndCustomRecord or its
       // first serialization. Bind the finalized snapshot before yielding.
       if (editGuard) editGuard.writing = false;
-      if (!editGuard || needsStructureCheck || batchProof || styleZeroSpacingReceipts.length ||
+      if (!editGuard || needsStructureCheck || applicationOnly || commandWrite || batchProof || styleZeroSpacingReceipts.length ||
           (currentStyleReadback && ops.some(op => op.packetWritten || op.key === "Underline" && op.writeFontReadback))) ownedXml = snapshotXml();
       if (!editGuard && recordWasOpened) {
         const next = snapshotXml();
@@ -4870,8 +5150,18 @@
         const state=styleZeroSpacingState(ownedXml,receipt.name,receipt.sides);
         demand(state.zero&&state.styleShape===receipt.shape,"WPS_NATIVE_PRESERVATION_MISMATCH",receipt.loc);
       }
-      if(packetCommittedRows.size)verifyPacketPreservation(ownedXml);
-      if (needsStructureCheck) {
+      // Both paths prove the complete set of pre-existing main-row IDs
+      // against this same finalized snapshot; packets additionally prove
+      // preserved metadata. Keep the no-packet command path independent.
+      if(packetCommittedRows.size)verifyPacketPreservation(ownedXml,
+        commandWrite&&commandShapes?.size?"verify_command_para_ids":undefined);
+      else if(commandWrite&&commandShapes?.size){
+        const before=packetOriginalIds??directParaIds(nativeBody(originalXml,true));
+        const after=directParaIds(nativeBody(ownedXml,true));
+        demand(before.length===after.length&&before.every((id,i)=>id===null||id===after[i]),
+          "WPS_NATIVE_PRESERVATION_MISMATCH",{property_action:"verify_command_para_ids"});
+      }
+      if (needsStructureCheck || applicationOnly || commandWrite) {
         const structureStarted = now();
         phase = "verify_structure";
         note("structure_started", spacingReadback && plan.scope_mode === "selected" ? {
@@ -4883,7 +5173,7 @@
         let literalUnits=0;
         // Conservative UTF-16 budget; JSON escaping cannot exceed six bytes
         // per code unit. Leave ample room for the 16 MiB HTTP body and ref.
-        if(packetEnabled&&measuredLiteralFontOptions(doc)){
+        if(!applicationOnly&&packetEnabled&&measuredLiteralFontOptions(doc)){
           for(const op of ops){
             if(!op.packetWritten||op.packetChanged||!packetLiteralKeys.has(op.key)||!op.packetParaId)continue;
             const witness=op.packetFontWitness||op.writeFontReadback;if(!witness)continue;
@@ -4909,6 +5199,9 @@
         await check("before_commit", false);
         demand(doc.FullName === path && (editGuard ? unchanged() : sameLive(snapshotXml(), ownedXml)),
           "WPS_NATIVE_DOCUMENT_CHANGED");
+        // An edit guard does not prove that a concurrent format-only edit did
+        // not change the actual revision while the structure service was running.
+        if(applicationOnly&&editGuard) verifyBoundSnapshot(ownedXml, "consume_structure_receipt");
         ownershipLost = false;
         if (verifyError) throw verifyError;
         demand(verified===true || (literalRows.size>0&&verified?.verified===true), "WPS_NATIVE_PRESERVATION_MISMATCH");
@@ -4929,9 +5222,23 @@
       }
       if (!saveToDisk) {
         phase = "applied";
+        if (applicationOnly) {
+          // No final expected-format proof is claimed. Content/objects, the
+          // current revision and the actual structural receipt remain required.
+          editable(doc, false);
+          verifyProtection("value");
+          verifyBoundSnapshot(ownedXml, "consume_application_receipt");
+          note("live_application_passed", { change_count: writes, save_called: false,
+            transaction_integrity_verified: true, format_verification: "not_run" });
+          return { applied: true, saved: false, change_count: writes, paragraph_count: plan.paragraphs.length,
+            transaction_integrity_verified: true, format_verification: "not_run",
+            ...(animationRefreshFailed ? { animation_refresh_unavailable:true } : {}) };
+        }
         if (batchProof) note("native_format_readback_started", { stage: "final_native_readback" });
         const readbackStart = now();
-        const readback = verifyValue(batchProof || currentStyleReadback ? ownedXml : undefined);
+        // The explicit control Underline oracle consumes the fresh owned
+        // snapshot even on a short document without general batch proof.
+        const readback = verifyValue(batchProof || currentStyleReadback || ops.some(op=>op.commandControlUnderline) ? ownedXml : undefined);
         // A title proof is only a successful live readback after every
         // property, protected range and page structure passed verification.
         const elapsed = now() - readbackStart;
@@ -4985,7 +5292,7 @@
     } catch (e) {
       if (recordOpen && !recordUncertain) {
         try {
-          if ((interactive || structural) && !ownsRecord()) recordUncertain = true;
+          if ((interactive || structural || commandWrite) && !ownsRecord()) recordUncertain = true;
           else {
             record.EndCustomRecord();
             recordUncertain = !off(record.IsRecordingCustomRecord);
@@ -4999,6 +5306,7 @@
       let uncertain = irreversible || ownershipLost || recordUncertain;
       if (attempted && !uncertain) {
         rollback = { rollback_attempted: true, rollback_setter_failed: false };
+        if (commandWrite) { rollback.rollback_undo_count = 0; rollback.rollback_single_undo_confirmed = false; }
         const rollbackStart = now();
         const timing = { planned_property_count: rollbackOps.length, snapshot_duration_ms: 0, write_duration_ms: 0 };
         const rollbackXml = () => {
@@ -5011,7 +5319,7 @@
           let beforeUndo;
           demand(doc.FullName === path, "WPS_NATIVE_DOCUMENT_CHANGED");
           // The durable request may have failed after delivery. Only roll back if nobody edited in the meantime.
-          if (interactive || structural || ackPending) {
+          if (interactive || structural || ackPending || commandWrite) {
             // Do not call Undo on an application-wide stack after a document
             // switch, failed host lookup or edit during the ownership check.
             const rollbackBaseline = ownedXml ?? rollbackXml();
@@ -5019,14 +5327,21 @@
             await check("before_rollback", false);
             beforeUndo = rollbackXml();
             demand(doc.FullName === path && (!editGuard || !editGuard.changed) && sameLive(beforeUndo, rollbackBaseline) &&
-              (!(interactive || structural) || off(record.IsRecordingCustomRecord)), "WPS_NATIVE_DOCUMENT_CHANGED");
+              (!(interactive || structural || commandWrite) || off(record.IsRecordingCustomRecord)), "WPS_NATIVE_DOCUMENT_CHANGED");
             ownershipLost = false;
           }
           if (recordWasOpened && !sameLive(beforeUndo ?? rollbackXml(), originalXml)) {
             const start = now();
-            try { demand(on(doc.Undo(1)), "WPS_NATIVE_ROLLBACK_FAILED"); }
+            try {
+              if (commandWrite) rollback.rollback_undo_count++;
+              demand(on(doc.Undo(1)), "WPS_NATIVE_ROLLBACK_FAILED");
+              if (commandWrite) rollback.rollback_single_undo_confirmed = rollback.rollback_undo_count === 1;
+            }
             finally { timing.write_duration_ms = now() - start; }
           }
+          // Direct target commands deliberately have no captured original
+          // scalar value. They may only be reverted by the owned UndoRecord.
+          demand(recordWasOpened || !undo.some(op=>op.commandOnly), "WPS_NATIVE_ROLLBACK_FAILED");
           for (let i = recordWasOpened ? -1 : undo.length - 1; i >= 0; --i) {
             try { undo[i].set(undo[i].original); } catch (_) { rollback.rollback_setter_failed = true; }
           }
@@ -5069,12 +5384,16 @@
           // Only narrow a clean user cancellation after byte-identical restoration.
           // A paragraph binding may affect every inherited field in that row.
           // Shared style setters, host failures and equivalent-only XML need the full check.
-          let selected = rollbackOps;
+          let selected = rollbackOps.filter(op=>!op.commandOnly);
+          if (commandWrite && rollbackOps.length > selected.length) {
+            rollback.rollback_snapshot_only_property_count = rollbackOps.length-selected.length;
+            rollback.rollback_command_fields_verification = "snapshot_only";
+          }
           if (interactive && recordWasOpened && e instanceof NativeIssue && e.message === "WPS_NATIVE_FORMAT_CANCELLED" &&
               restored === originalXml && !undo.some(op => !uint(op.visibleParagraph) &&
                 (op.group === "font" || op.group === "paragraph"))) {
             const affected = new Set(undo.map(op => op.visibleParagraph));
-            selected = rollbackOps.filter(op => !uint(op.fontStart) || affected.has(op.visibleParagraph));
+            selected = selected.filter(op => !uint(op.fontStart) || affected.has(op.visibleParagraph));
           }
           timing.property_op_count = selected.length;
           // A failing setter may have left its pre-Undo COM proxy cached.
@@ -5099,16 +5418,57 @@
           rollback.rollback_saved_state_stable = validSaved(savedImmediately)&&validSaved(savedFinally)&&
             on(savedImmediately)===on(savedFinally);
           rollback.rollback_saved_matches = rollback.rollback_saved_state_stable&&on(savedFinally)===initiallySaved;
-          rollback.rollback_property_readback_matches = rollback.rollback_standard_property_readback_matches&&
+          const retainedReadbackMatches=rollback.rollback_standard_property_readback_matches&&
             (!textGrid||rollback.rollback_drawing_grid_readback_matches===true&&rollback.rollback_text_grid_readback_matches===true);
+          const snapshotOnly = commandWrite && rollback.rollback_snapshot_only_property_count > 0;
+          if(snapshotOnly){
+            if (!initiallySavedKnown) rollback.rollback_saved_matches = false;
+            rollback.rollback_grid_verification = textGrid ? (rollback.rollback_drawing_grid_readback_matches === true &&
+              rollback.rollback_text_grid_readback_matches === true ? "verified" : "unconfirmed") : "not_applicable";
+            rollback.rollback_retained_property_readback_matches=retainedReadbackMatches;
+            rollback.rollback_retained_standard_property_readback_matches=rollback.rollback_standard_property_readback_matches;
+            rollback.rollback_property_readback_matches=null;
+            rollback.rollback_standard_property_readback_matches=null;
+          }else rollback.rollback_property_readback_matches=retainedReadbackMatches;
           // Keep the specifically observed live-only dirty warning: Undo can
           // leave a previously clean document consistently dirty. Never hide
           // a prior dirty edit, an unavailable flag, or a new getter change.
           const stableLiveDirty = !saveToDisk&&initiallySaved&&rollback.rollback_saved_state_stable&&off(savedFinally);
           demand(!rollback.rollback_setter_failed&&rollback.rollback_snapshot_matches&&
-            rollback.rollback_property_readback_matches&&(rollback.rollback_saved_matches||stableLiveDirty),
+            retainedReadbackMatches && (snapshotOnly ? rollback.rollback_saved_matches === true &&
+              rollback.rollback_single_undo_confirmed === true : rollback.rollback_saved_matches || stableLiveDirty),
             "WPS_NATIVE_ROLLBACK_FAILED");
           await check("after_rollback", true);
+          if (snapshotOnly) {
+            // Consume only the same current revision. The awaited ownership
+            // check is not evidence that the document remained unchanged.
+            ownershipLost = true;
+            demand(doc.FullName === path && (!editGuard || !editGuard.changed) &&
+              off(record.IsRecordingCustomRecord), "WPS_NATIVE_DOCUMENT_CHANGED");
+            const receiptXml = rollbackXml(), savedAtReceipt = doc.Saved;
+            rollback.rollback_snapshot_matches = rollback.rollback_snapshot_matches &&
+              sameLive(receiptXml, originalXml) && sameLive(receiptXml, finalized);
+            rollback.rollback_saved_state_stable = rollback.rollback_saved_state_stable &&
+              validSaved(savedAtReceipt) && on(savedAtReceipt) === on(savedFinally);
+            rollback.rollback_saved_matches = initiallySavedKnown && rollback.rollback_saved_state_stable &&
+              on(savedAtReceipt) === initiallySaved;
+            demand(rollback.rollback_snapshot_matches && rollback.rollback_saved_matches &&
+              doc.FullName === path && (!editGuard || !editGuard.changed) && off(record.IsRecordingCustomRecord),
+              "WPS_NATIVE_ROLLBACK_FAILED");
+            ownershipLost = false;
+            // Only this exact invocation of the authenticated Host may consume
+            // the original-snapshot + retained-native proof. No full native
+            // original-value readback is claimed for target-only commands.
+            if (commandRollbackBinding && Object.isFrozen(commandRollbackBinding) &&
+                commandRollbackBinding.document_identity === plan.document_identity &&
+                commandRollbackBinding.document_revision === plan.document_revision &&
+                commandRollbackBinding.host_generation === plan.host_generation &&
+                typeof commandRollbackBinding.operation_id === "string" && commandRollbackBinding.operation_id &&
+                typeof commandRollbackBinding.request_id === "string" && commandRollbackBinding.request_id) {
+              rollback.rollback_snapshot_receipt_verified = true;
+              commandRollbackReceipt = commandRollbackBinding;
+            }
+          }
           note("rollback_passed", { ...rollback, ...timing, total_duration_ms: now() - rollbackStart });
         } catch (_) {
           uncertain = true;
@@ -5127,6 +5487,9 @@
       error.unknown = irreversible || ackPending;
       error.recoveryRequired = uncertain || ackPending;
       error.rolledBack = attempted && !uncertain;
+      if (error.rolledBack && !error.recoveryRequired && commandRollbackReceipt) {
+        error.commandRollbackReceipt = commandRollbackReceipt;
+      }
       error.nativeEvidence = { ...(e instanceof NativeIssue ? e.evidence : undefined), ...rollback,
         ...(detail !== error.message ? { failure_reason: detail } : {}),
         change_count: writes, write_attempted: attempted, save_called: irreversible, ownership_lost: ownershipLost };
@@ -5138,7 +5501,7 @@
       }
     }
   }
-  const formatter = Object.freeze({ version: "63", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
+  const formatter = Object.freeze({ version: "64", apiVersion: 1, supportsApplicationOnlyReceipt: true, supportsCommandWrite: true, supportsCommandRollbackReceipt: true, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
     supportsFontPackets: true, supportsMixedUnderlinePackets: true, supportsParagraphYield: true, capturePhysicalRows, capturePartialPhysicalRows, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
   const script = window.document?.currentScript;
   if (typeof script?.docxToolRegisterFormatter === "function") script.docxToolRegisterFormatter(formatter);

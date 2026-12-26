@@ -2123,8 +2123,8 @@ test("a lost Ribbon refresh is reported without discarding the verified result",
   assert.equal(notes.filter(n=>n.checkpoint==="paragraph_refresh_unavailable").length,1);
 });
 
-function documentFixture(texts = ["甲一", "乙二", "丙三"], mode = "plain", parser) {
-  const f = fixture(texts), h = phaseHarness(f, true, undefined, parser);
+function documentFixture(texts = ["甲一", "乙二", "丙三"], mode = "plain", parser, writerSource) {
+  const f = fixture(texts), h = phaseHarness(f, true, undefined, parser, writerSource);
   f.opts.documentBatch = true;
   f.opts.plan.sections = [];
   const paragraphs = texts.map((_, i) => f.doc.Paragraphs.Item(i + 1));
@@ -2549,6 +2549,237 @@ test("partial multi-row writes and COM errors undo once, bad range identity stop
   }
 });
 
+test("application-only receipt keeps protection and Undo without final format getters", async () => {
+  for (const mode of ["strict", "applied", "format_fault", "structure_fault", "object_fault", "external_edit", "throw"]) {
+    const f = documentFixture(undefined, mode === "throw" ? "throw" : "plain"),
+      before = f.doc.WordOpenXML, record = f.doc.Application.UndoRecord, close = record.EndCustomRecord,
+      range = f.doc.Range;
+    if (mode !== "strict") f.opts.formatVerification = "not_run";
+    let final = false, finalRangeReads = 0, structureChecks = 0;
+    record.EndCustomRecord = () => {
+      close(); final = true;
+      if (mode === "format_fault") f.fonts.get(0).Size = 9;
+      // Changes to protected live objects must still fail even if the server accepted.
+      if (mode === "object_fault") f.doc.Comments.Item(1).Scope.Start = 1;
+    };
+    const optsGuard = {changed:false};
+    f.opts.boundSnapshotXml = before;
+    f.opts.snapshotAccess = {editGuard:optsGuard, readSnapshot:doc=>doc.WordOpenXML};
+    f.doc.Range = (start,end) => {
+      if (final && !f.events.includes("undo-ours")) finalRangeReads++;
+      return range(start,end);
+    };
+    f.opts.verifyStructure = async ({wordOpenXml,packetLiteralRows}) => {
+      assert.equal(wordOpenXml,f.doc.WordOpenXML);
+      assert.equal(packetLiteralRows,undefined);
+      structureChecks++;
+      if (mode === "external_edit") f.model.rev = "foreign formatting update";
+      return mode !== "structure_fault";
+    };
+    if (mode === "object_fault") {
+      // The original text/annotation state must be part of the actual Undo fixture.
+      const always = f.doc.Comments.Item(1).Scope;
+      const realStart = record.StartCustomRecord;
+      record.StartCustomRecord = label => {
+        const start = always.Start, undo = f.doc.Undo;
+        f.doc.Undo = count => { const result = undo(count); always.Start = start; return result; };
+        realStart(label);
+      };
+    }
+    if (["structure_fault", "object_fault", "external_edit", "throw"].includes(mode)) {
+      await assert.rejects(f.run(), error => mode === "external_edit"
+        ? error.nativeEvidence.ownership_lost && !error.rolledBack
+        : error.rolledBack && error.nativeEvidence.rollback_snapshot_matches);
+      assert.equal(f.events.filter(value=>value==="undo-ours").length,mode==="external_edit"?0:1);
+      if (mode !== "external_edit") assert.equal(f.doc.WordOpenXML,before);
+      assert.ok(!f.notes.some(e=>e.checkpoint==="live_application_passed"));
+    } else {
+      const result = await f.run();
+      assert.equal(result.applied,true); assert.equal(result.saved,false);
+      if (mode === "strict") {
+        assert.ok(finalRangeReads>0);
+        assert.ok(f.notes.some(e=>e.checkpoint==="live_readback_passed"));
+      } else {
+        assert.equal(finalRangeReads,0); assert.equal(structureChecks,1);
+        assert.equal(result.format_verification,"not_run");
+        assert.equal(result.transaction_integrity_verified,true);
+        assert.ok(!f.notes.some(e=>e.checkpoint==="live_readback_passed"));
+        assert.ok(f.notes.some(e=>e.checkpoint==="live_application_passed" && e.format_verification==="not_run"));
+        assert.equal(f.fonts.get(0).Size,mode==="format_fault"?9:16);
+        assert.equal(f.doc.Content.Text,f.model.texts.join("\r")+"\r");
+        assert.ok(f.doc.Undo(1)); assert.equal(f.doc.WordOpenXML,before);
+      }
+    }
+    assert.equal(f.model.callCount,0);
+  }
+});
+
+function commandFixture(texts, mode = "plain", parser, writerSource) {
+  const f = documentFixture(texts, mode, parser, writerSource);
+  f.doc.Application.Build = "12.1.0.30321";
+  // The basic fixture has protected object witnesses. This measured direct
+  // route admits ordinary text only, with the retained comment anchor for
+  // transaction-protection tests.
+  for (const key of ["Tables", "InlineShapes", "Shapes"]) f.doc[key] = coll();
+  f.opts.commandWrite = true;
+  f.opts.formatVerification = "not_run";
+  f.opts.verifyStructure = ({wordOpenXml}) => wordOpenXml === f.doc.WordOpenXML;
+  return f;
+}
+
+test("target command ranges merge independently without overwriting a local omission or text", async () => {
+  const f = commandFixture(["标题甲abc", "标题二"]), [row, heading] = f.body;
+  const before = f.doc.WordOpenXML, text = f.model.texts[0];
+  row.runs = [[0,2,{Size:16,Bold:true}], [2,3,{Size:16}], [3,6,{Size:16,Bold:false}]]
+    .map(([start_utf16,end_utf16,font])=>({start_utf16,end_utf16,font,text_sha256:hash(text.slice(start_utf16,end_utf16))}));
+  heading.style_id="Heading1";heading.style_name="heading 1";
+  f.fonts.get(2).Bold=1; // deliberate gap: target plan does not own this property
+  const original = f.doc.WordOpenXML, range = f.doc.Range;
+  let originalFontReads=0;
+  f.doc.Range=(start,end)=>{
+    const r=range(start,end);
+    if(!r.Text.includes("\r")) r.Font=new Proxy(r.Font,{get(target,key) {
+      if(key==="Size"||key==="Bold")originalFontReads++;
+      return target[key];
+    }});
+    return r;
+  };
+  const result = await f.run();
+  assert.equal(originalFontReads,0);
+  assert.ok(result.applied); assert.equal(result.saved,false); assert.equal(result.format_verification,"not_run");
+  assert.equal(result.transaction_integrity_verified,true);assert.ok(!Object.hasOwn(result,"verified"));
+  const compiled = f.notes.find(e=>e.checkpoint==="command_plan_compiled");
+  assert.equal(compiled.paragraph_count,2); assert.equal(compiled.command_binding_count,2);
+  assert.ok(compiled.command_paragraph_count>0 && compiled.command_font_count>0);
+  assert.ok(!f.notes.some(e=>e.checkpoint==="live_readback_passed"));
+  assert.deepEqual(f.fontWrites.filter(([a,b,key])=>a<text.length && key==="Size"),[[0,6,"Size"]]);
+  assert.deepEqual(f.fontWrites.filter(([a,b,key])=>a<text.length && key==="Bold"),[[0,2,"Bold"],[3,6,"Bold"]]);
+  assert.equal(f.fonts.get(2).Bold,1);assert.equal(f.doc.Content.Text,"标题甲abc\r标题二\r");
+  assert.ok(f.doc.Undo(1)); assert.equal(f.doc.WordOpenXML,original);
+  assert.notEqual(before,original); assert.equal(f.model.callCount,0);
+});
+
+test("command writer falls back on unknown build, strict verification, and protected topology", async()=>{
+  for(const mode of ["unknown_build","getter","strict","table","image","shape","section_layout"]) {
+    const f=commandFixture(["正文甲"]);
+    if(mode==="unknown_build") f.doc.Application.Build="12.1.0.29690";
+    if(mode==="getter") Object.defineProperty(f.doc.Application,"Build",{get(){throw Error("unavailable");}});
+    if(mode==="strict") delete f.opts.formatVerification;
+    if(mode==="table") f.doc.Tables=coll([{Range:{Start:0,End:1,Text:"正"}}]);
+    if(mode==="image") f.doc.InlineShapes=coll([{Range:{Start:0,End:1,Text:"正"},Type:3}]);
+    if(mode==="shape") f.doc.Shapes=coll([{Anchor:{Start:0,End:1,Text:"正"},Type:1}]);
+    if(mode==="section_layout") f.opts.plan.preserve_section_layout=true;
+    const result=await f.run();
+    assert.ok(result.applied,mode);
+    assert.ok(!f.notes.some(e=>e.checkpoint==="command_plan_compiled"),mode);
+    assert.equal(result.format_verification,mode==="strict"?undefined:"not_run",mode);
+    assert.equal(f.fonts.get(0).Size,16,mode);
+  }
+});
+
+test("command setup rejects unknown font key and missing UndoRecord before any writes", async()=>{
+  for(const mode of ["unknown_font","no_undo"]) {
+    const f=commandFixture(["正文甲"]),before=f.doc.WordOpenXML;
+    if(mode==="unknown_font") f.body[0].runs[0].font={Size:16,NotAFontProperty:1};
+    else delete f.doc.Application.UndoRecord;
+    await assert.rejects(f.run(),e=>!e.nativeEvidence.write_attempted&&
+      e.message===(mode==="unknown_font"?"WPS_NATIVE_PLAN_INVALID":"WPS_NATIVE_PROPERTY_UNAVAILABLE"));
+    assert.equal(f.doc.WordOpenXML,before);assert.equal(f.events.length,0);
+  }
+});
+
+test("failed target commands undo once with explicit snapshot-only proof and never undo foreign edits", async()=>{
+  for(const mode of ["setter","structure","external_edit"]) {
+    const f=commandFixture(["正文甲"]),before=f.doc.WordOpenXML;
+    if(mode==="setter") {let thrown=false; f.afterSet((tag,key)=>{if(!thrown&&tag==="f0"&&key==="Size"){thrown=true;throw Error("after native mutation");}});}
+    else f.opts.verifyStructure=()=>{
+      if(mode==="external_edit") f.model.rev="foreign formatting";
+      return mode!=="structure";
+    };
+    await assert.rejects(f.run(),e=>{
+      if(mode==="external_edit") return e.nativeEvidence.ownership_lost && !e.rolledBack;
+      assert.ok(e.rolledBack&&e.nativeEvidence.rollback_snapshot_matches);
+      assert.ok(e.nativeEvidence.rollback_snapshot_only_property_count>0);
+      assert.equal(e.nativeEvidence.rollback_command_fields_verification,"snapshot_only");
+      assert.equal(e.nativeEvidence.rollback_property_readback_matches,null);
+      assert.equal(e.nativeEvidence.rollback_retained_property_readback_matches,true);
+      return true;
+    });
+    assert.equal(f.events.filter(e=>e==="undo-ours").length,mode==="external_edit"?0:1);
+    if(mode!=="external_edit") assert.equal(f.doc.WordOpenXML,before);
+    assert.ok(!f.notes.some(e=>e.checkpoint==="live_application_passed"));assert.equal(f.model.callCount,0);
+  }
+});
+
+test("command rollback receipt requires the exact invocation, verified single undo and strict original saved state",async()=>{
+  for(const mode of ["exact","stable_dirty","saved_changed_during_read","snapshot_residual","wrong_revision","unfrozen","no_binding","after_rollback_rejected",
+    "after_rollback_edit","after_rollback_saved","original_saved_unknown"]){
+    const f=commandFixture(["正文测试"]);f.model.saved=true;
+    const before=f.doc.WordOpenXML, plan=f.opts.plan;
+    const binding={operation_id:"owned-operation",request_id:"this-request",document_identity:plan.document_identity,
+      document_revision:mode==="wrong_revision"?"foreign-revision":hash(before),host_generation:plan.host_generation};
+    if(mode!=="no_binding")f.opts.commandRollbackBinding=mode==="unfrozen"?binding:Object.freeze(binding);
+    f.opts.verifyStructure=()=>false;
+    let dirtied=false;
+    if(mode==="stable_dirty"||mode==="snapshot_residual")f.afterSet(()=>{
+      if(f.events.includes("undo-ours")) {
+        if(mode==="stable_dirty")f.model.saved=false;
+        else f.model.rev="surviving XML drift";
+      }
+    });
+    if(mode==="saved_changed_during_read"){
+      const old=Object.getOwnPropertyDescriptor(f.doc,"WordOpenXML").get;
+      Object.defineProperty(f.doc,"WordOpenXML",{get(){
+        const xml=old.call(f.doc);
+        if(f.events.includes("undo-ours")&&!dirtied){dirtied=true;f.model.saved=false;}
+        return xml;
+      }});
+    }
+    if(mode==="after_rollback_rejected")f.opts.assertCurrent=({phase})=>phase!=="after_rollback";
+    if(mode==="after_rollback_edit"||mode==="after_rollback_saved")f.opts.assertCurrent=({phase})=>{
+      if(phase==="after_rollback"){
+        if(mode==="after_rollback_edit")f.model.rev="new foreign revision";
+        else f.model.saved=false;
+      }
+      return true;
+    };
+    if(mode==="original_saved_unknown"){
+      let savedReads=0;
+      Object.defineProperty(f.doc,"Saved",{get(){
+        if(f.events.includes("undo-ours"))return false;
+        return ++savedReads===2?undefined:true;
+      }});
+    }
+    const strictLocalSuccess=["exact","wrong_revision","unfrozen","no_binding"].includes(mode);
+    await assert.rejects(f.run(),e=>{
+      assert.equal(e.rolledBack,strictLocalSuccess,mode);
+      assert.equal(e.recoveryRequired,!strictLocalSuccess,mode);
+      assert.equal(e.nativeEvidence.rollback_single_undo_confirmed,true,mode);
+      assert.equal(e.nativeEvidence.rollback_undo_count,1,mode);
+      assert.equal(e.nativeEvidence.rollback_property_readback_matches,null,mode);
+      assert.equal(e.nativeEvidence.rollback_standard_property_readback_matches,null,mode);
+      assert.equal(e.nativeEvidence.rollback_command_fields_verification,"snapshot_only",mode);
+      if(mode==="exact"){
+        assert.equal(e.commandRollbackReceipt,binding);
+        assert.equal(e.nativeEvidence.rollback_snapshot_receipt_verified,true);
+        assert.equal(e.nativeEvidence.rollback_retained_property_readback_matches,true);
+        assert.equal(e.nativeEvidence.rollback_retained_standard_property_readback_matches,true);
+        assert.equal(e.nativeEvidence.rollback_saved_matches,true);
+        assert.equal(e.nativeEvidence.rollback_grid_verification,"not_applicable");
+      }else{
+        assert.equal(e.commandRollbackReceipt,undefined,mode);
+        assert.notEqual(e.nativeEvidence.rollback_snapshot_receipt_verified,true,mode);
+      }
+      if(mode==="snapshot_residual"||mode==="after_rollback_edit")assert.equal(e.nativeEvidence.rollback_snapshot_matches,false);
+      if(["stable_dirty","after_rollback_saved","original_saved_unknown"].includes(mode))assert.equal(e.nativeEvidence.rollback_saved_matches,false);
+      if(mode==="saved_changed_during_read")assert.equal(e.nativeEvidence.rollback_saved_state_stable,false);
+      return true;
+    });
+    assert.equal(f.events.filter(e=>e==="undo-ours").length,1,mode);
+    assert.equal(f.model.callCount,0,mode);
+  }
+});
+
 test("final mixed-parent readback covers each leaf, falls back on ambiguity and detects a changed last glyph", async () => {
   for (const mode of ["uniform","ambiguous","getter","font","range","tail","wrong-bounds"]) {
     const f = documentFixture(["甲乙丙丁"]);
@@ -2667,7 +2898,7 @@ test("document batch does not undo a new record opened during async rollback con
   assert.equal(f.model.callCount, 0);
 });
 
-function phaseHarness(f, quiet=false, onTimer, parser) {
+function phaseHarness(f, quiet=false, onTimer, parser, writerSource=source) {
   const ticks=[], frames=[], notes=[];
   let recording=false, label="";
   f.doc.Application={ ScreenUpdating:true, ScreenRefresh() { frames.push(f.doc.WordOpenXML); },
@@ -2679,7 +2910,7 @@ function phaseHarness(f, quiet=false, onTimer, parser) {
   f.opts.animation={};
   f.opts.onCheckpoint=(event)=>notes.push({...event,setters:f.events.length});
   const win={setTimeout(callback,ms){ticks.push(ms);onTimer?.(ticks.length);setImmediate(callback);}};
-  vm.runInNewContext(source,{window:win,DOMParser:parser});
+  vm.runInNewContext(writerSource,{window:win,DOMParser:parser});
   return {notes,ticks,frames,win,run:()=>win.DocxToolNativeFormatter.apply(f.opts)};
 }
 
@@ -5110,8 +5341,9 @@ for(const slot of ["NameAscii","NameFarEast","NameOther"])
     assert.equal(f.doc.WordOpenXML,init);
   });
 
-for(const mode of ["packet-success","internal-goback","ordinary-bookmark","partial-authority","stale-receipt","compile-inactive","cancel-during-compile","edit-during-compile","host-switch-during-compile","edit-without-event-at-yield","edit-and-cancel-at-yield","edit-and-failed-yield","literal-preserved","literal-mismatch","edit-without-event-at-literal","alter-metadata","alter-final-paraid","wrong-packet-readback-text","wrong-packet-candidate-index"]) test(`native whole-row packets preserve ownership: ${mode}`,async()=>{
-  let verifyingFinal = false, finalParses = 0;
+for(const mode of ["heading-text-once","heading-text-invalid","packet-success","internal-goback","ordinary-bookmark","partial-authority","stale-receipt","compile-inactive","cancel-during-compile","edit-during-compile","host-switch-during-compile","edit-without-event-at-yield","edit-and-cancel-at-yield","edit-and-failed-yield","literal-preserved","literal-mismatch","edit-without-event-at-literal","alter-metadata","alter-final-paraid","wrong-packet-readback-text","wrong-packet-candidate-index","application-only-literal","application-only-meta","application-only-paraid"]) test(`native whole-row packets preserve ownership: ${mode}`,async()=>{
+  let verifyingFinal = false, finalParses = 0, headingStage=false;
+  const headingMode=mode.startsWith("heading-text-"), headingRangeReads=[];
   class CountingParser extends directFixtureDom() {
     parseFromString(...args) {
       if (verifyingFinal) finalParses++;
@@ -5122,9 +5354,30 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
   f.opts.onCheckpoint = ({ checkpoint, stage }) => {
     if (checkpoint === "native_format_readback_started" && stage === "final_native_readback") verifyingFinal = true;
     if (checkpoint === "live_readback_passed") verifyingFinal = false;
+    if(checkpoint==="native_stage_started")headingStage=stage==="headings";
+    if(checkpoint==="native_stage_completed"&&stage==="headings")headingStage=false;
   };
+  if(headingMode)f.paragraphs.forEach((paragraph,i)=>{
+    const old=Object.getOwnPropertyDescriptor(paragraph,"Range").get;
+    let acquisitions=0;
+    Object.defineProperty(paragraph,"Range",{get(){
+      const range=old.call(paragraph);
+      if(!headingStage)return range;
+      const n=++acquisitions,actual=range.Text;
+      const receipt={gets:0};headingRangeReads.push(receipt);
+      Object.defineProperty(range,"Text",{get(){
+        receipt.gets++;
+        return mode==="heading-text-invalid"&&i===0&&n===1?"\r":actual;
+      }});
+      return range;
+    }});
+  });
   let cancelled=false,compiled=0,inserted=0,dispatched=false,literalCalls=0;
-  const literalMode=["literal-preserved","literal-mismatch","edit-without-event-at-literal"].includes(mode);
+  const applicationOnly=mode.startsWith("application-only");
+  const metadataFault=["alter-metadata","application-only-meta"].includes(mode);
+  const paraIdFault=["alter-final-paraid","application-only-paraid"].includes(mode);
+  const literalMode=["literal-preserved","literal-mismatch","edit-without-event-at-literal","application-only-literal"].includes(mode);
+  if(applicationOnly) f.opts.formatVerification="not_run";
   f.opts.batchFontReadback=true;f.opts.writeFastPath=false;
   f.doc.Application.Build="12.1.0.30321";
   f.doc.Application.Options={ApplyFarEastFontsToAscii:true,ConvertHighAnsiToFarEast:true};
@@ -5132,11 +5385,12 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
   for(const k of ["Tables","InlineShapes","Lists","Bookmarks","Comments","Fields","Revisions","ContentControls"])f.doc[k]=coll([]);
   for(let i=0;i<f.paragraphs.length;i++)f.paragraphs[i].ParaID=i+1;
   if(["internal-goback","ordinary-bookmark"].includes(mode))f.doc.Bookmarks=coll([{Name:mode==="internal-goback"?"_GoBack":"user-bookmark",Range:{Start:0,End:0,Text:""}}]);
-  for(const row of f.body){row.format={Alignment:1};row.runs[0].font={Size:16,Bold:true,...(literalMode?{Color:0}:{})};}
+  for(const row of f.body){row.format={Alignment:1};row.runs[0].font={Size:16,Bold:true,...(literalMode?{Color:0}:{})};
+    if(headingMode){row.style_id="Heading1";row.style_name="heading 1";}}
   for(const font of f.fonts.values()){font.Size=12;font.Bold=literalMode;if(literalMode)font.Color=255;}
-  if(mode==="alter-metadata")f.fonts.get(0).Meta="zh-CN";
+  if(metadataFault)f.fonts.get(0).Meta="zh-CN";
   for(let i=0;i<texts.length;i++)f.fonts.get(i*2).XmlId=(i+1).toString(16).padStart(8,"0").toUpperCase();
-  if(mode==="alter-final-paraid"){
+  if(paraIdFault){
     const record=f.doc.Application.UndoRecord,finish=record.EndCustomRecord.bind(record);
     record.EndCustomRecord=()=>{finish();f.fonts.get(0).XmlId="FF00AA00";};
   }
@@ -5177,7 +5431,7 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
       result.InsertXML=xml=>{
         const spec=JSON.parse(xml);assert.equal(spec.start,start);assert.equal(spec.end,end);
         for(let at=start;at<end;at++){f.fonts.get(at).Size=16;f.fonts.get(at).Bold=true;if(literalMode)f.fonts.get(at).Color=0;}
-        if(mode==="alter-metadata"&&start===0)f.fonts.get(0).Meta="en-US";
+        if(metadataFault&&start===0)f.fonts.get(0).Meta="en-US";
         inserted++;
         pendingReadback = { start, end, collectionGets: 0, countGets: 0, textGets: 0 };
       };
@@ -5212,7 +5466,11 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
     f.opts.assertCurrent=({phase})=>!(mode==="host-switch-during-compile"&&dispatched&&phase==="between_batches");
   }else f.opts.animation=undefined;
   f.opts.packetAuthorizedRows=Array.from({length:texts.length},(_,i)=>i).filter(i=>mode!=="partial-authority"||i%2===0);
-  if(literalMode)f.opts.verifyStructure=({wordOpenXml,packetLiteralRows,packetEffectiveBuild})=>{
+  if(applicationOnly)f.opts.verifyStructure=({wordOpenXml,packetLiteralRows,packetEffectiveBuild})=>{
+    assert.equal(wordOpenXml,xml());assert.equal(packetLiteralRows,undefined);assert.equal(packetEffectiveBuild,undefined);
+    return true;
+  };
+  else if(literalMode)f.opts.verifyStructure=({wordOpenXml,packetLiteralRows,packetEffectiveBuild})=>{
     assert.equal(packetEffectiveBuild,"12.1.0.30321");
     assert.equal(wordOpenXml,xml());assert.ok(packetLiteralRows.length>0);
     const result={};for(const row of packetLiteralRows)for(const check of row.checks){
@@ -5242,14 +5500,14 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
       assert.equal(scanCollectionGets, 1);
       assert.equal(scanCountGets, 1);
     }
-    assert.equal(stage,"body_base");assert.equal(wordOpenXml,xml());assert.equal(templateXml,"<mark-free/>");
+    assert.equal(stage,headingMode?"headings":"body_base");assert.equal(wordOpenXml,xml());assert.equal(templateXml,"<mark-free/>");
     if(mode==="cancel-during-compile")cancelled=true;
     if(mode==="edit-during-compile"){editGuard.changed=true;f.model.userEdit="unowned";}
     return rows.map((r,i)=>({index:r.source_index,host_paragraph_index:r.host_paragraph_index,
       para_id:mode==="stale-receipt"&&i===0?"0000DEAD":r.para_id,
       xml:JSON.stringify({start:r.host_paragraph_index*2,end:r.host_paragraph_index*2+1})}));
   };
-  if(mode==="alter-metadata"||mode==="alter-final-paraid"){
+  if(metadataFault||paraIdFault){
     await assert.rejects(f.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_PRESERVATION_MISMATCH");
     assert.equal(f.events.filter(e=>e==="undo-ours").length,1);assert.equal(xml(),before);
   }else if(mode==="wrong-packet-candidate-index"){
@@ -5269,16 +5527,18 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
     if(mode==="edit-during-compile")assert.equal(f.model.userEdit,"unowned");
     if(externalYield||mode==="edit-without-event-at-literal")assert.equal(f.fonts.get(2).Size,15);
   }else{
-    assert.equal((await f.run()).applied,true);
+    const result=await f.run();assert.equal(result.applied,true);
+    if(applicationOnly){assert.equal(result.format_verification,"not_run");assert.ok(!f.notes.some(e=>e.checkpoint==="live_readback_passed"));}
     for(const font of f.fonts.values()){assert.equal(font.Size,16);assert.equal(font.Bold,true);if(literalMode)assert.equal(font.Color,0);}
     assert.equal(f.doc.Undo(1),true);assert.equal(xml(),before);
   }
   assert.equal(compiled,["compile-inactive","ordinary-bookmark","wrong-packet-candidate-index"].includes(mode)?0:1,mode);
-  assert.equal(inserted,["packet-success","internal-goback","alter-metadata","alter-final-paraid"].includes(mode)?100:mode==="partial-authority"?50:externalYield||mode==="wrong-packet-readback-text"?1:literalMode?99:0,mode);
+  assert.equal(inserted,["packet-success","internal-goback","heading-text-once"].includes(mode)||metadataFault||paraIdFault?100:mode==="partial-authority"?50:externalYield||mode==="wrong-packet-readback-text"?1:literalMode||mode==="heading-text-invalid"?99:0,mode);
+  if(headingMode){assert.ok(headingRangeReads.length>=100);assert.ok(headingRangeReads.every(r=>r.gets<=1));}
   assert.equal(packetReadbacks.length, inserted);
   assert.ok(packetReadbacks.every(r => r.collectionGets === 1 && r.countGets === 1 && r.textGets === 1));
   if (mode === "packet-success") assert.equal(finalParses, 1);
-  if(literalMode)assert.equal(literalCalls,99);
+  if(literalMode)assert.equal(literalCalls,applicationOnly?0:99);
 });
 
 
@@ -5894,3 +6154,394 @@ for(const mode of ["preserved","inherited","changed","unknown","server-match","s
     if(mode.startsWith("server-"))assert.equal(f.serverChecks.length,1);
   });
 }
+
+// Tests expose only the already existing independent verifier, after the
+// production application-only receipt. Do not bypass the actual command gate
+// or falsely claim that the app-only request itself verified format values.
+const specialOracleMarker='          note("live_application_passed", { change_count: writes, save_called: false,';
+assert.equal(source.split(specialOracleMarker).length,2);
+const specialOracleSource=source.replace(specialOracleMarker,`          window.DocxToolSpecialOracle=()=>{
+            verifyBoundSnapshot(ownedXml,"test_bind_after_application");
+            const result=verifyValue(batchProof || currentStyleReadback || ops.some(op=>op.commandControlUnderline) ? ownedXml : undefined);
+            verifyBoundSnapshot(ownedXml,"test_finish_after_application");
+            return result;
+          };
+${specialOracleMarker}`);
+async function independentSpecialRejectsAndRestores(f,before,xml) {
+  const applied=await f.run();assert.equal(applied.format_verification,"not_run");
+  assert.ok(f.notes.some(e=>e.checkpoint==="command_plan_compiled"));
+  assert.ok(!f.notes.some(e=>e.checkpoint==="live_readback_passed"));
+  assert.throws(()=>f.win.DocxToolSpecialOracle(),/WPS_NATIVE_READBACK_MISMATCH/);
+  // This isolated test copy is still ours and no user edit intervened.
+  assert.equal(f.doc.Undo(1),true);
+  assert.equal(f.events.filter(e=>e==="undo-ours").length,1);assert.equal(xml(),before);
+}
+function specialDom(){
+  const Base=directFixtureDom(),base=new Base();
+  return class {
+    parseFromString(xml){
+      const parsed=base.parseFromString(xml), root=parsed.documentElement;
+      const body=root.childNodes[0].childNodes[0].childNodes[0].childNodes[0];
+      for(const row of body.childNodes)for(const run of row.childNodes){
+        if(run.localName!=="r")continue;
+        for(const child of run.childNodes){
+          if(child.localName!=="t")continue;
+          const text=child.childNodes.map(t=>t.nodeValue).join("");
+          if(text==="\v"||text==="\f"){
+            child.localName="br";child.childNodes=[];
+            const type=text==="\v"?"textWrapping":"page";
+            child.attributes=[{namespaceURI:child.namespaceURI,localName:"type",value:type}];
+            child.getAttributeNS=(ns,key)=>ns===child.namespaceURI&&key==="type"?type:null;
+          }
+        }
+      }
+      return parsed;
+    }
+  }
+}
+function specialFixture(mode="ok"){
+  const text="A\vBC\fD",date="2026", f=commandFixture([text,"",date],"plain",specialDom(),specialOracleSource);
+  f.opts.commandWrite=true;f.opts.formatVerification="not_run";f.opts.batchFontReadback=false;
+  f.opts.verifyStructure=async()=>true;
+  for(let i=0;i<f.paragraphs.length;i++)f.paragraphs[i].ParaID=i+1;
+  if(mode==="wrong-native-id")f.paragraphs[0].ParaID=99;
+  const row=f.body[0];
+  row.verify_source_layout=true;
+  const specs=[[0,1,{Size:16,Bold:true,Underline:0}],[1,2,{Size:16,Bold:false}],[2,4,{Size:16,Bold:false,Underline:0}],
+    [4,5,{}],[5,6,{Size:18,Bold:false,Underline:1}]];
+  row.runs=specs.map(([a,b,font])=>({start_utf16:a,end_utf16:b,text_sha256:hash(text.slice(a,b)),font}));
+  const blank=f.body[1];blank.runs=[];blank.verify_contextual_spacing_off=true;
+  const dated=f.body[2];dated.style_id="DCT-DateLine";dated.style_name="Docxtool Date Line";
+  const ts={...f.styles.get("Docxtool Title"),NameLocal:"Docxtool Date Line"};
+  f.styles.set(ts.NameLocal,ts);
+  for(const font of f.fonts.values())font.Underline=0;
+  const offsets=[0,text.length+1,text.length+2];
+  const xmlIds=[1,2,3].map(x=>x.toString(16).padStart(8,"0"));
+  const xml=()=>JSON.stringify({
+    rows:f.model.texts.map((t,i)=>Array.from(t,(ch,j)=>{const font=f.fonts.get(offsets[i]+j);return [ch,font.Size,null,
+      mode==="unknown-underline"&&i===0&&j===3?null:{val:font.Underline?"single":"none"}];})),
+    paraIds:xmlIds.slice(),paragraphProps:[mode==="control-mark"?[["rPr",{}]]:null,mode==="empty-mark"?[["tabs",{}]]:null,null],
+    liveState:f.paragraphs.map(p=>[p.Style.NameLocal,{...p.Range.ParagraphFormat}]),
+    fonts:[...f.fonts.values()].map(font=>[font.Size,font.Bold,font.Underline])
+  });
+  Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+  return {f,xml,offsets,xmlIds};
+}
+test("special command controls/empty/date: all planned visible direct ranges, old control getter, no control overlap or empty Font",async()=>{
+  const {f,xml,offsets}=specialFixture();
+  const before=xml();
+  let controls=0,visibleDirectGets=0;const old=f.doc.Range;
+  f.doc.Range=(a,b)=>{const r=old(a,b),isControl=a===1&&b===2;return {...r,Font:new Proxy(r.Font,{get(t,k){
+    if(isControl&&["Size","Bold"].includes(k))controls++;
+    if(a<6&&!isControl&&["Size","Bold"].includes(k))visibleDirectGets++;
+    return t[k];
+  }})};};
+  const result=await f.run();assert.equal(result.format_verification,"not_run");
+  assert.ok(controls>0);assert.equal(visibleDirectGets,0);
+  for(const [a,b,k] of f.fontWrites){
+    if(a<6){
+      assert.equal(a<=4&&b>4,false,"no setter touches inner page break");
+      if(a<=1&&b>1)assert.ok(a===1&&b===2&&["Bold","Size"].includes(k),"only explicitly planned standalone soft break");
+    }
+    assert.ok(!(a===offsets[1]&&b===offsets[1]+1),"blank has no font setter");
+  }
+  for(const [i,size,bold,underline] of [[0,16,true,0],[2,16,false,0],[3,16,false,0],[5,18,false,1]]){
+    const font=f.fonts.get(i);assert.equal(font.Size,size);assert.equal(!!font.Bold,bold);assert.equal(font.Underline,underline);
+  }
+  assert.equal(f.doc.Content.Text,"A\vBC\fD\r\r2026\r");
+  const note=f.notes.find(e=>e.checkpoint==="command_plan_compiled");
+  assert.equal(note.paragraph_count,3);assert.ok(note.command_binding_count===2); // blank and date, not protected control.
+  assert.doesNotThrow(()=>f.win.DocxToolSpecialOracle());
+  assert.equal(f.doc.Undo(1),true);assert.equal(xml(),before);
+});
+test("special command source-bound native ParaID mismatch fails before edits",async()=>{
+  const {f,xml}=specialFixture("wrong-native-id"),before=xml();
+  await assert.rejects(f.run(),e=>e.message==="WPS_NATIVE_PARAGRAPH_CHANGED"&&!e.rolledBack);
+  assert.equal(xml(),before);assert.ok(!f.events.some(e=>e==="undo-ours"));
+});
+test("special command unavailable native ParaID uses original writer for that row",async()=>{
+  const {f}=specialFixture();delete f.paragraphs[0].ParaID;
+  assert.equal((await f.run()).applied,true);
+  const stats=f.notes.find(e=>e.checkpoint==="command_plan_compiled");
+  assert.equal(stats.paragraph_count,2);assert.equal(stats.command_binding_count,2);
+});
+test("special command empty paragraph metadata denies command binding, preserving old path",async()=>{
+  const {f}=specialFixture("empty-mark");
+  assert.equal((await f.run()).applied,true);
+  const stats=f.notes.find(e=>e.checkpoint==="command_plan_compiled");
+  assert.equal(stats.command_binding_count,1);
+  assert.equal(stats.paragraph_count,2);
+});
+test("special command protected layout structure fault restores once",async()=>{
+  const {f,xml}=specialFixture(),before=xml();
+  f.opts.verifyStructure=async()=>false;
+  await assert.rejects(f.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_PRESERVATION_MISMATCH");
+  assert.equal(f.events.filter(e=>e==="undo-ours").length,1);assert.equal(xml(),before);
+});
+test("special command late visible glyph mismatch fails the independent actual snapshot oracle",async()=>{
+  const {f,xml}=specialFixture(),before=xml();
+  const rec=f.doc.Application.UndoRecord,finish=rec.EndCustomRecord;
+  rec.EndCustomRecord=()=>{finish();f.fonts.get(3).Size=11;};
+  await independentSpecialRejectsAndRestores(f,before,xml);
+});
+
+
+test("special command protected mark on break row denies new visible commands",async()=>{
+  const {f}=specialFixture("control-mark");
+  assert.equal((await f.run()).applied,true);
+  const stats=f.notes.find(e=>e.checkpoint==="command_plan_compiled");
+  assert.equal(stats.command_binding_count,2);
+  assert.equal(stats.paragraph_count,2);
+});
+test("special command unfamiliar valid control property falls back to original writer",async()=>{
+  const {f}=specialFixture();
+  f.fonts.get(1).Color=255;
+  f.body[0].runs[1].font.Color=0; // valid old field, not qualified for special commands
+  const applied=await f.run();assert.equal(applied.applied,true);
+  const stats=f.notes.find(e=>e.checkpoint==="command_plan_compiled");
+  assert.equal(stats.paragraph_count,2); // blank and date only, entire control row uses prior writer
+  assert.equal(f.fonts.get(1).Color,0);
+});
+test("special command malformed control font key still rejects before any edits",async()=>{
+  const {f,xml}=specialFixture(),before=xml(),initialEvents=f.events.length;
+  f.body[0].runs[1].font.UnrecognizedFontKey=0;
+  await assert.rejects(f.run(),e=>e.message==="WPS_NATIVE_PLAN_INVALID"&&!e.nativeEvidence.write_attempted&&!e.rolledBack);
+  assert.equal(xml(),before);assert.equal(f.events.length,initialEvents);
+});
+test("special command changed XML ParaID in a no-packet document rejects then undoes once",async()=>{
+  const {f,xml,xmlIds}=specialFixture(),before=xml();
+  const record=f.doc.Application.UndoRecord,end=record.EndCustomRecord,start=record.StartCustomRecord;
+  record.StartCustomRecord=label=>{start(label);const old=f.doc.Undo;f.doc.Undo=count=>{const x=old(count);xmlIds[0]="00000001";return x;};};
+  record.EndCustomRecord=()=>{end();xmlIds[0]="FEEE0001";};
+  await assert.rejects(f.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_PRESERVATION_MISMATCH");
+  assert.equal(f.events.filter(e=>e==="undo-ours").length,1);assert.equal(xml(),before);
+});
+
+test("mixed Underline real regression: false homogeneous Getter cannot skip planned visible four digits",async()=>{
+  // Exact same failing shape: first half no-underline, second half underlined;
+  // turn the existing A–D protected fixture into a four-visible-glyph span
+  // by testing a separate 4-digit fixture with an isolated trailing control.
+  const text="1234\v",h=commandFixture([text,""],"plain",specialDom(),specialOracleSource);
+  h.opts.commandWrite=true;h.opts.batchFontReadback=false;h.opts.verifyStructure=async()=>true;
+  h.opts.formatVerification="not_run";
+  for(let i=0;i<h.paragraphs.length;i++)h.paragraphs[i].ParaID=i+1;
+  const row=h.body[0];row.verify_source_layout=true;
+  row.runs=[
+    {start_utf16:0,end_utf16:4,text_sha256:hash(text.slice(0,4)),font:{Size:16,Bold:false,Underline:0}},
+    {start_utf16:4,end_utf16:5,text_sha256:hash("\v"),font:{Size:16,Bold:false}}
+  ];
+  h.body[1].runs=[];h.body[1].verify_contextual_spacing_off=true;
+  for(let i=0;i<4;i++)h.fonts.get(i).Underline=i>=2?1:0;
+  // Existing direct fixture can simulate exact actual XML (not expected).
+  const doc=h.doc,old=doc.Range;
+  Object.defineProperty(doc,"WordOpenXML",{get:()=>JSON.stringify({
+    rows:h.model.texts.map((t,i)=>Array.from(t,(ch,j)=>{const f=h.fonts.get((i?text.length+1:0)+j);return [ch,f.Size,null,{val:f.Underline?"single":"none"}];})),
+    paraIds:["00000001","00000002"],paragraphProps:[null,null],
+    liveState:h.paragraphs.map(p=>[p.Style.NameLocal,{...p.Range.ParagraphFormat}]),
+    fonts:[...h.fonts.values()].map(f=>[f.Size,f.Bold,f.Underline])
+  })});
+  doc.Range=(a,b)=>{
+    const r=old(a,b);
+    return {...r,Font:new Proxy(r.Font,{get(t,k){
+      if(k==="Underline"&&a===0&&b===4)return 0;
+      return t[k];
+    }})};
+  };
+  const before=[...h.fonts.values()].map(f=>f.Underline);
+  assert.equal((await h.run()).applied,true);
+  assert.ok(h.fontWrites.some(([a,b,k])=>a===0&&b===4&&k==="Underline"));
+  for(let i=0;i<4;i++)assert.equal(h.fonts.get(i).Underline,0);
+  assert.equal(h.doc.Content.Text,"1234\v\r\r");
+  assert.doesNotThrow(()=>h.win.DocxToolSpecialOracle());
+  assert.equal(h.doc.Undo(1),true);
+  assert.deepEqual([...h.fonts.values()].map(f=>f.Underline),before);
+});
+test("mixed Underline fresh explicit mismatch overrides false uniform native getter and undoes once",async()=>{
+  const {f,xml}=specialFixture(),before=xml();
+  f.body[0].runs[2].font.Underline=0;
+  const range=f.doc.Range;
+  f.doc.Range=(a,b)=>{
+    const r=range(a,b);
+    return {...r,Font:new Proxy(r.Font,{get(t,k){
+      if(k==="Underline"&&a===2&&b===4)return 0;
+      return t[k];
+    }})};
+  };
+  const rec=f.doc.Application.UndoRecord,finish=rec.EndCustomRecord;
+  rec.EndCustomRecord=()=>{finish();f.fonts.get(3).Underline=1;};
+  await independentSpecialRejectsAndRestores(f,before,xml);
+});
+
+test("mixed Underline unknown fresh XML uses exact native glyph, not misleading hull",async()=>{
+  for(const fault of [false,true]) {
+    const {f,xml}=specialFixture("unknown-underline"),before=xml(),range=f.doc.Range;
+    let nativeExactGlyphReads=0;
+    f.doc.Range=(a,b)=>{const r=range(a,b);return {...r,Font:new Proxy(r.Font,{get(t,k){
+      if(k==="Underline"&&a===2&&b===4)return 0;
+      if(k==="Underline"&&a===3&&b===4)nativeExactGlyphReads++;
+      return t[k];
+    }})};};
+    if(fault){
+      const rec=f.doc.Application.UndoRecord,end=rec.EndCustomRecord;
+      rec.EndCustomRecord=()=>{end();f.fonts.get(3).Underline=1;};
+      await independentSpecialRejectsAndRestores(f,before,xml);
+    }else{
+      const result=await f.run();assert.equal(result.format_verification,"not_run");
+      assert.doesNotThrow(()=>f.win.DocxToolSpecialOracle());
+      assert.equal(f.doc.Undo(1),true);assert.equal(xml(),before);
+    }
+    assert.ok(nativeExactGlyphReads>0);
+  }
+});
+function makeUnderlineCanary(origin, fault=null){
+  const text="A7\v89\fZ";
+  let inherited=origin==="inherited_theme";
+  const Base=specialDom(),base=new Base(),W="http://schemas.openxmlformats.org/wordprocessingml/2006/main";
+  const node=(name,children=[],attrs={})=>({nodeType:1,namespaceURI:W,localName:name,childNodes:children,
+    attributes:Object.keys(attrs).map(localName=>({namespaceURI:W,localName,value:attrs[localName]})),
+    getAttributeNS:(ns,key)=>ns===W&&Object.hasOwn(attrs,key)?attrs[key]:null});
+  const Dom=class{
+    parseFromString(xml){
+      const parsed=base.parseFromString(xml);
+      if(inherited){
+        const styles=parsed.documentElement.childNodes[1].childNodes[0].childNodes[0];
+        styles.childNodes.push(node("style",[node("name",[],{val:"Normal"}),node("rPr",[node("u",[],{val:"single",themeColor:"accent1"})])],{type:"paragraph",styleId:"Normal",default:"1"}));
+      }
+      return parsed;
+    }
+  };
+  const f=commandFixture([text,""],"plain",Dom,specialOracleSource),r=f.body[0];
+  f.opts.commandWrite=true;f.opts.batchFontReadback=false;f.opts.verifyStructure=async()=>true;
+  for(let i=0;i<f.paragraphs.length;i++)f.paragraphs[i].ParaID=i+1;
+  r.verify_source_layout=true;r.runs=[
+    [0,1,{Size:16,Bold:true,Underline:0}],[1,2,{Size:16,Bold:false,Underline:0}],[2,3,{Size:16,Bold:false}],
+    [3,5,{Size:16,Bold:false,Underline:0}],[5,6,{}],[6,7,{Size:16,Bold:false,Underline:0}]
+  ].map(([a,b,font])=>({start_utf16:a,end_utf16:b,text_sha256:hash(text.slice(a,b)),font}));
+  f.body[1].runs=[];f.body[1].verify_contextual_spacing_off=true;
+  const visible=[0,1,3,4,6],marked=[1,3,4];
+  for(const i of visible){
+    f.fonts.get(i).Bold=i===0;
+    f.fonts.get(i).Underline=(origin==="direct_mixed"&&marked.includes(i)||inherited)?1:0;
+  }
+  // Model actual source direct-vs-inherited serialization and original values.
+  // The style-level underline above is not an oracle for the target.
+  const wasWritten=i=>f.fontWrites.some(([a,b,key])=>a<=i&&i<b&&key==="Underline")&&!f.events.includes("undo-ours");
+  const xml=()=>JSON.stringify({
+    rows:f.model.texts.map((t,p)=>Array.from(t,(ch,j)=>{
+      const font=f.fonts.get((p?text.length+1:0)+j);
+      return [ch,font.Size,null,inherited&&visible.includes(j)&&!wasWritten(j)?null:{val:font.Underline?"single":"none"}];
+    })),
+    paraIds:["00000001","00000002"],paragraphProps:[null,null],
+    liveState:f.paragraphs.map(p=>[p.Style.NameLocal,{...p.Range.ParagraphFormat}]),
+    fonts:[...f.fonts.values()].map(font=>[font.Size,font.Bold,font.Underline])
+  });
+  Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+  const range=f.doc.Range;
+  f.doc.Range=(a,b)=>{const r=range(a,b);
+    return {...r,Font:new Proxy(r.Font,{get(t,k){
+      if(k==="Underline"&&a===3&&b===5)return 0; // real false-uniform failure
+      return t[k];
+    }})};};
+  if(fault){
+    const rec=f.doc.Application.UndoRecord,end=rec.EndCustomRecord;
+    rec.EndCustomRecord=()=>{end();if(fault==="underline")f.fonts.get(4).Underline=1;else f.fonts.get(0).Bold=false;};
+  }
+  return {f,xml,text,visible};
+}
+for(const origin of ["plain","direct_mixed","inherited_theme"]){
+  test("canary: same target and controls, old "+origin+" still sets explicit none and preserves first glyph",async()=>{
+    const {f,xml,text,visible}=makeUnderlineCanary(origin),before=xml();
+    const sourceFont=[...f.fonts.values()].map(x=>[x.Bold,x.Underline]);
+    const result=await f.run();assert.equal(result.applied,true);
+    const stats=f.notes.find(e=>e.checkpoint==="command_plan_compiled");
+    assert.equal(stats.paragraph_count,2);assert.equal(stats.command_binding_count,1);
+    for(const i of visible){assert.equal(f.fonts.get(i).Underline,0);assert.equal(!!f.fonts.get(i).Bold,i===0);}
+    for(const [a,b,key] of f.fontWrites)if(key==="Underline")assert.doesNotMatch(text.slice(a,b),/[\v\f]/);
+    assert.ok(f.fontWrites.some(([a,b,key])=>a===3&&b===5&&key==="Underline"));
+    assert.equal(f.doc.Content.Text,text+"\r\r");
+    assert.doesNotThrow(()=>f.win.DocxToolSpecialOracle());
+    assert.equal(f.doc.Undo(1),true);
+    assert.deepEqual([...f.fonts.values()].map(x=>[x.Bold,x.Underline]),sourceFont);
+    assert.equal(xml(),before);assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+  });
+  for(const fault of ["underline","prefix"]){
+    test("canary: independent verification rejects late "+fault+" for "+origin+" and restores exactly once",async()=>{
+      const {f,xml}=makeUnderlineCanary(origin,fault),before=xml();
+      await independentSpecialRejectsAndRestores(f,before,xml);
+    });
+  }
+}
+
+// One non-empty packet plus an explicitly admitted empty command row. The
+// 100-row threshold allows real packet negotiation without altering gates.
+for(const mode of ["ok","empty-id-fault","packet-id-fault","packet-metadata-fault"])test("command+packet finalized main-row proof: "+mode,async()=>{
+  let ended=false,parses=0,packets=0;
+  class Parser extends directFixtureDom(){
+    parseFromString(xml){if(ended)parses++;return super.parseFromString(xml);}
+  }
+  const texts=[...Array(99).fill("甲"),""], f=commandFixture(texts,"plain",Parser);
+  delete f.opts.animation;
+  f.opts.plan.preserve_body_objects=true;
+  f.doc.Application.Options={ApplyFarEastFontsToAscii:true,ConvertHighAnsiToFarEast:true};
+  f.doc.TrackRevisions=0;
+  for(const k of ["Tables","InlineShapes","Lists","Bookmarks","Comments","Fields","Revisions","ContentControls"])f.doc[k]=coll([]);
+  const ids=texts.map((_,i)=>(i+1).toString(16).padStart(8,"0").toUpperCase());
+  f.paragraphs.forEach((p,i)=>p.ParaID=i+1);
+  for(const row of f.body){
+    row.format={Alignment:1};
+    if(row.text_length_utf16)row.runs[0].font={Size:16,Bold:true};
+    else {row.runs=[];row.verify_contextual_spacing_off=true;}
+  }
+  if(mode==="packet-metadata-fault")f.fonts.get(0).Meta="zh-CN";
+  const xml=()=>JSON.stringify({
+    rows:texts.map((t,i)=>t?[[t,f.fonts.get(i*2).Size,null,null,null]]:[]),
+    paraIds:ids.slice(),
+    paragraphProps:f.paragraphs.map((p,i)=>i===99?null:[["jc",{val:String(p.Range.ParagraphFormat.Alignment)}]]),
+    runMeta:texts.map((t,i)=>t?(f.fonts.get(i*2).Meta||null):null),
+    actual:f.paragraphs.map(p=>[p.Style.NameLocal,{...p.Range.ParagraphFormat}]),
+    values:[...f.fonts.values()].map(font=>[font.Size,font.Bold])
+  });
+  Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+  const before=xml(),oldRange=f.doc.Range.bind(f.doc);
+  f.doc.Range=(a,b)=>{
+    const r=oldRange(a,b);
+    if(a===0&&b===1){
+      r.WordOpenXML="<mark-free/>";
+      r.InsertXML=fragment=>{
+        assert.equal(fragment,"<packet/>");
+        f.fonts.get(0).Size=16;f.fonts.get(0).Bold=true;packets++;
+        if(mode==="packet-metadata-fault")f.fonts.get(0).Meta="en-US";
+      };
+    }
+    return r;
+  };
+  f.opts.packetAuthorizedRows=[0];
+  f.opts.compilePackets=({rows})=>{
+    assert.equal(rows.length,1);assert.equal(rows[0].source_index,0);
+    return [{index:0,host_paragraph_index:0,para_id:ids[0],xml:"<packet/>"}];
+  };
+  const record=f.doc.Application.UndoRecord,start=record.StartCustomRecord,end=record.EndCustomRecord;
+  record.StartCustomRecord=label=>{
+    start(label);const old=f.doc.Undo;
+    f.doc.Undo=count=>{const result=old(count);ids[0]="00000001";ids[99]="00000064";ended=false;return result;};
+  };
+  record.EndCustomRecord=()=>{
+    end();
+    if(mode==="packet-id-fault")ids[0]="0000AAAA";
+    if(mode==="empty-id-fault")ids[99]="0000BBBB";
+    ended=true;
+  };
+  if(mode==="ok"){
+    assert.equal((await f.run()).applied,true);
+    assert.equal(parses,1,"one parse of finalized ownedXml for both complete main-row and packet proofs");
+    assert.ok(f.notes.some(e=>e.checkpoint==="command_plan_compiled"&&e.command_binding_count===100));
+    assert.ok(f.doc.Undo(1));assert.equal(xml(),before);
+  }else{
+    await assert.rejects(f.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_PRESERVATION_MISMATCH"&&
+      e.nativeEvidence.property_action===(mode==="packet-metadata-fault"?"verify_packet_preserved_metadata":"verify_command_para_ids"));
+    assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+    assert.equal(xml(),before);
+  }
+  assert.equal(packets,1);
+  assert.equal(f.model.callCount,0);
+});

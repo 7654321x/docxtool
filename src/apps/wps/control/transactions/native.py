@@ -72,6 +72,8 @@ class NativeOperation:
     snapshot_sha256: str
     state: str = "prepared"
     live_journal: Optional[Path] = None
+    application_only_allowed: bool = False
+    format_verification: Optional[str] = None
     transaction_mode = "native_in_place"
 
     def journal_payload(self):
@@ -84,7 +86,10 @@ class NativeOperation:
             "document_identity": self.document_identity, "original_source_sha256": self.source_sha256,
             "snapshot_path": str(self.snapshot_path), "snapshot_sha256": self.snapshot_sha256,
         }
-        if self.state in _FINAL:
+        if self.state == "applied" and self.format_verification == "not_run":
+            payload["host_receipt"] = {"transaction_integrity_verified": True,
+                                       "format_verification": "not_run", "save_called": False}
+        elif self.state in _FINAL:
             payload["host_receipt"] = {"verified": True, "save_called": self.state == "committed"}
         return payload
 
@@ -212,7 +217,8 @@ class NativeTransactionLifecycle:
              duration_ms=round((monotonic() - started) * 1000, 2), **fields)
 
     def prepare_native(self, source_path, *, request_id, generation, revision, snapshot_path,
-                       document_identity=None, expected_source_sha256=None, live_only=False) -> NativeOperation:
+                       document_identity=None, expected_source_sha256=None, live_only=False,
+                       allow_application_only=False) -> NativeOperation:
         if not isinstance(request_id, str) or not request_id or len(request_id) > 160:
             raise DocumentTransactionError("WPS_TRANSACTION_REQUEST_REQUIRED")
         source, generation, revision, identity = _binding(source_path, generation, revision, document_identity)
@@ -248,7 +254,9 @@ class NativeTransactionLifecycle:
                     raise
                 copied = True
                 operation = NativeOperation(operation_id, request_id, source, generation, revision,
-                                            identity, original_sha, durable, snapshot_sha, live_journal=journal)
+                                            identity, original_sha, durable, snapshot_sha, live_journal=journal,
+                                            application_only_allowed=(allow_application_only is True
+                                                                      and live_only and not _test_copy(source)))
                 stage = "journal_write"
                 self._write_journal(operation)
                 if live_only:
@@ -354,7 +362,7 @@ class NativeTransactionLifecycle:
             return operation
 
     def finish_native(self, operation_id, *, request_id, outcome, save_called: Optional[bool] = None,
-                      verified=False):
+                      verified=False, format_verification=None, transaction_integrity_verified=False):
         """Settle once, only on an authenticated, current Host's positive evidence."""
         with self._lock:
             operation = self.get_native(operation_id, request_id)
@@ -364,21 +372,30 @@ class NativeTransactionLifecycle:
                 raise DocumentTransactionError(_RECOVERY)
             if not isinstance(outcome, str) or outcome not in _FINAL:
                 raise DocumentTransactionError("WPS_TRANSACTION_INVALID_STATE")
-            if not (verified is True and (
+            application_only = (format_verification == "not_run" and transaction_integrity_verified is True
+                                and verified is False and operation.application_only_allowed
+                                and operation.live_journal is not None and outcome == "applied"
+                                and operation.state == "prepared" and save_called is False)
+            complete_verified = (format_verification is None and transaction_integrity_verified is False
+                                 and verified is True and (
                 (outcome == "committed" and operation.state == "commit_started" and save_called is True)
                 or (outcome in {"rolled_back", "applied"} and operation.state == "prepared" and save_called is False)
                 or (outcome == "rolled_back" and operation.live_journal and
                     operation.state == "recovery_required" and save_called is False)
-            )):
+            ))
+            if not (application_only or complete_verified):
                 self._native_recovery_required(operation, "unverified_host_receipt")
                 raise DocumentTransactionError(_RECOVERY)
             prior = operation.state
             operation.state = outcome
+            if application_only:
+                operation.format_verification = "not_run"
             try:
                 # Persist the positive receipt before dropping its pre-write recovery material.
                 self._write_journal(operation)
             except DocumentTransactionError as exc:
                 operation.state = prior
+                operation.format_verification = None
                 self._native_recovery_required(operation, "receipt_write")
                 raise DocumentTransactionError(_RECOVERY) from exc
             try:
@@ -394,8 +411,10 @@ class NativeTransactionLifecycle:
             else:
                 self._native_operation = None
             _log("INFO", "receipt.completed", "已确认原位保存并清理事务记录" if outcome == "committed"
+                 else "已确认当前文档原位排版完成（格式未逐项回读），未调用保存" if application_only
                  else "已确认当前文档原位排版完成，未调用保存" if outcome == "applied"
-                 else "已确认未调用保存且无需恢复属性或已全部回滚，已归档事务记录", operation)
+                 else "已确认未调用保存且无需恢复属性或已全部回滚，已归档事务记录", operation,
+                 **({"format_verification": "not_run", "transaction_integrity_verified": True} if application_only else {}))
             return outcome
 
     def _settle_native_receipt(self, payload, journal):
@@ -484,8 +503,15 @@ class NativeTransactionLifecycle:
             _log("ERROR", "restart.blocked", "原位事务结果未知，保留该文档的写入保护和备份，不执行重放",
                  stage="restart", operation_id_short=operation_id[:12], error_code=_RECOVERY)
             raise DocumentTransactionError(_RECOVERY)
-        if (not isinstance(receipt, dict) or receipt.get("verified") is not True
-                or receipt.get("save_called") is not (state == "committed")):
+        legacy_receipt = (isinstance(receipt, dict) and receipt.get("verified") is True
+                          and "format_verification" not in receipt
+                          and receipt.get("save_called") is (state == "committed"))
+        application_receipt = (state == "applied" and journal is not None and not _test_copy(source)
+                               and isinstance(receipt, dict) and "verified" not in receipt
+                               and receipt.get("format_verification") == "not_run"
+                               and receipt.get("transaction_integrity_verified") is True
+                               and receipt.get("save_called") is False)
+        if not (legacy_receipt or application_receipt):
             raise DocumentTransactionError(_RECOVERY)
         try:
             self._settle_native_receipt(payload, journal or self.journal_path)

@@ -122,9 +122,16 @@ def test_invalid_snapshot_is_closed_without_consuming_authorization(tmp_path, co
 
 
 @pytest.mark.parametrize("case", ["line", "text", "bookmarked_line", "inline", "multi",
-                                  "changed_mark", "changed_style", "changed_id"])
-def test_whole_prepare_preserves_verified_mark_but_refuses_same_length_edit(tmp_path, case):
+                                  "changed_mark", "changed_style", "changed_id",
+                                  "application-ribbon", "application-legacy", "application-test", "application-nonribbon"])
+def test_whole_prepare_preserves_verified_mark_but_refuses_same_length_edit(tmp_path, monkeypatch, case):
     """Exercise snapshot transport, strict Engine and native planning, not a live Writer."""
+    application_mode = case[len("application-"):] if case.startswith("application-") else None
+    if application_mode:
+        case = "inline"
+        monkeypatch.delenv("DOCXTOOL_WPS_NATIVE_IN_PLACE_TEST", raising=False)
+        if application_mode == "test":
+            monkeypatch.setenv("DOCXTOOL_WPS_NATIVE_IN_PLACE_TEST", "1")
     from docx import Document
 
     from docx.oxml import OxmlElement
@@ -142,6 +149,8 @@ def test_whole_prepare_preserves_verified_mark_but_refuses_same_length_edit(tmp_
     app._authorized_requests["r"] = {
         "state": "authorized", "command": "apply", "host_generation": generation, "format_config": None,
     }
+    if application_mode and application_mode != "nonribbon":
+        app._authorized_requests["r"]["source"] = "ribbon"
 
     def post(action, **body):
         return app.dispatch(transport.NATIVE_ROUTE_PREFIX + action, {
@@ -207,7 +216,9 @@ def test_whole_prepare_preserves_verified_mark_but_refuses_same_length_edit(tmp_
                 assert field in line
             assert "Draft.docx" not in line and all(ch not in line for ch in "🙂甲乙丙")
         else:
-            prepared = post("prepare", **upload, chunk_count=1, host_snapshot=host)
+            prepared = post("prepare", **upload, chunk_count=1, host_snapshot=host,
+                            **({"format_verification": "not_run"} if application_mode and application_mode != "legacy" else {}))
+            assert prepared.get("format_verification") == ("not_run" if application_mode == "ribbon" else None)
             plan = prepared["plan"]
             assert plan["preserve_body_objects"] is True
             # A plain manual line break is writable on both sides. An object,
@@ -255,13 +266,33 @@ def test_whole_prepare_preserves_verified_mark_but_refuses_same_length_edit(tmp_
                 proposed, _ = flat_opc_fixture(live)
                 ref = dict(source_path=str(draft), document_identity=identity, document_revision=sha256(data).hexdigest(),
                            operation_id=op.operation_id, proposed_revision=sha256(proposed).hexdigest())
+                if application_mode:
+                    quick = dict(outcome="applied", save_called=False, format_verification="not_run",
+                                 transaction_integrity_verified=True)
+                    with pytest.raises(DocumentTransactionError, match=("SECTION_STRUCTURE_UNSUPPORTED" if application_mode == "ribbon"
+                                                                        else "INVALID_STATE")):
+                        post("finish", **ref, **quick)
                 proof = post("verify-start", **ref)
                 post("verify-chunk", **ref, **proof, index=0, text=proposed.decode())
                 if case in ("inline", "multi"):
                     assert post("verify-finish", **ref, **proof, chunk_count=1)["verified"]
-                    assert post("finish", **ref, outcome="rolled_back", save_called=False,
-                                verified=True, retry_snapshot=True)["state"] == "rolled_back"
-                    assert "native_structure_expectation" not in app._authorized_requests["r"]
+                    if application_mode == "ribbon":
+                        with pytest.raises(DocumentTransactionError, match="INVALID_STATE"):
+                            post("finish", **ref, **quick, verified=True)
+                        with pytest.raises(DocumentTransactionError, match="SECTION_STRUCTURE_UNSUPPORTED"):
+                            post("finish", **dict(ref, proposed_revision="0" * 64), **quick)
+                        assert post("finish", **ref, **quick) == {"state": "applied", "format_verification": "not_run",
+                                                                 "transaction_integrity_verified": True}
+                        assert app._authorized_requests["r"]["format_verification"] == "not_run"
+                        assert not op.live_journal.exists() and not op.snapshot_path.exists()
+                    elif application_mode:
+                        with pytest.raises(DocumentTransactionError, match="INVALID_STATE"):
+                            post("finish", **ref, **quick)
+                        assert post("finish", **ref, outcome="applied", save_called=False, verified=True) == {"state": "applied"}
+                    else:
+                        assert post("finish", **ref, outcome="rolled_back", save_called=False,
+                                    verified=True, retry_snapshot=True)["state"] == "rolled_back"
+                        assert "native_structure_expectation" not in app._authorized_requests["r"]
                 else:
                     with pytest.raises(NativeFormatPlanError, match="PROTECTED_RANGE"):
                         post("verify-finish", **ref, **proof, chunk_count=1)
@@ -926,3 +957,25 @@ def test_original_layout_bundle_and_an_external_footer_follow_formal_readback(tm
             assert "privateDecoration" not in repr(events) and "Unused fixture" not in repr(events)
         assert post("finish", **ref, outcome="applied", verified=True, save_called=False)["state"] == "applied"
     assert draft.read_bytes() == original
+
+
+def test_command_write_evidence_preserves_partial_rollback_semantics():
+    from apps.wps.control.logging_adapter import sanitize_wps_log_fields
+
+    evidence = {
+        "command_font_count": 20,
+        "command_paragraph_count": 10,
+        "command_binding_count": 2,
+        "retained_original_validation_obligations_count": 12,
+        "rollback_snapshot_only_property_count": 32,
+        "rollback_command_fields_verification": "snapshot_only",
+        "rollback_property_readback_matches": None,
+        "rollback_retained_property_readback_matches": True,
+        "rollback_retained_standard_property_readback_matches": True,
+        "rollback_undo_count": 1,
+        "rollback_single_undo_confirmed": True,
+        "rollback_grid_verification": "verified",
+        "rollback_snapshot_receipt_verified": True,
+        "rollback_snapshot_receipt_accepted": True,
+    }
+    assert sanitize_wps_log_fields(evidence) == evidence
