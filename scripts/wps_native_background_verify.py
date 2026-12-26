@@ -695,7 +695,7 @@ def _flat_opc_dom(xml):
 
 def run_writer(plan, bridge, code_for_error, *, save_to_disk=True, refresh_paragraphs=False,
                bound_snapshot=None, mixed_readback=False, trusted_build=None, write_fast_path=False,
-               wide_body_groups=False):
+               wide_body_groups=False, paragraph_delta_mode=None):
     worker = ROOT / "tests/wps/support/native-com-runner.mjs"
     with subprocess.Popen(
         ["node", str(worker)], cwd=str(ROOT), stdin=subprocess.PIPE,
@@ -709,7 +709,8 @@ def run_writer(plan, bridge, code_for_error, *, save_to_disk=True, refresh_parag
 
             send({"plan": plan, "save_to_disk": save_to_disk, "refresh_paragraphs": refresh_paragraphs,
                   "bound_snapshot": bound_snapshot, "mixed_readback": mixed_readback, "trusted_build": trusted_build,
-                  "write_fast_path": write_fast_path, "wide_body_groups": wide_body_groups})
+                  "write_fast_path": write_fast_path, "wide_body_groups": wide_body_groups,
+                  "paragraph_delta_mode": paragraph_delta_mode})
             for line in proc.stdout:
                 message = json.loads(line)
                 if message.get("op") == "result":
@@ -1127,7 +1128,7 @@ def verify_background_structure(source, target, plan, *, preservation_records=()
 
 def run(input_path, selected, page_box_trial, pdf, *, strict_source_trial=False, live_only=False, refresh_probe=False,
         formal_route=False, format_config=None, corpus_scope=None, mixed_readback=False, grid_factor=None,
-        write_fast_path=False, wide_body_groups=False):
+        write_fast_path=False, wide_body_groups=False, paragraph_delta_mode=None):
     if grid_factor is not None and (not formal_route or grid_factor not in GRID_FACTORS or
                                     corpus_scope is not None or selected is not None or pdf or refresh_probe or mixed_readback):
         raise ValueError("grid probe requires a separate, live-only whole-document test")
@@ -1380,6 +1381,17 @@ def run(input_path, selected, page_box_trial, pdf, *, strict_source_trial=False,
                 result["direct_format_cleanup"] = {k: v for k, v in details.items() if k.endswith("_count") or k == "state"}
             elif name == "preflight_passed":
                 durations["preflight"] = details["duration_ms"]
+            elif name == "write_before_set_proof" and details.get("property_action") in {
+                "paragraph_delta_shadow", "paragraph_delta_candidate",
+            }:
+                result["paragraph_delta_proof"] = {
+                    "capture_ms": details["total_duration_ms"],
+                    "ordinary_source_rows": details.get("eligible_count"),
+                    "matching_noops": details["xml_readback_property_count"],
+                    "native_comparisons": details["native_readback_property_count"],
+                    "disagreements": details["xml_readback_disagreement_count"],
+                    "skipped_getters": details["skipped_count"],
+                }
             observe_final_checks(result, details)
             if probe and name in ("text_grid_written", "native_stage_completed"):
                 grid_probe(details.get("stage", name))
@@ -1406,7 +1418,8 @@ def run(input_path, selected, page_box_trial, pdf, *, strict_source_trial=False,
             reply = run_writer(plan, bridge, code_for_error, save_to_disk=not live_only, refresh_paragraphs=refresh_probe,
                                bound_snapshot=xml if formal_route else None, mixed_readback=mixed_readback,
                                trusted_build=result["wps_build"] if mixed_readback else None,
-                               write_fast_path=write_fast_path, wide_body_groups=wide_body_groups)
+                               write_fast_path=write_fast_path, wide_body_groups=wide_body_groups,
+                               **({"paragraph_delta_mode": paragraph_delta_mode} if paragraph_delta_mode else {}))
             result["snapshot_count"] += bridge.snapshot_count
             durations["snapshot"] = round(durations["snapshot"] + bridge.snapshot_ms, 3)
             result["bridge_calls"] = bridge.calls
@@ -1478,7 +1491,8 @@ def run(input_path, selected, page_box_trial, pdf, *, strict_source_trial=False,
                     )
                     accepted = audit_undo(result, snapshot.read_bytes(), restored,
                                           native_planned_font_names(plan) if formal_route else set(),
-                                          grid_planned=grid_planned(), corpus=corpus_scope is not None or bool(grid_factor))
+                                          grid_planned=grid_planned(),
+                                          corpus=corpus_scope is not None or bool(grid_factor or paragraph_delta_mode))
                     durations["undo_and_checks"] = elapsed(ticking)
                     session.check_target()
                     if not accepted:
@@ -1592,6 +1606,8 @@ def main():
     parser.add_argument("--pdf", action="store_true")
     parser.add_argument("--live-only", action="store_true", help="Apply and undo without saving the WPS copy")
     parser.add_argument("--formal-route", action="store_true", help="Match live official native planning without trial snapshot normalization")
+    parser.add_argument("--paragraph-delta", choices=("baseline", "shadow", "candidate"),
+                        help="Compare explicit ordinary paragraph reads on an isolated formal-route copy")
     parser.add_argument("--grid-factor", choices=GRID_FACTORS,
                         help="Isolate one variable in an independent unsaved copy. Not a corpus receipt.")
     parser.add_argument("--refresh-probe", action="store_true", help="Exercise native refresh calls in an owned hidden WPS copy")
@@ -1600,6 +1616,8 @@ def main():
         parser.error("--refresh-probe requires --live-only")
     if not args.check and args.input is None:
         parser.error("--input is required unless --check is used")
+    if args.paragraph_delta and (not args.formal_route or args.selected_index or args.grid_factor or args.refresh_probe):
+        parser.error("--paragraph-delta requires a whole-document --formal-route run")
     try:
         if args.check:
             pids = live_wps_pids()
@@ -1612,6 +1630,7 @@ def main():
             result = run(args.input, args.selected_index, args.page_box_trial, args.pdf,
                          strict_source_trial=args.strict_source_trial, live_only=args.live_only, refresh_probe=args.refresh_probe,
                          formal_route=args.formal_route or bool(args.grid_factor), format_config=args.format_config,
+                         **({"paragraph_delta_mode": args.paragraph_delta} if args.paragraph_delta else {}),
                          **({"grid_factor": args.grid_factor} if args.grid_factor else {}))
     except BackgroundBlocked as exc:
         result = {"status": "BLOCKED", "mode": "background", "reason": str(exc)}
@@ -1619,7 +1638,7 @@ def main():
         result = {"status": "FAIL", "mode": "background", "error_type": type(exc).__name__}
     print(json.dumps(result, ensure_ascii=False))
     return 0 if (result["status"] in {"PASS", "READY_FOR_PROBE"} or
-                 (args.grid_factor and result.get("safe_to_continue"))) else 2
+                 ((args.grid_factor or args.paragraph_delta) and result.get("safe_to_continue"))) else 2
 
 
 if __name__ == "__main__":

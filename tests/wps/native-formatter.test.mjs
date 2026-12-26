@@ -4126,6 +4126,66 @@ function directFixtureDom() {
   };
 }
 
+for (const mode of ["shadow", "shadow-stale", "candidate", "candidate-stale", "candidate-unproven", "candidate-mutated-row", "candidate-source-mixed"]) {
+  test(`ordinary paragraph delta keeps a native terminal check: ${mode}`, async () => {
+    const sourceMixed = mode === "candidate-source-mixed";
+    const texts = Array(100).fill(sourceMixed ? "甲乙" : "甲");
+    const f = documentFixture(texts, "plain", directFixtureDom());
+    const measurements = [];
+    let stage = "";
+    f.opts.onCheckpoint = (entry) => {
+      if (entry.checkpoint === "native_stage_started") stage = entry.stage;
+      if (entry.checkpoint === "native_stage_completed") stage = "";
+      if (entry.checkpoint === "write_before_set_proof") measurements.push(entry);
+    };
+    f.opts.animation = undefined;
+    const shadow = mode.startsWith("shadow");
+    const stale = mode.endsWith("stale");
+    f.opts.paragraphDeltaMode = shadow ? "shadow" : "candidate";
+    f.doc.Application.Build = "12.1.0.30321";
+    for (const row of f.body) {
+      row.format = mode === "candidate-mutated-row" ? { Alignment: 1, KeepWithNext: false } : { Alignment: 1 };
+      row.runs[0].font = { Size: 16 };
+    }
+    f.paragraphs.forEach((p, i) => {
+      p.Range.ParagraphFormat.Alignment = mode === "candidate-mutated-row" || stale && i === 0 ? 0 : 1;
+      if (sourceMixed) f.fonts.get(i * 3 + 1).Size = 14;
+    });
+    const xml = () => JSON.stringify({
+      rows: texts.map((text, i) => {
+        const start = i * (text.length + 1);
+        if (sourceMixed && stage !== "body_base")
+          return Array.from(text, (char, j) => [char, f.fonts.get(start + j).Size, null, null, null]);
+        return [[text, f.fonts.get(start).Size, null, null, null]];
+      }),
+      styleProps: [],
+      paragraphProps: f.paragraphs.map((p, i) => {
+        const alignment = p.Range.ParagraphFormat.Alignment;
+        if (mode === "candidate-unproven") return [];
+        const falselyMatched = stale && i === 0 && stage === "body_base";
+        return [["jc", { val: alignment === 1 || falselyMatched ? "center" : "left" }], ["keepNext", { val: "0" }]];
+      }),
+    });
+    Object.defineProperty(f.doc, "WordOpenXML", { get: xml });
+    const before = xml();
+    if (mode === "candidate-stale") {
+      await assert.rejects(f.run(), e => e.rolledBack && e.message === "WPS_NATIVE_READBACK_MISMATCH");
+      assert.equal(f.events.filter(e => e === "undo-ours").length, 1);
+      assert.equal(xml(), before);
+    } else {
+      assert.equal((await f.run()).applied, true);
+    }
+    assert.equal(measurements.length, 1);
+    const [proof] = measurements;
+    assert.equal(proof.eligible_count, mode === "candidate-unproven" ? 0 : 100);
+    assert.equal(proof.skipped_count, mode.startsWith("candidate") && !["candidate-unproven", "candidate-mutated-row"].includes(mode) ? 100 : 0);
+    assert.equal(proof.native_readback_property_count, shadow || mode === "candidate-mutated-row" ? 100 : 0);
+    assert.equal(proof.xml_readback_disagreement_count, mode === "shadow-stale" ? 1 : 0);
+    const expectedMatches = ["candidate-unproven", "candidate-mutated-row"].includes(mode) ? 0 : mode === "shadow-stale" ? 99 : 100;
+    assert.equal(proof.xml_readback_property_count, expectedMatches);
+  });
+}
+
 test("proven source property transitions skip discarded parent Font bindings without merging write scopes",async()=>{
   for(const mode of ["exact","unknown-build"]){
     const f=fixture(Array(100).fill("甲乙")),h=phaseHarness(f,true,undefined,directFixtureDom());
@@ -5050,8 +5110,19 @@ for(const slot of ["NameAscii","NameFarEast","NameOther"])
     assert.equal(f.doc.WordOpenXML,init);
   });
 
-for(const mode of ["packet-success","internal-goback","ordinary-bookmark","partial-authority","stale-receipt","compile-inactive","cancel-during-compile","edit-during-compile","host-switch-during-compile","edit-without-event-at-yield","edit-and-cancel-at-yield","edit-and-failed-yield","literal-preserved","literal-mismatch","edit-without-event-at-literal","alter-metadata","alter-final-paraid","wrong-packet-readback-text"]) test(`native whole-row packets preserve ownership: ${mode}`,async()=>{
-  const texts=Array(100).fill("甲"),f=documentFixture(texts,"plain",directFixtureDom());
+for(const mode of ["packet-success","internal-goback","ordinary-bookmark","partial-authority","stale-receipt","compile-inactive","cancel-during-compile","edit-during-compile","host-switch-during-compile","edit-without-event-at-yield","edit-and-cancel-at-yield","edit-and-failed-yield","literal-preserved","literal-mismatch","edit-without-event-at-literal","alter-metadata","alter-final-paraid","wrong-packet-readback-text","wrong-packet-candidate-index"]) test(`native whole-row packets preserve ownership: ${mode}`,async()=>{
+  let verifyingFinal = false, finalParses = 0;
+  class CountingParser extends directFixtureDom() {
+    parseFromString(...args) {
+      if (verifyingFinal) finalParses++;
+      return super.parseFromString(...args);
+    }
+  }
+  const texts=Array(100).fill("甲"),f=documentFixture(texts,"plain",CountingParser);
+  f.opts.onCheckpoint = ({ checkpoint, stage }) => {
+    if (checkpoint === "native_format_readback_started" && stage === "final_native_readback") verifyingFinal = true;
+    if (checkpoint === "live_readback_passed") verifyingFinal = false;
+  };
   let cancelled=false,compiled=0,inserted=0,dispatched=false,literalCalls=0;
   const literalMode=["literal-preserved","literal-mismatch","edit-without-event-at-literal"].includes(mode);
   f.opts.batchFontReadback=true;f.opts.writeFastPath=false;
@@ -5076,11 +5147,22 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
   const packetReadbacks = [];
   const collection = f.doc.Paragraphs;
   const count = Object.getOwnPropertyDescriptor(collection, "Count").get;
+  let scanCollectionGets = 0, scanCountGets = 0, redirectCandidate = false;
+  const getParagraph = collection.Item.bind(collection);
+  collection.Item = index => {
+    if (redirectCandidate && index === 2) {
+      redirectCandidate = false;
+      return getParagraph(3);
+    }
+    return getParagraph(index);
+  };
   Object.defineProperty(collection, "Count", { get() {
+    scanCountGets++;
     if (pendingReadback) pendingReadback.countGets++;
     return count.call(collection);
   }});
   Object.defineProperty(f.doc, "Paragraphs", { get() {
+    scanCollectionGets++;
     if (pendingReadback) pendingReadback.collectionGets++;
     return collection;
   }});
@@ -5088,7 +5170,10 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
     const result=range(start,end);
     const receipt = pendingReadback;
     if(!result.Text.includes("\r")){
-      result.WordOpenXML="<mark-free/>";
+      Object.defineProperty(result, "WordOpenXML", { get() {
+        if (mode === "wrong-packet-candidate-index") redirectCandidate = true;
+        return "<mark-free/>";
+      }});
       result.InsertXML=xml=>{
         const spec=JSON.parse(xml);assert.equal(spec.start,start);assert.equal(spec.end,end);
         for(let at=start;at<end;at++){f.fonts.get(at).Size=16;f.fonts.get(at).Bold=true;if(literalMode)f.fonts.get(at).Color=0;}
@@ -5115,7 +5200,10 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
     paraIds:texts.map((_,i)=>f.fonts.get(i*2).XmlId),
     runMeta:texts.map((_,i)=>f.fonts.get(i*2).Meta||null),
     userEdit:f.model.userEdit||""});
-  Object.defineProperty(f.doc,"WordOpenXML",{get:xml});
+  Object.defineProperty(f.doc, "WordOpenXML", { get() {
+    scanCollectionGets = scanCountGets = 0;
+    return xml();
+  }});
   const before=xml(),editGuard={writing:false,changed:false};
   if(["cancel-during-compile","edit-during-compile","host-switch-during-compile","edit-without-event-at-yield","edit-and-cancel-at-yield","edit-and-failed-yield","edit-without-event-at-literal"].includes(mode)){
     f.opts.animation={isCancelled:()=>cancelled};
@@ -5149,6 +5237,11 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
   }
   f.opts.compilePackets=mode==="compile-inactive"?undefined:async({rows,stage,wordOpenXml,templateXml})=>{
     compiled++;dispatched=true;
+    if (mode === "packet-success") {
+      assert.equal(rows.length, texts.length);
+      assert.equal(scanCollectionGets, 1);
+      assert.equal(scanCountGets, 1);
+    }
     assert.equal(stage,"body_base");assert.equal(wordOpenXml,xml());assert.equal(templateXml,"<mark-free/>");
     if(mode==="cancel-during-compile")cancelled=true;
     if(mode==="edit-during-compile"){editGuard.changed=true;f.model.userEdit="unowned";}
@@ -5159,6 +5252,10 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
   if(mode==="alter-metadata"||mode==="alter-final-paraid"){
     await assert.rejects(f.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_PRESERVATION_MISMATCH");
     assert.equal(f.events.filter(e=>e==="undo-ours").length,1);assert.equal(xml(),before);
+  }else if(mode==="wrong-packet-candidate-index"){
+    await assert.rejects(f.run(), e => e.rolledBack && e.message === "WPS_NATIVE_PARAGRAPH_CHANGED");
+    assert.equal(f.events.filter(e => e === "undo-ours").length, 1);
+    assert.equal(xml(), before);
   }else if(mode==="wrong-packet-readback-text"){
     await assert.rejects(f.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_RUN_POSITION_CHANGED");
     assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
@@ -5176,10 +5273,11 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
     for(const font of f.fonts.values()){assert.equal(font.Size,16);assert.equal(font.Bold,true);if(literalMode)assert.equal(font.Color,0);}
     assert.equal(f.doc.Undo(1),true);assert.equal(xml(),before);
   }
-  assert.equal(compiled,mode==="compile-inactive"||mode==="ordinary-bookmark"?0:1,mode);
+  assert.equal(compiled,["compile-inactive","ordinary-bookmark","wrong-packet-candidate-index"].includes(mode)?0:1,mode);
   assert.equal(inserted,["packet-success","internal-goback","alter-metadata","alter-final-paraid"].includes(mode)?100:mode==="partial-authority"?50:externalYield||mode==="wrong-packet-readback-text"?1:literalMode?99:0,mode);
   assert.equal(packetReadbacks.length, inserted);
   assert.ok(packetReadbacks.every(r => r.collectionGets === 1 && r.countGets === 1 && r.textGets === 1));
+  if (mode === "packet-success") assert.equal(finalParses, 1);
   if(literalMode)assert.equal(literalCalls,99);
 });
 

@@ -284,6 +284,19 @@ def test_developer_runner_has_no_fixed_animation_interval_option(monkeypatch, ca
     assert "unrecognized arguments: --animation-interval-ms 150" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize(("safe", "exit_code"), [(True, 0), (False, 2)])
+def test_paragraph_delta_experiment_reports_only_verified_warning_as_safe(monkeypatch, capsys, safe, exit_code):
+    monkeypatch.setattr(sys, "argv", ["verify", "--input", "scratch.docx", "--formal-route", "--paragraph-delta", "baseline"])
+
+    def run(path, selected, boxes, pdf, *, paragraph_delta_mode, **kwargs):
+        assert paragraph_delta_mode == "baseline" and kwargs["formal_route"] is True
+        return {"status": "PASS_WITH_WARNING" if safe else "UNKNOWN", "safe_to_continue": safe}
+
+    monkeypatch.setattr(runner, "run", run)
+    assert runner.main() == exit_code
+    assert json.loads(capsys.readouterr().out)["safe_to_continue"] is safe
+
+
 def test_session_process_guard_distinguishes_other_sessions():
     rows = [
         ["python.exe", "11", "Console", "1", "100 K"],

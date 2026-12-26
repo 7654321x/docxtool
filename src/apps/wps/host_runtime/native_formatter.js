@@ -1697,7 +1697,7 @@
   // 552 matching native checks (alignment, two keep flags, widow off, exact
   // line rule/value). SpaceBefore/After disagree on this host: never infer
   // them, character-unit indents, style binding, or implicit defaults here.
-  function boundDirectParagraphReadback({body,styles}) {
+  function boundDirectParagraphReadback({body,styles}, ordinaryOnly = false) {
     const W=TITLE_BLANK_WORD,unknown=READBACK_UNKNOWN;
     const elements=n=>Array.from(n?.childNodes??[]).filter(x=>x.nodeType===1);
     const children=(n,key)=>elements(n).filter(x=>readbackChild(x,key));
@@ -1747,8 +1747,9 @@
       try{
         if(!cache.has(witness)){
           const p=rows[witness.index],pp=p&&one(p,"pPr"),ps=one(pp,"pStyle");
+          const spans = pp && literalFontSpans(p,witness);
           cache.set(witness,pp&&simple(pp)&&(!ps||literal(ps))&&styleSafe(ps?val(ps,"val"):defaults[0])&&
-            literalFontSpans(p,witness)?pp:null);
+            (!ordinaryOnly||!spans||spans.length===1&&!spans[0].unproven)?pp:null);
         }
         const pp=cache.get(witness);
         if(!pp)return unknown;
@@ -3071,7 +3072,8 @@
 
   async function apply({ document: doc, plan, hashText, assertCurrent, beforeSave, onRollbackFailure, verifyStructure, onCheckpoint, onProgress,
     snapshotTrial = false, saveToDisk = true, refreshParagraphs = false, animation, boundSnapshotXml, snapshotAccess,
-    batchFontReadback, trustedReadbackBuild, documentBatch = false, writeFastPath, wideBodyGroups, compilePackets, packetAuthorizedRows, mixedUnderlinePackets = false }) {
+    batchFontReadback, trustedReadbackBuild, documentBatch = false, writeFastPath, wideBodyGroups, compilePackets, packetAuthorizedRows, mixedUnderlinePackets = false,
+    paragraphDeltaMode }) {
     // Old loaded hosts and the explicit display probe still negotiate paragraph
     // refresh. Current Ribbon uses the same bulk writer as silent verification.
     documentBatch = documentBatch === true && !saveToDisk && !refreshParagraphs;
@@ -3178,13 +3180,17 @@
       const verificationCursor = { fresh:true };
       if (fontCursor) fontCursor.owner = fontCursor.font = fontCursor.range = null;
       let prove, proveParagraph, underlineBoundaries, packetUnderlineBoundaries, packetFinalProof;
+      // Both proof families consume the same independently captured terminal
+      // XML. Share its parse within this verification pass, not its verdicts.
+      let finalContext;
+      const finalBody = () => finalContext ??= nativeBody(currentXml, true);
       if(field==='value'&&currentXml&&currentStyleReadback&&selectedOps.some(op=>op.packetWritten)){
-        try{const ctx=nativeBody(currentXml,true);let literal;const options=()=>literal??=measuredLiteralFontOptions(doc);const direct=boundNativeFontReadback(ctx,true,options,PACKET_TEXT),inherited=boundInheritedFontProof(ctx,options,true,PACKET_TEXT);packetFinalProof=(w,k)=>{const v=direct(w,k);return v!==READBACK_UNKNOWN?v:inherited(w,k);};}catch(_){packetFinalProof=null;}
+        try{const ctx=finalBody();let literal;const options=()=>literal??=measuredLiteralFontOptions(doc);const direct=boundNativeFontReadback(ctx,true,options,PACKET_TEXT),inherited=boundInheritedFontProof(ctx,options,true,PACKET_TEXT);packetFinalProof=(w,k)=>{const v=direct(w,k);return v!==READBACK_UNKNOWN?v:inherited(w,k);};}catch(_){packetFinalProof=null;}
       }
       const needsUnderlineBoundary = currentStyleReadback && selectedOps.some(op => op.key === "Underline" && (op.writeFontReadback||op.packetWritten&&op.packetFontWitness));
       if ((batchProof || needsUnderlineBoundary) && field === "value" && currentXml) {
         try {
-          const context = nativeBody(currentXml, true);
+          const context = finalBody();
           if (needsUnderlineBoundary) {underlineBoundaries = underlineBoundaryProof(context);packetUnderlineBoundaries=underlineBoundaryProof(context,PACKET_TEXT,true);}
           if (batchProof) {
             let literalOptions;
@@ -3791,7 +3797,55 @@
       const packetEnabled=documentBatch&&!animated&&currentStyleReadback&&knownMutation&&!snapshotTrial&&
         typeof compilePackets==="function"&&packetAuthorized.size>0&&(!interactive||!!editGuard)&&!structural&&plan.scope_mode==="whole"&&
         !plan.numbering&&!plan.title_blank_deletions?.length&&prepared.stageBindings.size===0;
+      // Explicit developer A/B. The live Ribbon continues to use native reads
+      // until a same-route benchmark proves a net reduction and equivalence.
+      const paragraphDelta = !animated && !structural && !snapshotTrial && currentStyleReadback &&
+        currentReadbackBuild === "12.1.0.30321" && prepared.bodyRows.size &&
+        (paragraphDeltaMode === "shadow" || paragraphDeltaMode === "candidate");
+      let paragraphProof, paragraphProofMs = 0, paragraphProven = 0, paragraphNative = 0, paragraphDisagreed = 0, paragraphSkipped = 0;
+      const ordinaryParagraphRows = new Set();
+      const invalidParagraphProofRows = new Set();
+      const captureParagraphProof = (batches) => {
+        if (!paragraphDelta || !recordOpen) return;
+        const started = now();
+        try {
+          if (doc.FullName === path && !editGuard?.changed && ownsRecord() && collectionCount(doc.Sections) === 1)
+            paragraphProof = boundDirectParagraphReadback(nativeBody(snapshotXml(), true), true);
+          for (const batch of batches) {
+            if (!prepared.bodyRows.has(batch.index)) continue;
+            const witness = batch.ops.find(op => op.paragraphReadback)?.paragraphReadback;
+            if (!witness) continue;
+            // Paragraph XML proof is independent from run/font topology. A
+            // row may have mixed character formatting and still have a safe
+            // paragraph-property pPr. Font operations remain on the old path.
+            if (paragraphProof && paragraphProof(witness, "Alignment") !== READBACK_UNKNOWN)
+              ordinaryParagraphRows.add(batch.index);
+          }
+        } catch (_) { paragraphProof = undefined; } // The native path owns unsupported snapshots.
+        paragraphProofMs = now() - started;
+      };
+      const paragraphBeforeSet = (op, cursor) => {
+        if (!paragraphProof || !op.paragraphReadback || op.pinLocal ||
+            !ordinaryParagraphRows.has(op.visibleParagraph) || invalidParagraphProofRows.has(op.visibleParagraph))
+          return read(op, "before_set", cursor);
+        const proof = paragraphProof(op.paragraphReadback, op.key);
+        if (proof !== READBACK_UNKNOWN) {
+          if (paragraphDeltaMode === "candidate" && op.same(proof, op.value)) {
+            paragraphProven++;
+            paragraphSkipped++;
+            skippedWriteProof.add(op);
+            return proof;
+          }
+          const actual = read(op, "before_set", cursor);
+          paragraphNative++;
+          if (!op.same(proof, actual)) paragraphDisagreed++;
+          else if (op.same(actual, op.value)) paragraphProven++;
+          return actual;
+        }
+        return read(op, "before_set", cursor);
+      };
       const beforeSet = (op, cursor) => {
+        if (paragraphProof && op.group === "paragraph") return paragraphBeforeSet(op, cursor);
         if (writeProof && op.writeFontReadback && !op.pinLocal && !writeProofRows.has(op.visibleParagraph)) {
           let observed = READBACK_UNKNOWN;
           try { observed = writeProof(op.writeFontReadback, op.key); }
@@ -3823,6 +3877,12 @@
           for (const member of members || [op]) {
             if (Number.isSafeInteger(member.visibleParagraph)) writeProofRows.add(member.visibleParagraph);
             else writeProof = null;
+          }
+        }
+        if (paragraphProof) {
+          for (const member of members || [op]) {
+            if (Number.isSafeInteger(member.visibleParagraph)) invalidParagraphProofRows.add(member.visibleParagraph);
+            else paragraphProof = undefined;
           }
         }
         try {
@@ -3927,9 +3987,19 @@
             ownershipLost=true;fail("WPS_NATIVE_DOCUMENT_CHANGED",{property_action:"local_mixed_underline_context"});
           }
         };
+        // Limit these proxies to the synchronous candidate scan. Insertion
+        // and the compiler resume independently bind the live document.
+        let candidateParagraphs, candidateCount;
+        const candidateAt = (index) => {
+          if (candidateCount === undefined) {
+            candidateParagraphs = doc.Paragraphs;
+            candidateCount = collectionCount(candidateParagraphs);
+          }
+          return item(candidateParagraphs, index, candidateCount);
+        };
         const bindPacketParagraph=(row,raw,index)=>{
           let p,pr,start,end,text,story,id;
-          try{p=item(doc.Paragraphs,index);pr=p.Range;start=pr.Start;end=pr.End;text=pr.Text;story=pr.StoryType;id=p.ParaID;}
+          try{p=candidateAt(index);pr=p.Range;start=pr.Start;end=pr.End;text=pr.Text;story=pr.StoryType;id=p.ParaID;}
           catch(error){if(error instanceof NativeIssue){ownershipLost=true;throw error;}return null;}
           if(story==null||!uint(id)||!id)return null;
           if(start!==row.range_start||end!==row.range_end||text!==raw+'\r'||story!==1){ownershipLost=true;fail("WPS_NATIVE_PARAGRAPH_CHANGED",{property_action:"local_mixed_underline_row"});}
@@ -4012,7 +4082,7 @@
           const possible=records.filter(x=>x.value===READBACK_UNKNOWN||x.op.pinLocal||!x.op.same(x.value,x.op.value)).length;
           if(possible<2){packetReject('small_delta');continue;}
           // Reuse the exact binding already acquired for the mixed witness.
-          const p=localBinding?.p??item(doc.Paragraphs,batch.index),pr=localBinding?.pr??p.Range;
+          const p=localBinding?.p??candidateAt(batch.index),pr=localBinding?.pr??p.Range;
           demand(pr.Start===row.range_start&&pr.End===row.range_end&&pr.Text===raw+'\r',"WPS_NATIVE_PARAGRAPH_CHANGED");const id=localBinding?.id??p.ParaID;
           if(!uint(id)||!id){packetReject('id');continue;}
           const nativeRange=boundedRange(doc,row.range_start,row.range_start+raw.length,raw);
@@ -4043,6 +4113,8 @@
           proposals.push({source_index:row.source_index,host_paragraph_index:row.host_paragraph_index,para_id:paraId,text:raw,spans});
           entries.set(row.source_index,{row,raw,id,paraId,pending,changed,role,sourceShape,witness,masks,metadata});
         }
+        candidateParagraphs = undefined;
+        candidateCount = undefined;
         closeLocalStage();
         if(!proposals.length||!template)return;
         if(!context.styles)return;
@@ -4102,6 +4174,7 @@
         if (typeof r.InsertXML !== "function") return false;
         const limit = doc.Content.End;
         if(fontCursor)fontCursor.owner=fontCursor.font=fontCursor.range=null;
+        invalidParagraphProofRows.add(index);
         if(!recordOpen)startRecord();attempted=true;undo.push(...pending);
         try{r.InsertXML(xml);}catch(_){fail("WPS_NATIVE_HOST_FAILURE",{property_action:'mark_free_font_insert',host_paragraph_index:index});}
         // Insertion can invalidate proxies. Bind a fresh collection; the
@@ -4267,7 +4340,7 @@
         for (let j = 0; j < items[0].fields.length; j++) {
           const changed = [];
           for (const item of items) {
-            const op = item.fields[j], actual = read(op, "before_set", item.cursor);
+            const op = item.fields[j], actual = paragraphBeforeSet(op, item.cursor);
             if (!op.same(actual, op.value)) changed.push({ op, actual });
           }
           if (!changed.length) continue;
@@ -4290,6 +4363,7 @@
         if (!documentBatch || !interactive) return;
         cancelIfRequested();
         if (!recordOpen || now() - sliceBegan < writeSliceMs) return;
+        paragraphProof = undefined;
         return yieldAfterBatch(paragraph, writes - sliceWrites, { write_mode: writeMode }).then(() => {
           sliceBegan = now();
           sliceWrites = writes;
@@ -4426,6 +4500,7 @@
             }
             const stageFonts=fontStageMetrics(stages[stage]);
             const batches = stages[stage];
+            if (stage === "body_base" && (!packetEnabled || needsStaging)) captureParagraphProof(batches);
             if (useWriteFastPath && stage === "body_detail" && knownMutation &&
                 batches.some(batch => batch.ops.some(op => op.writeFontReadback))) {
               // This proof is never based on original preflight values after
@@ -4451,6 +4526,7 @@
                 // After exact existing style bindings, finish
                 // ordinary body paragraph setters before taking font witness.
                 // Keep exceptional dual-zero / preservation rows in old order.
+                captureParagraphProof(batches);
                 if(useWideBodyGroups){
                   const eligible=batch=>{
                     const data=prepared.bodyRows.get(batch.index);
@@ -4487,6 +4563,7 @@
                 }
               }
               if((stage==="body_base"&&prewroteBodyParagraphs)||(stage==="headings"&&headingPacketRows.size)){
+                paragraphProof = undefined;
                 try {await prepareWholePackets(snapshotXml(),batches,stage==="body_base"?stages.body_detail:[],stage);}
                 catch(error){if(error instanceof NativeIssue||ownershipLost)throw error;packetByRow.clear();packetReject("compiler");}
               }
@@ -4557,11 +4634,19 @@
                 }
               }
               activeLevel=null;
+              if (stage === "body_base" && paragraphDelta) {
+                note("write_before_set_proof", { stage, property_action: "paragraph_delta_" + paragraphDeltaMode,
+                  total_duration_ms: paragraphProofMs, eligible_count: ordinaryParagraphRows.size,
+                  xml_readback_property_count: paragraphProven,
+                  native_readback_property_count: paragraphNative, xml_readback_disagreement_count: paragraphDisagreed,
+                  skipped_count: paragraphSkipped });
+              }
               if (stage === "body_detail" && useWriteFastPath) {
                 note("write_before_set_proof", {stage, property_action:"snapshot_noop",
                   xml_readback_property_count:writeProofSkipped, native_readback_property_count:writeProofNative});
               }
             } finally {
+              paragraphProof = undefined;
               writeProof = null;
               packetByRow.clear();packetStylesShape=null;packetResumedRows=null;
               writeProofRows.clear();
@@ -5053,7 +5138,7 @@
       }
     }
   }
-  const formatter = Object.freeze({ version: "60", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
+  const formatter = Object.freeze({ version: "63", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
     supportsFontPackets: true, supportsMixedUnderlinePackets: true, supportsParagraphYield: true, capturePhysicalRows, capturePartialPhysicalRows, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
   const script = window.document?.currentScript;
   if (typeof script?.docxToolRegisterFormatter === "function") script.docxToolRegisterFormatter(formatter);
