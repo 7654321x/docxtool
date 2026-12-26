@@ -5050,7 +5050,7 @@ for(const slot of ["NameAscii","NameFarEast","NameOther"])
     assert.equal(f.doc.WordOpenXML,init);
   });
 
-for(const mode of ["packet-success","internal-goback","ordinary-bookmark","partial-authority","stale-receipt","compile-inactive","cancel-during-compile","edit-during-compile","host-switch-during-compile","edit-without-event-at-yield","edit-and-cancel-at-yield","edit-and-failed-yield","literal-preserved","literal-mismatch","edit-without-event-at-literal","alter-metadata","alter-final-paraid"]) test(`native whole-row packets preserve ownership: ${mode}`,async()=>{
+for(const mode of ["packet-success","internal-goback","ordinary-bookmark","partial-authority","stale-receipt","compile-inactive","cancel-during-compile","edit-during-compile","host-switch-during-compile","edit-without-event-at-yield","edit-and-cancel-at-yield","edit-and-failed-yield","literal-preserved","literal-mismatch","edit-without-event-at-literal","alter-metadata","alter-final-paraid","wrong-packet-readback-text"]) test(`native whole-row packets preserve ownership: ${mode}`,async()=>{
   const texts=Array(100).fill("甲"),f=documentFixture(texts,"plain",directFixtureDom());
   let cancelled=false,compiled=0,inserted=0,dispatched=false,literalCalls=0;
   const literalMode=["literal-preserved","literal-mismatch","edit-without-event-at-literal"].includes(mode);
@@ -5072,8 +5072,21 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
 
   if(literalMode)f.body.at(-1).verify_source_layout=true;
   const range=f.doc.Range.bind(f.doc);
+  let pendingReadback;
+  const packetReadbacks = [];
+  const collection = f.doc.Paragraphs;
+  const count = Object.getOwnPropertyDescriptor(collection, "Count").get;
+  Object.defineProperty(collection, "Count", { get() {
+    if (pendingReadback) pendingReadback.countGets++;
+    return count.call(collection);
+  }});
+  Object.defineProperty(f.doc, "Paragraphs", { get() {
+    if (pendingReadback) pendingReadback.collectionGets++;
+    return collection;
+  }});
   f.doc.Range=(start,end)=>{
     const result=range(start,end);
+    const receipt = pendingReadback;
     if(!result.Text.includes("\r")){
       result.WordOpenXML="<mark-free/>";
       result.InsertXML=xml=>{
@@ -5081,7 +5094,19 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
         for(let at=start;at<end;at++){f.fonts.get(at).Size=16;f.fonts.get(at).Bold=true;if(literalMode)f.fonts.get(at).Color=0;}
         if(mode==="alter-metadata"&&start===0)f.fonts.get(0).Meta="en-US";
         inserted++;
+        pendingReadback = { start, end, collectionGets: 0, countGets: 0, textGets: 0 };
       };
+    }
+    if (receipt) {
+      assert.equal(start, receipt.start);
+      assert.equal(end, receipt.end);
+      pendingReadback = undefined;
+      packetReadbacks.push(receipt);
+      const text = result.Text;
+      Object.defineProperty(result, "Text", { get() {
+        receipt.textGets++;
+        return mode === "wrong-packet-readback-text" ? "错" : text;
+      }});
     }
     return result;
   };
@@ -5134,6 +5159,10 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
   if(mode==="alter-metadata"||mode==="alter-final-paraid"){
     await assert.rejects(f.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_PRESERVATION_MISMATCH");
     assert.equal(f.events.filter(e=>e==="undo-ours").length,1);assert.equal(xml(),before);
+  }else if(mode==="wrong-packet-readback-text"){
+    await assert.rejects(f.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_RUN_POSITION_CHANGED");
+    assert.equal(f.events.filter(e=>e==="undo-ours").length,1);
+    assert.equal(xml(),before);
   }else if(mode==="cancel-during-compile"){
     await assert.rejects(f.run(),e=>e.rolledBack&&e.message==="WPS_NATIVE_FORMAT_CANCELLED");
     assert.equal(f.events.filter(e=>e==="undo-ours").length,1);assert.equal(xml(),before);
@@ -5148,7 +5177,9 @@ for(const mode of ["packet-success","internal-goback","ordinary-bookmark","parti
     assert.equal(f.doc.Undo(1),true);assert.equal(xml(),before);
   }
   assert.equal(compiled,mode==="compile-inactive"||mode==="ordinary-bookmark"?0:1,mode);
-  assert.equal(inserted,["packet-success","internal-goback","alter-metadata","alter-final-paraid"].includes(mode)?100:mode==="partial-authority"?50:externalYield?1:literalMode?99:0,mode);
+  assert.equal(inserted,["packet-success","internal-goback","alter-metadata","alter-final-paraid"].includes(mode)?100:mode==="partial-authority"?50:externalYield||mode==="wrong-packet-readback-text"?1:literalMode?99:0,mode);
+  assert.equal(packetReadbacks.length, inserted);
+  assert.ok(packetReadbacks.every(r => r.collectionGets === 1 && r.countGets === 1 && r.textGets === 1));
   if(literalMode)assert.equal(literalCalls,99);
 });
 

@@ -4094,13 +4094,22 @@
           if(!current||exactBodyShape(current)!==entry.sourceShape)return false;
         }
         cancelIfRequested();demand(doc.FullName===path&&(!editGuard||!editGuard.changed),"WPS_NATIVE_DOCUMENT_CHANGED");
-        const {row,raw,id,pending,changed,xml}=entry;const p=item(doc.Paragraphs,index);demand(p.ParaID===id,"WPS_NATIVE_PARAGRAPH_CHANGED");
-        const r=boundedRange(doc,row.range_start,row.range_start+raw.length,raw);if(typeof r.InsertXML!=="function")return false;
-        const count=collectionCount(doc.Paragraphs),limit=doc.Content.End;
+        const { row, raw, id, pending, changed, xml } = entry;
+        const beforeParagraphs = doc.Paragraphs, count = collectionCount(beforeParagraphs);
+        demand(item(beforeParagraphs, index, count).ParaID === id, "WPS_NATIVE_PARAGRAPH_CHANGED");
+        const end = row.range_start + raw.length;
+        const r = boundedRange(doc, row.range_start, end, raw);
+        if (typeof r.InsertXML !== "function") return false;
+        const limit = doc.Content.End;
         if(fontCursor)fontCursor.owner=fontCursor.font=fontCursor.range=null;
         if(!recordOpen)startRecord();attempted=true;undo.push(...pending);
         try{r.InsertXML(xml);}catch(_){fail("WPS_NATIVE_HOST_FAILURE",{property_action:'mark_free_font_insert',host_paragraph_index:index});}
-        demand(collectionCount(doc.Paragraphs)===count&&doc.Content.End===limit&&item(doc.Paragraphs,index).ParaID===id&&boundedRange(doc,row.range_start,row.range_start+raw.length,raw).Text===raw,"WPS_NATIVE_PARAGRAPH_CHANGED");
+        // Insertion can invalidate proxies. Bind a fresh collection; the
+        // count just verified on it also bounds the identity lookup.
+        const afterParagraphs = doc.Paragraphs;
+        demand(collectionCount(afterParagraphs) === count && doc.Content.End === limit &&
+          item(afterParagraphs, index, count).ParaID === id, "WPS_NATIVE_PARAGRAPH_CHANGED");
+        boundedRange(doc, row.range_start, end, raw);
         const changedOps=new Set(changed.filter(x=>!x.op.pinLocal&&!x.op.same(x.value,x.op.value)).map(x=>x.op));
         packetCommittedRows.set(row.source_index,{witness:entry.witness,masks:entry.masks,metadata:entry.metadata,hostIndex:index});
         for(const op of pending){packetDone.add(op);skippedWriteProof.add(op);op.packetWritten=true;op.packetChanged=changedOps.has(op);op.packetParaId=entry.paraId;} // independent final native verification of all packet obligations
@@ -5044,7 +5053,7 @@
       }
     }
   }
-  const formatter = Object.freeze({ version: "59", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
+  const formatter = Object.freeze({ version: "60", apiVersion: 1, supportsSoftBreakFormat: true, supportsTemplateCleanup: true, supportsCleanupWithLayout: true, supportsDirectCleanup: true, supportsDocumentBatch: true, supportsEditGuard: true, supportsAsyncBatches: true, supportsStagedBatches: true,
     supportsFontPackets: true, supportsMixedUnderlinePackets: true, supportsParagraphYield: true, capturePhysicalRows, capturePartialPhysicalRows, captureNumbering, sameSnapshot, apply, prepareNewPageBoxes, normalizeTrialSnapshot });
   const script = window.document?.currentScript;
   if (typeof script?.docxToolRegisterFormatter === "function") script.docxToolRegisterFormatter(formatter);
